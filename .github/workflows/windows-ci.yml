@@ -47,6 +47,12 @@ jobs:
           set -o pipefail
           dotnet test windows/tests/SkydiveRE.Core.Tests/SkydiveRE.Core.Tests.csproj -c Release --no-build --no-restore --logger "trx;LogFileName=core-tests.trx" --results-directory TestResults 2>&1 | tee test.log
 
+      - name: Restore win-x64 runtime pack
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet restore windows/src/SkydiveRE.Windows/SkydiveRE.Windows.csproj -r win-x64 2>&1 | tee publish-restore.log
+
       - name: Publish Windows app
         shell: bash
         run: |
@@ -78,6 +84,7 @@ jobs:
             restore.log
             build.log
             test.log
+            publish-restore.log
             publish.log
           if-no-files-found: ignore
 

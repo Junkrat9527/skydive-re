@@ -236,23 +236,24 @@ public sealed record AppConfig
             return null;
         }
 
+        string? Env(string key) => env.TryGetValue(key, out var val) ? val : null;
         var baseUrl = NonEmpty(settings?.ModelBaseURL)
-            ?? NonEmpty(env.GetValueOrDefault("SKYDIVE_API_BASE"))
+            ?? NonEmpty(Env("SKYDIVE_API_BASE"))
             ?? JsonString(json, "api_base", "apiBase")
             ?? DefaultBase;
         ValidateBaseURL(baseUrl);
 
         var model = NonEmpty(settings?.ModelName)
-            ?? NonEmpty(env.GetValueOrDefault("SKYDIVE_MODEL"))
+            ?? NonEmpty(Env("SKYDIVE_MODEL"))
             ?? JsonString(json, "model")
             ?? DefaultModel;
 
         var key = NonEmpty(settings?.ModelAPIKey)
-            ?? NonEmpty(env.GetValueOrDefault("SKYDIVE_API_KEY"))
+            ?? NonEmpty(Env("SKYDIVE_API_KEY"))
             ?? JsonString(json, "api_key", "apiKey");
 
         var timeout = DefaultTimeoutSeconds;
-        if (double.TryParse(env.GetValueOrDefault("SKYDIVE_TIMEOUT_SECONDS"), NumberStyles.Float,
+        if (double.TryParse(Env("SKYDIVE_TIMEOUT_SECONDS"), NumberStyles.Float,
                 CultureInfo.InvariantCulture, out var envTimeout) && double.IsFinite(envTimeout))
             timeout = envTimeout;
         if (settings is not null && Math.Abs(settings.ModelTimeoutSeconds - DefaultTimeoutSeconds) > 0.001 &&
@@ -260,7 +261,7 @@ public sealed record AppConfig
             timeout = settings.ModelTimeoutSeconds;
 
         var retries = DefaultMaxRetries;
-        if (int.TryParse(env.GetValueOrDefault("SKYDIVE_MAX_RETRIES"), out var envRetries))
+        if (int.TryParse(Env("SKYDIVE_MAX_RETRIES"), out var envRetries))
             retries = envRetries;
         if (settings is not null && settings.ModelMaxRetries != DefaultMaxRetries)
             retries = settings.ModelMaxRetries;

@@ -151,20 +151,10 @@ public readonly record struct SafetyGate
             case ActionKind.DrawLine:
                 return FirstBlock(CheckBounds(action.FromX, action.FromY, context),
                     CheckBounds(action.ToX, action.ToY, context));
-            case ActionKind.DrawArrowStyled:
-                return FirstBlock(CheckStyle(action.LineWidth, action.Opacity), CheckBounds(action.FromX, action.FromY, context),
-                    CheckBounds(action.ToX, action.ToY, context));
             case ActionKind.DrawText:
                 if ((action.Text?.Length ?? 0) > 500) return SafetyDecision.Block("draw_text 文本过长");
                 if (action.Size < 8 || action.Size > 160) return SafetyDecision.Block("draw_text 字号超出范围 8...160");
                 return CheckBounds(action.X, action.Y, context);
-            case ActionKind.DrawTextStyled:
-                if ((action.Text?.Length ?? 0) > 500) return SafetyDecision.Block("draw_text 文本过长");
-                if (action.Size < 8 || action.Size > 160) return SafetyDecision.Block("draw_text 字号超出范围 8...160");
-                if (action.Alignment is not ("left" or "center" or "right"))
-                    return SafetyDecision.Block($"draw_text alignment 非法: {action.Alignment}");
-                if (action.Background?.Length > 64) return SafetyDecision.Block("draw_text background 过长");
-                return FirstBlock(CheckStyle(4, action.Opacity), CheckBounds(action.X, action.Y, context));
             case ActionKind.DrawRect:
             case ActionKind.DrawEllipse:
             case ActionKind.DrawHighlight:

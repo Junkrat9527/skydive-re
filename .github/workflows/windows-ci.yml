@@ -3,6 +3,7 @@ name: Windows CI
 on:
   push:
     branches: [windows-port, main]
+    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -12,9 +13,9 @@ permissions:
 
 jobs:
   build-test:
-    name: Windows build and tests (.NET 8)
+    name: Windows build, tests and installer (.NET 8)
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -72,6 +73,51 @@ jobs:
           ls -la publish/windows-x64 2>/dev/null || true
           sha256sum publish/windows-x64/SkydiveRE.exe 2>/dev/null || true
 
+      - name: Build Windows installer (Inno Setup) and portable zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $xml = [xml](Get-Content 'windows/src/SkydiveRE.Windows/SkydiveRE.Windows.csproj')
+          $version = ($xml.Project.PropertyGroup | ForEach-Object { $_.Version } | Where-Object { $_ } | Select-Object -First 1)
+          if (-not $version) { throw 'Unable to read <Version> from csproj' }
+          Write-Host "App version: $version"
+
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+          if (-not $iscc) {
+            $candidates = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe")
+            $iscc = $candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            Write-Host 'Inno Setup not found; installing via Chocolatey'
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found at $iscc" }
+          Write-Host "Using ISCC: $iscc"
+
+          New-Item -ItemType Directory -Force -Path 'dist/windows' | Out-Null
+          $outDir = Join-Path $PWD 'dist/windows'
+          & $iscc "/DAppVersion=$version" "/O$outDir" 'windows/installer/SkydiveRE.iss'
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+          $zip = Join-Path $outDir "SkydiveRE-$version-Windows-x64-Portable.zip"
+          Compress-Archive -Path 'publish/windows-x64/*' -DestinationPath $zip -CompressionLevel Optimal -Force
+
+          $files = @(
+            (Join-Path $outDir "SkydiveRE-$version-Windows-x64-Setup.exe"),
+            $zip
+          )
+          foreach ($f in $files) {
+            if (-not (Test-Path $f)) { throw "Missing expected artifact: $f" }
+            $hash = (Get-FileHash -Algorithm SHA256 $f).Hash.ToLowerInvariant()
+            $name = Split-Path $f -Leaf
+            $line = "$hash  $name"
+            [System.IO.File]::WriteAllText("$f.sha256", $line + "`n", (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host $line
+          }
+
+          Get-ChildItem $outDir | ForEach-Object { Write-Host ("{0}  {1} bytes" -f $_.Name, $_.Length) }
+
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
@@ -103,3 +149,39 @@ jobs:
           name: skydive-windows-x64
           path: publish/windows-x64/**
           if-no-files-found: error
+
+      - name: Upload Windows installer artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: skydive-windows-installer
+          path: dist/windows/**
+          if-no-files-found: error
+
+  release-windows:
+    name: Attach Windows installer to GitHub Release (tags only)
+    needs: build-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download installer artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: skydive-windows-installer
+          path: dist
+
+      - name: Upload assets to existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ls -la dist
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.exe dist/*.sha256 dist/*.zip -R "$REPO"
+          else
+            echo "Release $TAG not found; skipping upload (assets remain in Actions artifacts)."
+          fi

@@ -47,6 +47,7 @@ windows/obj/
 windows/publish/
 windows/TestResults/
 **/TestResults/
+dist/
 *.user
 *.suo
 .vs/

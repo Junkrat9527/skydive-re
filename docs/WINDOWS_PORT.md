@@ -114,7 +114,15 @@ windows/
 6. `./publish/windows-x64/SkydiveRE.exe --selftest selftest.log`（实际执行 NV12/录制计划/热键/DPAPI/MP4 H.264+AAC/HEVC 回退 自检，并记录 WGC/WinRT/Hello 能力探测；日志随 `windows-build-logs` 制品上传）
 7. 上传 `skydive-windows-x64`、`windows-test-results`、`windows-build-logs`
 
-- **最新结果**：见本分支最新 commit 对应的 Actions run（本文档末尾在推送后补充 run URL、commit hash、artifact 大小与 `SkydiveRE.exe` sha256）。
+- **实测通过记录（功能提交 `5df47aa5c0b8e645297e6e493fea26a8611cc012`）**：
+  - Actions run：https://github.com/Junkrat9527/skydive-re/actions/runs/50271440315 （`conclusion: success`，全部步骤成功）
+  - Core 单测：`Passed! - Failed: 0, Passed: 58, Skipped: 0, Total: 58`
+  - CLI 自检：`PASS core.nv12 / core.recordingplan / core.hotkey / security.dpapi / record.mp4.h264_aac / record.mp4.hevc_or_fallback`，`SELFTEST OK`
+    - H.264+AAC 实际写出 26,290 字节 MP4；HEVC 请求在 runner 上按预期回退 H.264（26,298 字节）并带中文提示：缺少 HEVC 编码器，已回退为 H.264（MP4）。
+    - 探测：`WGC supported=True`；WinRT 识别可用（1 种语言 en-US）、WinRT 合成可用（3 个音色，无中文）；SAPI 识别/合成回退可用；runner 上 Windows Hello 不可用（无硬件/未配置），符合回退普通确认路径。
+  - 制品：`skydive-windows-x64`（79,629,420 字节，Artifact ID 17214977443）、`windows-test-results`、`windows-build-logs`（含 `selftest.log`）
+  - `SkydiveRE.exe` sha256：`02e232aad3e8d8bf88d830cabc560e46c32f54defa401507a2fc991cdc4dd218`（158,720 字节）
+  - 后续仅文档提交会触发新的 CI run，代码结果以该功能提交 run 为准。
 - 注意：runner 镜像可能含更高版本 .NET SDK，但项目按 `net8.0` 目标构建/测试；CI 不启动图形界面，不做真实桌面自动化。
 
 ## 5. 在 Windows 上拉取、构建与运行

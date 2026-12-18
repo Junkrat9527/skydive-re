@@ -1,138 +1,161 @@
-# Windows 适配评估（未验证）
+# Windows 移植实现说明（windows-port 分支，开发中）
 
-> 结论先说：Windows 适配**可行，但不是把 macOS 工程重新编译一遍**。当前应用深度依赖 macOS 专有框架（AppKit、ScreenCaptureKit、Accessibility/AX、CGEvent、AVFoundation、Speech、Carbon），这些部分必须重写；可复用的是协议、动作模型、安全策略、配置校验、状态机、测试用例与图标资产。建议把 Windows 当作**独立端**维护，首选 **C# / .NET + WinUI 3**（调用 WinRT / Win32 API），通过共享协议与测试夹具保证行为一致，不改动现有 macOS 工程。
->
-> 评估时间：2026-12-18。评估环境为 macOS 15.6.1 arm64；本机没有 Windows SDK、Windows 虚拟机或 Windows CI runner，**以下全部为技术判断，未在 Windows 上编译、运行或验证**。Windows 最低版本、API 行为与商店/签名要求请以实现时的微软文档和实测为准。
+> 一句话结论：`windows-port` 分支是一套**可编译、Core 离线单测通过、能由 Windows CI 打出 self-contained exe 并执行 CLI 自检**的独立 C#/.NET 8 实现（Core + WPF Windows 应用 + xUnit 测试）。本轮已把 WGC 采集、Media Foundation MP4、WinRT 系统语音、Windows Hello、全形状桌面批注、托盘/热键/单实例/开机启动等补齐到“有真实代码 + CI 编译 + 可测部分有单测/自检”的状态；但**没有在真实 Windows 桌面上做 GUI、键鼠、录屏、语音硬件与多屏 DPI 实机验证**，不能称为“全功能已验证”。macOS 发布版与 `main` 不受影响。
 
-## 1. 现状与依赖盘点
+- 分支：`windows-port`
+- CI 工作流：`.github/workflows/windows-ci.yml`（`runs-on: windows-latest`）
+- 最近一次完整验证记录见第 4 节（提交 hash、Actions run URL、制品大小与 hash 以最新 `windows-port` run 为准）。
+- 本文档区分四类状态：**[已实现且 CI 编译]**、**[已单测/CLI 自检覆盖]**、**[仅编译未真机验证]**、**[仍简化或未做]**。
 
-| 能力 | 当前 macOS 实现 | 主要框架 | Windows 是否可复用 | Windows 替代方向（待验证） |
-|---|---|---|---|---|
-| 配置、设置、本地数据 | `Config.swift`、`Settings.swift`、`NotesStore.swift`、`WorkspaceStore.swift` 等 | Foundation | 逻辑可复用/可移植 | `%APPDATA%` / `%LOCALAPPDATA%` 下的 JSON；ACL 或 DPAPI/Credential Manager 保护密钥 |
-| 模型请求 | `ModelClient.swift` | Foundation | 是（纯逻辑） | 保留 OpenAI 兼容 `/v1/chat/completions`、SSE 解析与重试逻辑 |
-| 动作与安全策略 | `Actions.swift`、`ActionSafetyReviewer.swift`、`TaskLoopPolicy.swift`、`SteeringQueue.swift` | Foundation + 少量 CoreGraphics 几何类型 | 大部分是 | 去掉 `CGPoint/CGRect` 平台类型或做自有几何结构；风险分级、确认、dry-run、检查点逻辑复用 |
-| 配置校验与 ASR 配置 | `ASRConfiguration.swift`、`ASRClient.swift`、`StreamingASRClient.swift` | Foundation | 是（纯逻辑） | 同样的模式选择、校验、multipart 请求、WebSocket 事件解析、回退逻辑 |
-| 界面与覆盖层 | `Sources/SkydiveRE/*` | AppKit | 否 | WinUI 3 / WPF / Win32 透明置顶窗口；或 Tauri/Electron 的 WebView 方案 |
-| 屏幕截图/连续采集/录制 | `ScreenCapture.swift`、`ContinuousScreenCapture.swift`、`ScreenRecorder.swift` | ScreenCaptureKit、CoreGraphics、CoreImage、CoreVideo | 否 | Windows.Graphics.Capture（WGC）或 DXGI Desktop Duplication；图像编码用 Windows Imaging Component / Media Foundation |
-| 屏幕理解/帧分析 | `FrameAnalysis.swift` | CoreGraphics、ImageIO | 部分 | 缩放、分块、指纹等算法可移植；解码换 WIC/Media Foundation |
-| 辅助功能（元素树/焦点） | `AccessibilityService.swift`、`FocusService.swift` | ApplicationServices / AX、AppKit | 否 | UI Automation（COM `IUIAutomation`）为主，MSAA 作为回退；需要处理 COM 线程模型与性能 |
-| 输入注入 | `InputExecutor.swift` | CGEvent、Carbon、ApplicationServices | 否 | `SendInput`（user32）、`SetCursorPos`；需处理 UIPI/提权窗口、Secure Desktop 无法注入 |
-| 全局快捷键与物理输入监听 | `GlobalHotKey.swift`、`ControlShiftHotKey.swift`、`PhysicalInputMonitor.swift` | Carbon、CoreGraphics | 否 | `RegisterHotKey` 或低级键盘/鼠标钩子（`WH_KEYBOARD_LL`/`WH_MOUSE_LL`）；注意钩子超时与杀软误报 |
-| 麦克风采集与音频混合 | `VoiceInput.swift`、`AudioMixer.swift`、`VoiceExceptionGuard` | AVFoundation、CoreAudio、CoreMedia、Objective-C | 否 | WASAPI（共享/独占模式）或 WinRT `MediaCapture`/AudioGraph；重采样到 16 kHz mono s16le；麦克风隐私开关检测 |
-| 语音识别（ASR） | `SystemSpeechRecognizer.swift`、`ASRClient.swift`、`StreamingASRClient.swift` | Speech、AVFoundation | 网络模式可复用 | 整段/流式 HTTP/WS 保留；系统语音换 WinRT `Windows.Media.SpeechRecognition` 或 SAPI/`System.Speech`（语言包、离线可用性与企业策略差异大） |
-| 语音播报（TTS） | `SpeechOutput.swift` | AVFoundation | 否 | WinRT `Windows.Media.SpeechSynthesis` 或 SAPI |
-| 剪贴板 | `ClipboardService.swift` | AppKit | 否 | Win32 剪贴板 API 或 WinRT `Clipboard` |
-| 权限与引导 | `Permissions.swift`、`Onboarding.swift` | AppKit、ApplicationServices、AVFoundation | 否 | 麦克风/屏幕/辅助功能/输入在 Windows 上不是同一套 TCC；改查隐私设置与 UAC/安全桌面限制，给出相应引导 |
-| 生物识别确认 | `TouchIDAuthorizer.swift` | LocalAuthentication | 否 | 可选用 Windows Hello（`UserConsentVerifier`），或先不提供 |
-| 离线测试 | `SelfTest.swift`（3169 项通过、0 失败） | Foundation | 用例与断言可复用 | 建议抽成语言无关 JSON 协议/动作/配置测试夹具，供 Windows 端回归 |
+## 1. 技术选型与 clean-room 说明
 
-## 2. 技术路线对比
+- **为什么不是 WinUI 3**：WPF（.NET 8，`net8.0-windows10.0.19041.0`）构建链在 Windows runner 上确定、不依赖 Windows App SDK / MSIX 打包；因此本分支采用 **WPF + .NET 8 深色样式**，并保留 WinForms `NotifyIcon` 仅用于系统托盘。WinRT API（WGC / SpeechRecognizer / SpeechSynthesizer / UserConsentVerifier）通过 `net8.0-windows10.0.19041.0` 内置投影直接调用，无需额外 WinRT 包。
+- **clean-room**：Windows 侧代码、XAML/控件样式、图标均为独立实现；没有复制 Skydive 官方、ChatGPT 或 macOS 版应用的界面素材、图标或二进制。`Assets/skydive.ico` 为自绘脚本生成。
+- **脱敏**：公开配置全部来自设置页或用户本机配置；代码和文档不含真实模型厂商/型号、内网地址、个人路径、公司项目名、真实 Key、邮箱或账号。API Key 使用 Windows DPAPI（`ProtectedData`，CurrentUser 范围）加密落盘；日志、审计、异常与 Windows Hello 提示走脱敏函数。
+- **不改 macOS**：未修改 `Sources/`、macOS 测试、签名脚本、`v0.4.0` Release 资产或 `/Applications` 安装；仅新增/修改 `windows/`、Windows CI workflow、`README.md` 的 Windows 进度说明与 `docs/WINDOWS_PORT.md`。
 
-| 路线 | 优点 | 缺点/风险 | 适用判断 |
-|---|---|---|---|
-| **C# / .NET 8+ + WinUI 3（推荐）** | Windows 原生 API（WinRT、WGC、UIA、WASAPI、Hello）接入最直接；工具链、调试、签名与打包成熟；UI 性能与系统集成好 | 核心逻辑需要从 Swift 移植到 C#；WinUI 3 打包/部署与最低系统版本要验证；共享测试需靠协议夹具 | **首版 Windows 首选**，与 macOS 工程互不影响 |
-| C# / WPF | 成熟稳定，窗口透明/置顶/DPI 方案资料多 | UI 风格较旧；WinRT API 需额外互操作；新项目长期维护吸引力弱于 WinUI 3 | 若 WinUI 3 在目标环境受阻的备选 |
-| Rust + Tauri（WebView2 UI） | 后端可用 `windows` crate 调 Win32/WinRT；前端可复刻 Web 风格界面；包体较小 | 仍需完整实现采集/UIA/输入/音频；WebView2 运行时依赖；透明覆盖层与输入法/焦点细节需实测 | 若团队更偏 Web/跨平台前端，可选 |
-| Electron + 原生模块 | UI 迭代最快，Web 生态丰富 | 包体和内存占用大；采集/UIA/输入/音频仍要写 C++/Rust 原生模块；安全面更大 | 只适合快速原型，不建议作为首版正式端 |
-| Swift for Windows + Win32/WinRT | 理论上可最大程度复用 Swift 纯逻辑与团队现有语言 | Windows 版 Swift 生态与 WinRT 投影/COM 互操作成本高；AppKit/ScreenCaptureKit/Speech 等全不存在；打包、签名、CI 案例少 | **不作为首选**；仅在必须单一语言且愿意承担工具链风险时评估 |
-| Win32 + C++ | 控制力最强、无额外运行时 | 开发成本最高，UI、异步、网络、JSON 全要自建或引库 | 不推荐，除非有极致体积/性能约束 |
-
-**建议**：以“协议与安全逻辑复用、平台能力重写”为原则，Windows 端采用 **C# / .NET + WinUI 3**。把 macOS 侧 `ModelClient`、`Actions`、`ActionSafetyReviewer`、`TaskLoopPolicy`、`ASRConfiguration`、`ASRClient`、`StreamingASRClient` 的行为规格和测试数据抽成共享夹具（JSON 请求/响应、动作样例、配置校验用例），Windows 端按同一夹具实现，避免两端语义漂移。
-
-## 3. 可复用资产与必须重写的部分
-
-### 可直接复用或低成本移植
-
-- **协议与数据模型**：OpenAI 兼容请求/响应、SSE 解析、动作 JSON 协议、风险等级与确认策略、任务状态机、暂停/紧急停止规则、检查点格式。
-- **配置语义**：模型/ASR 的优先级（设置页 > 环境变量 > 旧配置 > 默认值）、校验规则、Key 脱敏/留空保留/显式清除、流式失败回退整段 HTTP 的判定。
-- **ASR 网络通道**：multipart 表单字段（`file`/`model`/可选 `language`）、WS 协议消息格式、VAD 阈值与文本合并策略。
-- **测试用例**：离线 `SelfTest.swift` 的输入输出可转成共享夹具（假传输、假识别结果、假时间），在 macOS 与 Windows 两端跑同一套。
-- **文档与图标**：隐私边界、权限说明、API 兼容说明；`Resources/SkydiveRE.icns` 可由 `scripts/generate_app_icon.swift` 重新导出多尺寸 PNG 再生成 `.ico`（图标生成步骤本身也需要在 macOS 上跑或移植绘图逻辑）。
-
-### 必须重写或适配
-
-- 所有 AppKit 窗口、菜单栏、悬浮 Composer、设置/引导/历史/笔记界面。
-- ScreenCaptureKit 截图、录制与连续帧流；DXGI/WGC 的显示器选择、光标、缩放、HDR/DPI 处理。
-- AX 元素树查询与焦点跟踪；UIA 控件模式、虚拟化列表、跨进程超时与 COM 单元线程。
-- CGEvent 输入注入与物理输入监听；Windows 的 UIPI、管理员窗口、Secure Desktop、输入法/IME 与多键盘布局。
-- 音频采集、异常保护（Objective-C 的 `VoiceExceptionGuard`）、TTS 与系统语音识别。
-- TCC 等价权限体验、Keychain 等价密钥保存、Touch ID 等价确认（Windows Hello，可选）。
-- `.app` 打包/签名流程；Windows 需要可执行文件/安装包、Authenticode 签名，可能还要考虑 SmartScreen 与更新机制。
-
-## 4. 平台抽象与接口建议（macOS 侧渐进整理，不改现有行为）
-
-建议在 macOS 工程中**逐步**抽出平台无关核心与平台适配层，避免一次性大重构；每一步都用现有 `selftest` 守住行为。概念分层：
+## 2. 代码结构
 
 ```text
-SkydiveRECore (纯逻辑：配置/协议/动作/安全/状态机/ASR 解析)
-        │ 依赖抽象协议
-        ▼
-SkydiveREPlatform (平台接口)
-        ├── macOSDarwin 实现（现有 AppKit/SCStream/AX/CGEvent/AVFoundation/Speech）
-        └── WindowsWinUI 实现（后续独立项目，不在本仓库强行编译）
+windows/
+├── SkydiveRE.Windows.sln
+├── Directory.Build.props              # C# latest / nullable / implicit usings
+├── src/SkydiveRE.Core/                # 跨平台 net8.0 纯逻辑库
+│   ├── Models.cs / ActionParser.cs / LineCommandParser.cs / StreamingCommands.cs
+│   ├── Config.cs / Settings.cs        # 配置优先级、校验、Key 脱敏、设置读写
+│   ├── PromptContext.cs / ModelClient.cs
+│   ├── Safety.cs / ActionSafetyReviewer.cs
+│   ├── TaskData.cs / Workspace.cs / ASR.cs / Speech.cs
+│   ├── FrameAnalysis.cs / TaskEngine.cs
+│   └── WindowsParity.cs               # 录制规格/策略、NV12、坐标几何、变化检测、热键解析、系统语音策略、Hello 策略、权限链接
+├── src/SkydiveRE.Windows/             # Windows WPF 应用（x64，PerMonitorV2）
+│   ├── Program.cs                     # 单实例 Mutex + 激活事件、--selftest、全局 Dup 排除自身窗口、审批接线
+│   ├── SelfTest.cs                    # CLI 自检（不抓屏/不弹权限窗）
+│   ├── MainWindow.cs / HubWindow.cs / SettingsWindow.cs / PermissionsWindow.cs
+│   ├── OverlayWindow.cs               # 透明置顶点击穿透批注层（全形状 Stroke，物理/DIP 动态映射）
+│   ├── ApprovalDialog.cs              # 高风险确认 + 可选 Windows Hello + 失败回退普通确认
+│   ├── TrayService.cs / Ui.cs
+│   ├── Services/AppServices.cs / Services/VoiceService.cs
+│   ├── Native/Win32.cs
+│   ├── Native/WgcCaptureService.cs    # Windows.Graphics.Capture + D3D11 staging + 变化检测
+│   ├── Native/ScreenCaptureService.cs # WGC 优先 + GDI BitBlt 回退、原始 BGRA 供录制、JPEG/指纹
+│   ├── Native/Mp4SinkWriter.cs        # Media Foundation Sink Writer（H.264/HEVC + AAC）
+│   ├── Native/AudioRecorder.cs        # WASAPI/WaveIn 麦克风+回环、实时队列、ScreenRecorder（MP4 主链路 / AVI+WAV 回退）
+│   ├── Native/WinRtSpeech.cs          # SpeechRecognizer/SpeechSynthesizer 封装
+│   ├── Native/WindowsHelloService.cs  # UserConsentVerifier
+│   ├── Native/StartupRegistration.cs  # HKCU Run 开机启动
+│   ├── Native/InputSimulator.cs / AccessibilityService.cs / Win32HookService.cs
+│   ├── Native/DesktopPlatform.cs / DpapiSecretProtector.cs
+│   └── Assets/skydive.ico
+└── tests/SkydiveRE.Core.Tests/        # xUnit 58 项离线单元测试
 ```
 
-建议接口（命名可按现有代码调整）：
+## 3. 功能对齐审计（对照 macOS 版）
 
-- `ScreenCaptureProvider`：列出显示器/窗口、抓取单帧、开始/停止连续帧流、返回像素缓冲与尺寸/缩放信息。
-- `AccessibilityProvider`：获取前台应用、焦点元素、元素树快照（含 role/title/bounds/可用动作）、执行元素动作或设置值。
-- `InputSimulator`：发送键鼠/文本事件；`PhysicalInputMonitor` 单独负责检测用户真实输入并触发暂停。
-- `HotKeyRegistrar`：注册/注销全局快捷键，回调在主线程或指定队列派发。
-- `AudioCaptureProvider`：开始/停止麦克风 PCM 采集，输出统一格式（16 kHz mono s16le）与音量电平。
-- `SpeechRecognitionProvider`：系统语音/在线识别抽象，返回 partial/final/error，支持取消与超时；网络 ASR 可直接复用纯逻辑客户端。
-- `SpeechSynthesizer`：播报文本、停止播报、回调完成/被用户打断。
-- `PermissionService`：查询/引导屏幕、辅助功能、麦克风、语音识别、输入监控权限；不得绕过系统授权。
-- `SecretStore`：保存/读取/清除模型与 ASR Key；macOS 用现有 0600 设置文件或 Keychain，Windows 用 Credential Manager/DPAPI + 受限 ACL。
-- `ClipboardService`、`OverlayHost`、`SystemAppearance`：剪贴板、悬浮层承载与主题/DPI 适配。
+### 3.1 已实现且已单测/自检覆盖
 
-落地顺序建议：先把 `Actions.swift` 里的 `CGPoint/CGRect` 等几何类型与 `ASRConfiguration`、客户端逻辑解耦出平台无关目标（例如新增 `SkydiveREProtocol` 目标，先只被现有代码调用），确认 macOS 侧构建与 3169 项自测不退化；再为 Windows 端按同一规格实现。**不要在本仓库里为了 Windows 引入无法在 macOS 构建的条件编译分支。**
+| 能力 | 实现与测试 |
+|---|---|
+| 动作解析/流式执行/模型客户端 | 行命令 DSL + 旧 JSON 兼容、SSE 分片/CRLF/DONE、截断不执行未完成尾行、超时/重试/取消、Base URL 校验；xUnit 覆盖。 |
+| 任务循环与上下文 | 多轮滚动上下文、稳定系统提示词、步数上限/不限、暂停/恢复/停止、检查点恢复、FIFO 引导队列；xUnit 覆盖。 |
+| 安全门/复核 | 动作上限、屏幕边界（含负坐标）、危险组合键、受保护前台/密码框/安全桌面/提权窗口阻断；累积文本与修饰键复核；模型复核只可升级阻断；xUnit 覆盖。 |
+| 工作区/密钥/笔记 | 设置、历史、Markdown 笔记、反馈、审计、连接日志、检查点、Ink 库；API Key DPAPI 加密、留空保留、显式清除、脱敏；xUnit + CLI 自检 `security.dpapi`。 |
+| 录制纯逻辑 | 分辨率/码率/文件路径/会话目录/分段判断、HEVC 回退策略、NV12 转换（xUnit + CLI 自检 `core.recordingplan` / `core.nv12`）；64 位坐标几何与 DPI 换算、帧变化检测器（xUnit）；热键格式/解析（xUnit + `core.hotkey`）。 |
+| 系统语音策略与 Hello 策略 | WinRT 优先/SAPI 回退选择、SSML 构造与语速音量映射、中文缺失提示、Hello 可用性/结果映射与回退文案（xUnit）。 |
+| MP4 封装 | Media Foundation Sink Writer：H.264/HEVC 视频（NV12 输入、码率随质量/分辨率/编码器计算）、AAC 音轨（16kHz 单声道 PCM 输入在线升采样为 48kHz 双声道以匹配 AAC 编码器；单轨混音或双音轨）；HEVC 初始化失败自动尝试 H.264 并带中文回退消息；CLI 自检 `record.mp4.h264_aac`、`record.mp4.hevc_or_fallback` 在 CI Windows runner 上实际写出临时 MP4 并检查文件非空（**CI 结果为准**）。 |
+| 离线测试 | **58 项 xUnit**：含上述所有 Core 逻辑、安全门/复核、ASR 协议/VAD/WAV、SSE、检查点、笔记路径穿越、设置读写、Windows 新纯逻辑。 |
 
-## 5. 分阶段实施步骤（Windows 端，均未开始/未验证）
+### 3.2 已实现且 CI 编译，但仅部分自检、未实机验证
 
-### Phase 0：规格与测试夹具
-- 导出协议/动作/配置/ASR 的网络样例与预期结果，建立语言无关 fixtures。
-- 确认目标系统版本：建议首版以 **Windows 11 22H2+（x64）** 为主，Windows 10 1809+ 尽力支持；具体 API 可用性需实测。
-- 建立 Windows 构建/测试 runner（本地虚拟机或 CI），先跑通 `dotnet test`。
+| 能力 | 实现与诚实限制 |
+|---|---|
+| 屏幕采集 | 默认优先 **Windows.Graphics.Capture（WGC）**：`GraphicsCaptureItem.CreateForMonitor`、D3D11 WinRT 设备、`Direct3D11CaptureFramePool.CreateFreeThreaded`、staging 拷贝、最新帧缓存、帧变化检测/指纹；初始化失败、受保护内容、锁定桌面、强制 GDI 时回退 **GDI BitBlt**，并在界面与连接日志给中文原因。录制使用 `TryCaptureBgra` 原始 BGRA 路径。**未实测**：连续帧率/延迟、HDR、受保护窗口、多屏混合 DPI、负坐标实际映射、自身窗口排除（`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`）。WGC 支持性仅在 CLI 自检里探测，不做抓屏。 |
+| 多显示器与坐标 | 显示器物理像素枚举、虚拟桌面 bounds、Overlay 用 `GetWindowRect` 与 `ActualWidth/Height` 动态换算物理↔DIP，支持负坐标；Core 几何单测覆盖。**未实测**混合 DPI 下 WPF overlay 偏移。 |
+| 录制运行时 | `ScreenRecorder` 每段抓原始帧→缩放→NV12→`Mp4SinkWriter`；按帧率计时写入；WASAPI/WaveIn 麦克风 + 系统回环写入实时队列，音频泵每 50ms 混音/分轨写 AAC；分段按设置轮转；分辨率变化另起一段；HEVC 缺失回退 H.264；**MP4 初始化/写入/封装失败会删除半成品并明确改为 MJPEG AVI + 并排 WAV**，界面与状态栏不假报 MP4。设置项覆盖分辨率/帧率/质量（码率）/编码器/音频模式/混音/分段/目录与打开文件夹。**未实测**：真实音画同步、长时录制、设备热插拔、HEVC 硬件编码、AAC 48k 升采样听感；MP4 仅由 CI CLI 自检做 10 帧短写入验证。 |
+| 系统语音识别 | 优先 WinRT `SpeechRecognizer`（按偏好/系统语言选语言，`SpeechRecognitionTopicConstraint(Dictation)` + `ContinuousRecognitionSession`）；初始化/编译约束/启动失败回退 SAPI `System.Speech.Recognition`；无语音包给中文提示。中文/流式 WebSocket/整段 HTTP ASR 保留，WASAPI/WaveIn 实时采集接入。设置页显示 WinRT/SAPI 可用性与检查按钮。**未实测**：未打包桌面应用下 WinRT 麦克风权限与真实识别效果。 |
+| 系统语音合成 | 优先 WinRT `SpeechSynthesizer`（选中文音色、SSML 语速/语言、合成后 NAudio 播放、停止/打断）；不可用回退 SAPI（语速/音量映射）；设置页合并 WinRT+SAPI 音色、朗读测试/停止朗读；托盘可停朗读。**未实测**真实声音输出与打断延迟。 |
+| Windows Hello 确认 | 设置项“高风险确认时提供 Windows Hello 验证”；`UserConsentVerifier` 可用性检查与验证；仅作为附加确认方式（可点击 Hello 或普通“允许本次动作”），失败/取消/设备不支持/未配置/被策略禁用/异常均回退普通确认；审批仍受倒计时、Esc 拒绝、取消令牌约束；审计记录验证方式与脱敏摘要。**未实测**真实 PIN/指纹弹窗与桌面会话表现。 |
+| 桌面批注/Ink | 透明置顶、点击穿透、工具栏可交互；钢笔/荧光/橡皮/撤销/重做/清空，模型下发的矩形/椭圆/箭头/文字/高亮/聚光/编号/路径/遮罩等统一进入 `Stroke` 模型（撤销/重做/擦除覆盖模型标注）；保存到 Ink 库（v2 序列化）；菜单/托盘/按钮入口；自动淡出；全虚拟桌面覆盖（含负坐标）与物理/DIP 动态映射。**未实测**多屏/混合 DPI 下的笔迹位置、点击穿透与淡出。 |
+| 快捷键/托盘/单实例/启动 | `RegisterHotKey` 可配置启动器/停止快捷键（默认 Ctrl+Alt+Space / Ctrl+Alt+Q），保存时校验并中文报错；低级钩子 Ctrl+Shift 按住说话、双击 Esc 急停；托盘菜单显示状态（就绪/录制/语音/朗读、采集后端）、动态录制/批注项、停止朗读/急停；命名 Mutex 单实例 + 命名事件激活已有窗口；HKCU Run 开机启动（设置页可关，仅当前用户）。**未实测**系统热键冲突、托盘实际显示、多用户会话。 |
+| 界面 parity | 主胶囊、Launcher（Ink 库/停止朗读/急停/历史/笔记/反馈/连接日志/权限）、设置窗口（中文、可滚动、固定底部保存/取消栏、模型/ASR/采集/输入/安全复核/Hello/语音/录制/快捷键/笔记上下文/高级/开机启动）、权限与 Onboarding（动态能力状态、全量系统设置链接）、安全审批弹窗。按钮均接真实逻辑，无假成功提示。**未实测** WPF 布局/字体/高对比度/小屏。 |
+| 权限边界 | 继续遵守受保护前台、安全桌面、UAC、密码框、锁屏阻断；不绕 UAC/Defender/策略；不采集密码框内容；不修改系统安全设置；Windows Hello 仅为附加确认。 |
 
-### Phase 1：无界面 CLI MVP（低风险）
-- 实现配置读取、Key 存储、`ModelClient`（SSE/非流式/重试/取消）、动作解析、安全复核、dry-run 与日志脱敏。
-- 用共享 fixtures 对齐 macOS 行为；不做屏幕采集和输入注入。
+### 3.3 仍简化或未做
 
-### Phase 2：WinUI 3 基础界面
-- 设置窗口（模型配置 + 语音识别 ASR 四模式、校验、Key 不清空回显、保存立即生效）、悬浮 Composer、全局快捷键、剪贴板、历史/笔记/检查点。
-- 处理多显示器 DPI、置顶/点击穿透窗口、键盘焦点与输入法。
+1. **无真实 Windows 实机验证**：本机 macOS 只能交叉编译 WPF，不能运行；CI 只做构建、Core 单测、发布与 CLI 自检（DPAPI、MP4 短写、WGC/WinRT/Hello 可用性探测），不启动 GUI、不抓屏、不注键鼠、不弹 Hello/权限窗。
+2. **WinRT 识别在未打包桌面应用中的权限/激活**：实现走公开 API，已验证可编译；桌面非打包进程的实际麦克风授权与 `SpeechRecognizer` 可用性需实机确认（失败会回退 SAPI 并给中文提示）。
+3. **WGC 细节**：多屏混合 DPI、负坐标、HDR、受保护内容切换、最小化/锁屏恢复、帧率上限与自身窗口排除未实测；WGC 单帧失败冷却 15 秒后继续回退 GDI。
+4. **录制**：MP4 音频固定输出 48kHz 双声道 AAC、视频 NV12 软件/硬件变换由系统 Sink Writer 决定；未做可变帧率、字幕/水印、暂停录制、设备切换无缝续录；AVI 回退仍为 MJPEG + 并排 WAV；未实测长时录制与音画同步。
+5. **输入/钩子/UIA**：SendInput 的 IME 组合态、多键盘布局、UIPI 提权窗口、低级钩子超时/杀软拦截、UIA 虚拟化列表/跨进程超时未实测。
+6. **Overlay 混合 DPI**：物理↔DIP 为基于窗口矩形与 DIP 尺寸的动态换算，单 DPI 准确，混合 DPI 下多屏偏移仍可能为近似，需实机校准。
+7. **安装与分发**：无 MSIX/NSIS 安装器、无 Authenticode 签名、无 SmartScreen 信誉/自动更新；仅 self-contained 目录 + CI artifact。
+8. **托盘/通知**：无 Toast 通知、无任务栏缩略图工具栏按钮；托盘菜单仅基础项。
+9. **ASR 流式 WebSocket**：仍为项目自定义 JSON 协议，与具体服务端兼容性取决于实现；失败回退整段 HTTP 未实机测。
+10. **暂停粒度**：步骤边界暂停，已在执行中的单次注入动作不会中途撤销；取消延迟依赖网络/等待取消响应。
 
-### Phase 3：屏幕采集与辅助功能读取
-- WGC 捕获指定显示器/窗口，处理 DPI、HDR、光标与最小化窗口；帧缩放/指纹算法复刻。
-- UIA 读取焦点元素与元素树，设置跨进程超时和缓存；对比 AX 能力差异并调整动作可用性判定。
+## 4. 本地与 CI 验证结果
 
-### Phase 4：输入执行与安全护栏
-- `SendInput` 键鼠/文本注入，确认 UIPI/管理员窗口限制；物理输入监听与自动暂停；Esc 紧急停止。
-- 高风险动作确认、权限不足提示、失败回滚/停止；大量真实桌面场景测试（需在隔离虚拟机中进行）。
+### 4.1 本机（macOS arm64）
 
-### Phase 5：语音输入
-- 先复用 OpenAI 兼容整段 HTTP 与流式 WebSocket，接入 WASAPI 采集、VAD、超时与回退。
-- 再评估 WinRT `Windows.Media.SpeechRecognition`（或 SAPI）作为系统语音模式：检查语言包、离线可用性、企业策略与权限提示；TTS 接系统合成。
-- 无 ASR 配置时保持明确的“未配置语音识别，请配置或使用文字输入”提示，文字输入不受影响。
+- 本机安装 .NET 8 SDK（`~/.dotnet/dotnet`，`8.0.428`）运行 Core 单测：
+  - `dotnet test windows/tests/SkydiveRE.Core.Tests/SkydiveRE.Core.Tests.csproj -c Release`
+  - 结果：**58 passed / 0 failed / 0 skipped**。
+- 本机执行 `dotnet build windows/src/SkydiveRE.Windows/SkydiveRE.Windows.csproj -c Release` 交叉编译 WPF 项目：通过（0 errors；仅已有非致命警告：未使用字段/事件、manifest 高 DPI 提示、Core nullable 警告）。
+- 本机**不能运行** WPF/原生 Windows 代码：未抓屏、未注入输入、未触发权限或 Hello 弹窗、未动 macOS 应用与用户数据。
 
-### Phase 6：打包、签名与发布
-- 生成安装包、Authenticode 签名、版本信息与卸载；评估 SmartScreen 体验。
-- 无障碍/隐私说明、第三方许可、崩溃日志与本地数据清理路径。
+### 4.2 GitHub Actions（`windows-latest`，权威验证）
 
-## 6. 阻塞点与风险（需实测确认）
+工作流 `.github/workflows/windows-ci.yml` 步骤：
+1. `dotnet restore windows/SkydiveRE.Windows.sln`
+2. `dotnet build windows/SkydiveRE.Windows.sln -c Release`
+3. `dotnet test ... -c Release`（58 项 Core 单测）
+4. `dotnet restore ... -r win-x64`
+5. `dotnet publish ... -c Release -r win-x64 --self-contained true -o publish/windows-x64`
+6. `./publish/windows-x64/SkydiveRE.exe --selftest selftest.log`（实际执行 NV12/录制计划/热键/DPAPI/MP4 H.264+AAC/HEVC 回退 自检，并记录 WGC/WinRT/Hello 能力探测；日志随 `windows-build-logs` 制品上传）
+7. 上传 `skydive-windows-x64`、`windows-test-results`、`windows-build-logs`
 
-1. **没有 Windows 构建/运行环境**：当前无法编译或运行任何 Windows 代码，不能声称 Windows 可用。需要先准备 Windows 11 虚拟机或 CI runner。
-2. **UIA 与 AX 能力不等价**：UIA 控件模式、虚拟化列表、跨进程超时、管理员/系统窗口行为与 macOS AX 差异大，动作成功率需要逐类应用验证。
-3. **输入注入限制**：UIPI 阻止低完整性进程向高完整性窗口注入；登录界面/Secure Desktop 不可注入；杀软可能拦截低级钩子。应用必须明确提示而不是尝试绕过。
-4. **屏幕采集细节**：WGC/DXGI 在多显示器、DPI 缩放、HDR、受保护内容、最小化窗口上的行为需实测；Windows 10 与 11 版本差异需处理。
-5. **音频与系统语音**：WASAPI 设备切换/采样率转换、麦克风隐私开关；系统语音识别依赖语言包与在线/离线策略，离线识别不能默认保证。
-6. **窗口与输入法**：透明置顶覆盖层、点击穿透、焦点保持、中文输入法组合态在 WinUI 3 与 WebView 方案下都需专门验证。
-7. **密钥与权限模型**：Windows 没有 macOS TCC 一一对应物，需把“应用权限”“系统隐私设置”“UAC 提权”分别设计，不能给用户“与 macOS 完全一致”的承诺。
-8. **签名与分发**：Authenticode 证书、SmartScreen 信誉、安装/升级与卸载体验需要额外流程。
-9. **双端漂移**：若直接复制核心逻辑到 C#，需用共享 fixtures 与双端 CI 防止协议/安全策略不一致。
+- **实测通过记录（功能提交 `5df47aa5c0b8e645297e6e493fea26a8611cc012`）**：
+  - Actions run：https://github.com/Junkrat9527/skydive-re/actions/runs/50271440315 （`conclusion: success`，全部步骤成功）
+  - Core 单测：`Passed! - Failed: 0, Passed: 58, Skipped: 0, Total: 58`
+  - CLI 自检：`PASS core.nv12 / core.recordingplan / core.hotkey / security.dpapi / record.mp4.h264_aac / record.mp4.hevc_or_fallback`，`SELFTEST OK`
+    - H.264+AAC 实际写出 26,290 字节 MP4；HEVC 请求在 runner 上按预期回退 H.264（26,298 字节）并带中文提示：缺少 HEVC 编码器，已回退为 H.264（MP4）。
+    - 探测：`WGC supported=True`；WinRT 识别可用（1 种语言 en-US）、WinRT 合成可用（3 个音色，无中文）；SAPI 识别/合成回退可用；runner 上 Windows Hello 不可用（无硬件/未配置），符合回退普通确认路径。
+  - 制品：`skydive-windows-x64`（79,629,420 字节，Artifact ID 17214977443）、`windows-test-results`、`windows-build-logs`（含 `selftest.log`）
+  - `SkydiveRE.exe` sha256：`02e232aad3e8d8bf88d830cabc560e46c32f54defa401507a2fc991cdc4dd218`（158,720 字节）
+  - 后续仅文档提交会触发新的 CI run，代码结果以该功能提交 run 为准。
+- 注意：runner 镜像可能含更高版本 .NET SDK，但项目按 `net8.0` 目标构建/测试；CI 不启动图形界面，不做真实桌面自动化。
 
-## 7. 下一步建议
+## 5. 在 Windows 上拉取、构建与运行
 
-- 先在非公开实验分支/独立仓库建立 Windows 虚拟机与 CI，跑通 Phase 0–1；本仓库当前不加入无法在 macOS 构建的 Windows 代码。
-- 若确认投入 Windows，优先验证三个最高风险点：WGC 捕获、UIA 读取、`SendInput` 注入在目标 Windows 版本与常见应用中的表现，再决定 UI 框架（WinUI 3 或 Tauri）与最终支持版本。
-- 本文件所有 Windows 结论在真正完成编译与实机测试前都应视为**待验证设计假设**。
+要求：Windows 10 2004+（WGC 需 2004+；更老系统自动走 GDI）/ Windows 11 x64，安装 .NET 8 SDK（或直接使用 CI 自包含制品）。
+
+```powershell
+git clone https://github.com/Junkrat9527/skydive-re.git
+cd skydive-re
+git switch windows-port
+git pull
+
+dotnet restore windows/SkydiveRE.Windows.sln
+dotnet build windows/SkydiveRE.Windows.sln -c Release
+dotnet test windows/tests/SkydiveRE.Core.Tests/SkydiveRE.Core.Tests.csproj -c Release
+
+dotnet restore windows/src/SkydiveRE.Windows/SkydiveRE.Windows.csproj -r win-x64
+dotnet publish windows/src/SkydiveRE.Windows/SkydiveRE.Windows.csproj -c Release -r win-x64 --self-contained true -o publish/windows-x64
+
+# 可选：不启动 GUI 的 CLI 自检
+.\publish\windows-x64\SkydiveRE.exe --selftest selftest.log
+
+# 启动
+.\publish\windows-x64\SkydiveRE.exe
+```
+
+首次启动弹出权限/配置引导；模型 Key 为空时到“设置 → 模型配置”填写自己的 OpenAI 兼容接口，默认“仅演练”可在设置中调整。验证真实键鼠/语音/录制/多屏时请使用隔离环境并遵守安全边界。
+
+## 6. 建议的实机验证顺序
+
+1. 隔离 Windows 11 x64 虚拟机启动 GUI：Onboarding、设置保存/取消、托盘、单实例第二次启动激活、开机启动项写入/删除。
+2. 抓屏与多屏：单屏→双屏负坐标→不同 DPI，核对截图坐标与 Overlay 笔迹；WGC 正常与切换 GDI 回退日志。
+3. 录制：H.264/HEVC 选择、麦克风/系统回环/混音/双音轨、分辨率/帧率/分段；检查 MP4 可播放与音画同步；断网/占用路径触发回退 AVI+WAV 的提示。
+4. 语音：中文 WinRT 识别与 TTS、停止朗读、无语音包中文提示与 SAPI 回退；中文/流式 ASR 服务联调。
+5. 安全：高风险确认普通确认与 Windows Hello（可用/不可用/取消）、超时拒绝、审计脱敏；受保护窗口/安全桌面/UAC 阻断。
+6. 输入与批注：SendInput、UIA、低级钩子暂停、Ctrl+Shift 说话、双击 Esc、热键冲突提示、Ink 保存/恢复。

@@ -55,7 +55,18 @@ Skydive RE 是一个原生 macOS 桌面应用，能“看着屏幕、听懂人�
 - **最低系统版本：macOS 14.0**（`LSMinimumSystemVersion = 14.0`）
 - **架构**：Apple Silicon（arm64）与 Intel（x86_64）均提供独立安装包，另提供 universal 通用包
 - **实际验证环境**：macOS 15.6.1、arm64（Apple Silicon）原生运行；x86_64 二进制及 universal 包的 x86_64 切片已在本机通过 Rosetta 2 运行离线自测（3169 项通过 / 0 失败），**但未在真实 Intel 硬件上运行验证**；macOS 14.x 未实测
-- 不支持 Windows / Linux
+- 本表的 macOS 发布版不支持 Windows / Linux。Windows 端在独立分支 `windows-port` 开发中（C#/.NET 8，WPF + Core + xUnit；GitHub Actions `windows-latest` 已通过编译/单元测试/发布），尚未发布安装包、未做 Windows 实机验证，详见 [docs/WINDOWS_PORT.md](docs/WINDOWS_PORT.md)。
+
+### Windows 开发分支（进行中，非正式发布）
+
+`windows-port` 分支包含独立 clean-room 的 C#/.NET 8 Windows 实现：
+
+- `windows/src/SkydiveRE.Core`：跨平台 `net8.0` 核心（动作解析、流式模型客户端、安全门/复核、工作区、ASR 协议、任务引擎）。
+- `windows/src/SkydiveRE.Windows`：WPF Windows 应用（中文界面、抓屏、SendInput、UIA、托盘、批注覆盖层、语音/录制等原生层）。
+- `windows/tests/SkydiveRE.Core.Tests`：58 项 xUnit 离线测试。
+- `.github/workflows/windows-ci.yml`：`windows-latest` 上执行 Release 构建、测试与 self-contained win-x64 发布（当前 CI 结果见仓库 Actions）。
+
+Windows 版已补齐 WGC 抓屏 + GDI 回退、Media Foundation MP4（H.264/HEVC + AAC，失败回退 MJPEG AVI + 并排 WAV）、WinRT 系统语音优先（SAPI 回退）、Windows Hello 可选确认、全形状桌面批注、托盘/热键/单实例/开机启动与权限引导；CI 在 `windows-latest` 上执行构建、Core 单测、self-contained 发布与 CLI 自检（DPAPI/MP4 短写/能力探测）。**仍未在真实 Windows 桌面做 GUI、键鼠、录屏、语音硬件与多屏 DPI 实机验证，不能称为全功能已验证**；详情、对齐审计、构建命令与已知限制见 [docs/WINDOWS_PORT.md](docs/WINDOWS_PORT.md)。该分支不改变 `main` 与现有 macOS `v0.4.0` 发布资产。
 
 ### 校验下载文件（可选）
 

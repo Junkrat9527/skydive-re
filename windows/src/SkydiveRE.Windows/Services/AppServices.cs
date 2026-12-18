@@ -1,3 +1,4 @@
+using Action = System.Action;
 using System.Windows;
 using SkydiveRE.Core;
 using SkydiveRE.Windows.Native;

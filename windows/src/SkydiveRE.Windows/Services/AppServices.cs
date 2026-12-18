@@ -60,10 +60,12 @@ public sealed class AppServices : IDisposable
             try { SettingsStore.Save(Settings); } catch { }
         }
         Workspace = new WorkspaceStore(notesDir: Settings.EffectiveNotesDirectory);
+        try { StartupRegistration.Apply(Settings.LaunchAtLogin); } catch { }
         Checkpoints = new TaskCheckpointStore();
         CancelStaleCheckpoints();
         Capture = new ScreenCaptureService();
         Capture.CaptureError += msg => CaptureError?.Invoke(msg);
+        Capture.BackendStatusChanged += status => Workspace.AppendConnectionLog("capture", status);
         Accessibility = new AccessibilityService();
         Input = new InputSimulator();
         Platform = new DesktopPlatform(Capture, Accessibility, Input, Workspace);
@@ -132,7 +134,7 @@ public sealed class AppServices : IDisposable
     {
         Capture.ConfigureContinuous(Settings.ContinuousCaptureEnabled, Settings.ContinuousCaptureFPS,
             Settings.ContinuousCaptureMaxEdge, Settings.ContinuousCaptureQuality, Settings.DisplaySelectionMode,
-            Settings.DisplayUUID, Settings.CompositeVideoCursor);
+            Settings.DisplayUUID, Settings.CompositeVideoCursor, Settings.CaptureBackend);
     }
 
     public void ApplyObserverSettings()
@@ -154,6 +156,7 @@ public sealed class AppServices : IDisposable
         ApplyHotkeys();
         ApplyCaptureSettings();
         ApplyObserverSettings();
+        try { StartupRegistration.Apply(Settings.LaunchAtLogin); } catch { }
         SettingsChanged?.Invoke();
     }
 

@@ -10,6 +10,9 @@ public sealed class TrayService : IDisposable
     private readonly MainWindow _main;
     private readonly System.Windows.Forms.NotifyIcon _icon;
     private readonly System.Windows.Forms.ContextMenuStrip _menu;
+    private readonly System.Windows.Forms.ToolStripMenuItem _statusItem;
+    private readonly System.Windows.Forms.ToolStripMenuItem _recordItem;
+    private readonly System.Windows.Forms.ToolStripMenuItem _annotationItem;
     private readonly Action _exit;
     private bool _disposed;
 
@@ -19,17 +22,27 @@ public sealed class TrayService : IDisposable
         _main = main;
         _exit = exit;
         _menu = new System.Windows.Forms.ContextMenuStrip();
+        _statusItem = new System.Windows.Forms.ToolStripMenuItem("状态：就绪") { Enabled = false };
+        _menu.Items.Add(_statusItem);
+        _menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
         Add("显示输入胶囊", () => ShowMain());
         Add("打开面板", () => Dispatcher(() => new HubWindow(_services, _main).Show()));
         Add("设置", () => Dispatcher(() => new SettingsWindow(_services).ShowDialog()));
-        Add("切换桌面标注", () => Dispatcher(() => { _main.Show(); _main.Overlay.ToggleAnnotation(); }));
-        Add("开始 / 停止录制", () => Dispatcher(() =>
+        _annotationItem = Add("开始桌面标注", () => Dispatcher(() => { _main.Show(); _main.Overlay.ToggleAnnotation(); }));
+        _recordItem = Add("开始录制", () => Dispatcher(() =>
         {
             if (_services.Recorder.IsRecording) _ = _services.StopRecordingAsync();
             else _services.StartRecording();
         }));
+        Add("停止朗读 / 语音", () => Dispatcher(() =>
+        {
+            _services.Voice.StopSpeaking();
+            _ = _services.Voice.StopPushToTalkAsync();
+        }));
+        Add("紧急停止当前任务", () => Dispatcher(() => _services.EmergencyStop()));
         Add("权限与说明", () => Dispatcher(() => new PermissionsWindow(_services, onboarding: false).ShowDialog()));
         Add("退出 SkydiveRE", () => Dispatcher(_exit));
+        _menu.Opening += (_, _) => RefreshMenuState();
 
         System.Drawing.Icon icon;
         try
@@ -52,9 +65,23 @@ public sealed class TrayService : IDisposable
         };
     }
 
-    private void Add(string text, Action action)
+    private System.Windows.Forms.ToolStripMenuItem Add(string text, Action action)
     {
-        _menu.Items.Add(new System.Windows.Forms.ToolStripMenuItem(text, null, (_, _) => action()));
+        var item = new System.Windows.Forms.ToolStripMenuItem(text, null, (_, _) => action());
+        _menu.Items.Add(item);
+        return item;
+    }
+
+    private void RefreshMenuState()
+    {
+        try
+        {
+            var status = _services.Recorder.IsRecording ? "录制中" : _services.Voice.IsListening ? "正在语音输入" : _services.Voice.IsSpeaking ? "正在朗读" : "就绪";
+            _statusItem.Text = "状态：" + status + " · 采集后端：" + (_services.Capture.UsingWgc ? "WGC" : "GDI 回退");
+            _recordItem.Text = _services.Recorder.IsRecording ? "停止录制" : "开始录制";
+            _annotationItem.Text = _main.Overlay.IsInteractive ? "结束桌面标注" : "开始桌面标注";
+        }
+        catch { }
     }
 
     private void Dispatcher(Action action)

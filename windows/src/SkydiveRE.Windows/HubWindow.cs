@@ -117,8 +117,11 @@ public sealed class HubWindow : Window
         grid.Children.Add(ActionButton("权限与新手引导", () => new PermissionsWindow(_services).ShowDialog()));
         grid.Children.Add(ActionButton("朗读测试", () => _services.Voice.SpeakNotification("语音输出正常，这是一条测试朗读。")));
         grid.Children.Add(ActionButton("打开笔记目录", () => OpenPath(_services.Workspace.NotesDirectory)));
+        grid.Children.Add(ActionButton("打开 Ink 素材库", () => OpenPath(AppPaths.InkDir)));
         grid.Children.Add(ActionButton("打开录制目录", () => OpenPath(_services.Settings.EffectiveRecordingsDirectory)));
         grid.Children.Add(ActionButton("打开配置目录", () => OpenPath(AppPaths.RoamingRoot)));
+        grid.Children.Add(ActionButton("停止朗读", () => _services.Voice.StopSpeaking()));
+        grid.Children.Add(ActionButton("紧急停止", () => _services.EmergencyStop()));
         panel.Children.Add(Ui.Section("快捷操作", "也可以按全局启动器快捷键唤出此面板（默认 Ctrl+Alt+Space）。", grid));
         var latest = _services.Checkpoints.All().Take(5).ToList();
         var list = new StackPanel();
@@ -332,19 +335,25 @@ public sealed class HubWindow : Window
         var s = _services.Settings;
         var panel = new StackPanel();
         var status = new StackPanel();
-        status.Children.Add(Ui.T($"• 屏幕捕获：GDI BitBlt 抓屏（Windows 无 macOS 式屏幕录制授权弹窗；如被安全软件拦截会给出中文错误）", 12.5, wrap: true));
+        var captureStatus = _services.Capture.LastBackendStatus;
+        status.Children.Add(Ui.T($"• 屏幕捕获：WGC 支持={(_services.Capture.WgcSupported ? "是" : "否")}，当前后端={(_services.Capture.UsingWgc ? "WGC 连续采集" : "GDI BitBlt 回退")}" +
+                                 (string.IsNullOrWhiteSpace(captureStatus) ? "" : "（" + captureStatus + "）") +
+                                 "；受保护内容/锁定桌面时自动回退 GDI，Windows 无 macOS 式屏幕录制授权弹窗", 12.5, wrap: true));
         status.Children.Add(Ui.T($"• 界面自动化（UI Automation）：{(s.AccessibilityContextEnabled ? "已开启，仅采集当前活动窗口控件文本" : "已关闭")}；Windows 无 macOS 辅助功能 TCC 授权，但以管理员身份运行的目标程序可能拒绝普通权限输入（UIPI）", 12.5, wrap: true));
-        status.Children.Add(Ui.T($"• 麦克风：{(s.ASRMode is null or ASRMode.Off ? "语音识别关闭" : "在 Windows 设置 → 隐私和安全性 → 麦克风 中允许桌面应用访问")}", 12.5, wrap: true));
+        status.Children.Add(Ui.T($"• 麦克风：{(s.ASRMode is null or ASRMode.Off ? "语音识别关闭" : "在 Windows 设置 → 隐私和安全性 → 麦克风 中允许桌面应用访问")}；" + _services.Voice.DescribeSystemSpeechStatus(), 12.5, wrap: true));
+        status.Children.Add(Ui.T("• 录制：优先 Media Foundation MP4（H.264/HEVC + AAC，按分辨率/帧率/码率/分段）；HEVC 缺失回退 H.264；MP4 初始化或封装失败明确回退 MJPEG AVI + WAV。" + (_services.Recorder.LastUsedMp4 ? "最近一次成功输出 MP4。" : "当前/最近未输出 MP4。") + (_services.Recorder.LastFallbackMessage is { Length: > 0 } fb ? fb : ""), 12.5, wrap: true));
+        status.Children.Add(Ui.T($"• Windows Hello：{(s.UseWindowsHello ? "高风险确认框提供可选 Hello 验证（失败回退普通确认）" : "未启用，使用普通确认框")}；不绕过 UAC/安全桌面", 12.5, wrap: true));
         status.Children.Add(Ui.T($"• 输入监听与注入：使用低级钩子 + SendInput；系统不会弹出授权框，但部分安全软件可能提示", 12.5, wrap: true));
         status.Children.Add(Ui.T($"• 安全桌面 / UAC / 锁屏：检测到 Secure Desktop 或提升权限窗口时自动拒绝输入，绝不绕过", 12.5, wrap: true));
-        status.Children.Add(Ui.T($"• 全局快捷键：启动器 {(_services.Hotkeys.LauncherRegistered ? "已注册" : "未注册")}，停止 {(_services.Hotkeys.StopRegistered ? "已注册" : "未注册")}；冲突时会提示", 12.5, wrap: true));
+        status.Children.Add(Ui.T($"• 全局快捷键：启动器 {(_services.Hotkeys.LauncherRegistered ? "已注册" : "未注册")}，停止 {(_services.Hotkeys.StopRegistered ? "已注册" : "未注册")}；Ctrl+Shift 按住说话，双击 Esc 急停；冲突时会提示", 12.5, wrap: true));
+        status.Children.Add(Ui.T($"• 开机启动：{(s.LaunchAtLogin ? "已启用（当前用户启动项）" : "未启用")}", 12.5, wrap: true));
         status.Children.Add(Ui.T($"• API Key：Windows DPAPI 当前用户加密保存；未配置时文字输入仍可用", 12.5, wrap: true));
         panel.Children.Add(Ui.Section("权限与能力状态", "Windows 没有 macOS 的 TCC/辅助功能授权体系；以下条目说明当前实现与系统限制。", status));
         var links = new WrapPanel();
-        links.Children.Add(ActionButton("打开麦克风隐私设置", () => OpenSettingsPage("ms-settings:privacy-microphone")));
-        links.Children.Add(ActionButton("打开语音隐私设置", () => OpenSettingsPage("ms-settings:privacy-speech")));
+        foreach (var (title, uri) in WindowsPermissionGuide.Links)
+            links.Children.Add(ActionButton("打开" + title, () => OpenSettingsPage(uri)));
         links.Children.Add(ActionButton("查看新手引导", () => new PermissionsWindow(_services).ShowDialog()));
-        panel.Children.Add(Ui.Section("系统设置入口", "这些按钮只打开 Windows 自带设置页，不修改注册表或绕过权限。", links));
+        panel.Children.Add(Ui.Section("系统设置入口", "这些按钮只打开 Windows 自带设置页，不修改系统策略、不绕过权限。", links));
         return new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
     }
 

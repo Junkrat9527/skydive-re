@@ -2,14 +2,18 @@ using System.Collections.Concurrent;
 using System.Speech.Recognition;
 using System.Speech.Synthesis;
 using NAudio.Wave;
-using Action = System.Action;
 using SkydiveRE.Core;
+using SkydiveRE.Windows.Native;
+using Windows.Media.SpeechRecognition;
+using WinRtSpeechRecognizer = Windows.Media.SpeechRecognition.SpeechRecognizer;
+using Action = System.Action;
 
 namespace SkydiveRE.Windows.Services;
 
 /// <summary>
 /// 语音输入输出：按住说话（Ctrl+Shift 或按钮）、三种识别模式（关闭 / Windows 系统语音 / OpenAI 兼容批量 HTTP / 流式 WebSocket），
-/// 以及基于系统语音合成的关键结果朗读。任何异常都转成可读中文提示，不影响文字输入。
+/// 以及基于系统语音合成的关键结果朗读。系统语音识别/合成优先使用 WinRT 公开 API（SpeechRecognizer / SpeechSynthesizer），
+/// 不可用时回退 SAPI；麦克风实时采集走 WASAPI/WaveIn，任何异常都转成中文提示，不影响文字输入。
 /// </summary>
 public sealed class VoiceService : IDisposable
 {
@@ -22,17 +26,23 @@ public sealed class VoiceService : IDisposable
     private readonly ConcurrentQueue<string> _streamFinals = new();
     private string _streamPartial = "";
     private SpeechRecognitionEngine? _systemEngine;
+    private WinRtSpeechRecognizer? _winrtRecognizer;
+    private SpeechContinuousRecognitionSession? _winrtSession;
+    private int _systemGeneration;
+    private SystemSpeechBackend _systemBackend = SystemSpeechBackend.None;
     private readonly List<string> _systemTexts = new();
     private CancellationTokenSource? _sessionCts;
     private ASRMode _sessionMode = ASRMode.Off;
     private bool _listening;
     private bool _speaking;
     private SpeechSynthesizer? _synthesizer;
+    private WinRtTtsPlayer? _ttsPlayer;
     private string _lastSpoken = "";
     private DateTimeOffset _lastSpokenAt = DateTimeOffset.MinValue;
 
     public bool IsListening { get { lock (_lock) return _listening; } }
     public bool IsSpeaking { get { lock (_lock) return _speaking; } }
+    public SystemSpeechBackend LastSystemRecognitionBackend { get { lock (_lock) return _systemBackend; } }
     public event Action<bool>? ListeningChanged;
     public event Action<string>? PartialTranscript;
     public event Action<string>? FinalTranscript;
@@ -56,6 +66,7 @@ public sealed class VoiceService : IDisposable
 
     private static bool SystemSpeechAvailable()
     {
+        if (WinRtSpeechSupport.HasRecognitionLanguage()) return true;
         try
         {
             var installed = SpeechRecognitionEngine.InstalledRecognizers();
@@ -64,6 +75,13 @@ public sealed class VoiceService : IDisposable
         catch { return false; }
     }
 
+    /// <summary>设置/权限窗口显示的系统语音可用性摘要（WinRT 优先，SAPI 回退）。</summary>
+    public string DescribeSystemSpeechStatus() =>
+        WinRtSpeechSupport.DescribeAvailability(_settings().ASRLanguage);
+
+    public bool WinRtRecognitionAvailable => WinRtSpeechSupport.HasRecognitionLanguage();
+    public bool WinRtSynthesisAvailable => WinRtSpeechSupport.HasSynthesisVoice();
+
     public void StartPushToTalk()
     {
         var s = _settings();
@@ -71,6 +89,11 @@ public sealed class VoiceService : IDisposable
         if (mode == ASRMode.Off)
         {
             Error?.Invoke("语音识别未配置：请在 设置 → 语音识别 选择识别方式；当前仍可直接输入文字。");
+            return;
+        }
+        if (mode == ASRMode.SystemSpeech && !SystemSpeechAvailable())
+        {
+            Error?.Invoke(SystemSpeechPolicy.UnavailableMessage(true));
             return;
         }
         lock (_lock)
@@ -86,7 +109,7 @@ public sealed class VoiceService : IDisposable
         ListeningChanged?.Invoke(true);
         Info?.Invoke(mode switch
         {
-            ASRMode.SystemSpeech => "正在使用 Windows 系统语音识别监听…",
+            ASRMode.SystemSpeech => "正在启动 Windows 系统语音识别…",
             ASRMode.StreamingWS => "正在连接流式语音识别…",
             _ => "正在录音…"
         });
@@ -99,7 +122,7 @@ public sealed class VoiceService : IDisposable
         {
             if (mode == ASRMode.SystemSpeech)
             {
-                StartSystemRecognizer(s);
+                await StartSystemRecognizerAsync(s).ConfigureAwait(false);
                 return;
             }
             if (mode == ASRMode.StreamingWS)
@@ -184,7 +207,11 @@ public sealed class VoiceService : IDisposable
             if (e.Exception is not null) Error?.Invoke("麦克风录音停止：" + AppConfig.SanitizeForLog(e.Exception.Message));
         };
         _waveIn = waveIn;
-        try { waveIn.StartRecording(); }
+        try
+        {
+            waveIn.StartRecording();
+            Info?.Invoke("麦克风已开始采集（" + s.ASRSampleRate + "Hz / " + s.ASRChannels + "ch）");
+        }
         catch (Exception ex)
         {
             Error?.Invoke("无法打开麦克风（请检查 Windows 隐私设置 → 麦克风权限）：" + AppConfig.SanitizeForLog(ex.Message));
@@ -192,43 +219,212 @@ public sealed class VoiceService : IDisposable
         }
     }
 
-    private void StartSystemRecognizer(SkydiveRESettings s)
+    private async Task StartSystemRecognizerAsync(SkydiveRESettings s)
     {
+        string winrtError = "";
         try
         {
-            var installed = SpeechRecognitionEngine.InstalledRecognizers();
-            var culture = TryCulture(s.ASRLanguage);
-            var info = installed.FirstOrDefault(r => culture is not null && r.Culture.Name.Equals(culture.Name, StringComparison.OrdinalIgnoreCase))
-                ?? installed.FirstOrDefault();
-            if (info is null)
+            if (WinRtSpeechSupport.TryCreateRecognizer(s.ASRLanguage, out var recognizer, out var languageTag, out winrtError) &&
+                recognizer is not null)
             {
-                Error?.Invoke("系统未安装可用的 Windows 语音识别语言包，请在 设置 → 时间和语言 → 语音 安装后再试。");
-                CancelListeningInternal();
-                return;
-            }
-            var engine = new SpeechRecognitionEngine(info);
-            engine.LoadGrammar(new DictationGrammar());
-            engine.SpeechRecognized += (_, e) =>
-            {
-                var text = e.Result?.Text?.Trim();
-                if (!string.IsNullOrWhiteSpace(text))
+                var compile = await recognizer.CompileConstraintsAsync();
+                if (compile.Status != SpeechRecognitionResultStatus.Success)
                 {
-                    lock (_lock) _systemTexts.Add(text);
-                    PartialTranscript?.Invoke(string.Join("", _systemTexts));
+                    winrtError = "听写约束编译失败：" + DescribeRecognitionStatus(compile.Status);
                 }
-            };
-            engine.RecognizeCompleted += (_, e) =>
-            {
-                if (e.Error is not null) Error?.Invoke("系统语音识别错误：" + e.Error.Message);
-            };
-            engine.SetInputToDefaultAudioDevice();
-            engine.RecognizeAsync(RecognizeMode.Multiple);
-            _systemEngine = engine;
+                else
+                {
+                    var gen = Interlocked.Increment(ref _systemGeneration);
+                    var session = recognizer.ContinuousRecognitionSession;
+                    var captureGen = gen;
+                    session.ResultGenerated += (_, args) => OnWinRtResultGenerated(captureGen, args);
+                    session.Completed += (_, args) => OnWinRtCompleted(captureGen, args);
+                    lock (_lock)
+                    {
+                        _winrtRecognizer = recognizer;
+                        _winrtSession = session;
+                        _systemBackend = SystemSpeechBackend.WinRt;
+                    }
+                    try
+                    {
+                        await session.StartAsync();
+                    }
+                    catch (Exception ex)
+                    {
+                        winrtError = "WinRT 连续识别启动失败：" + AppConfig.SanitizeForLog(ex.Message);
+                        lock (_lock)
+                        {
+                            if (ReferenceEquals(_winrtRecognizer, recognizer))
+                            {
+                                _winrtRecognizer = null;
+                                _winrtSession = null;
+                                _systemBackend = SystemSpeechBackend.None;
+                            }
+                        }
+                        try { recognizer.Dispose(); } catch { }
+                        recognizer = null;
+                    }
+                    if (recognizer is null)
+                    {
+                        // WinRT 失败 → 落到下方 SAPI 回退
+                    }
+                    else
+                    {
+                        if (!IsListening)
+                        {
+                            await StopWinRtSessionAsync(session).ConfigureAwait(false);
+                            Interlocked.Increment(ref _systemGeneration);
+                            lock (_lock)
+                            {
+                                if (ReferenceEquals(_winrtRecognizer, recognizer))
+                                {
+                                    _winrtRecognizer = null;
+                                    _winrtSession = null;
+                                    _systemBackend = SystemSpeechBackend.None;
+                                }
+                            }
+                            try { recognizer.Dispose(); } catch { }
+                            return;
+                        }
+                        _workspace.AppendConnectionLog("asr", $"系统语音识别使用 WinRT（{languageTag}）");
+                        Info?.Invoke($"正在使用 Windows 系统语音识别（WinRT，{languageTag}）监听…");
+                        return;
+                    }
+                }
+                try { recognizer.Dispose(); } catch { }
+            }
         }
         catch (Exception ex)
         {
-            Error?.Invoke("Windows 系统语音识别不可用：" + AppConfig.SanitizeForLog(ex.Message) + "。请在系统设置安装语音语言包，或改用批量/流式识别。");
+            winrtError = AppConfig.SanitizeForLog(ex.Message);
+            lock (_lock)
+            {
+                var stale = _winrtRecognizer;
+                _winrtRecognizer = null;
+                _winrtSession = null;
+                _systemBackend = SystemSpeechBackend.None;
+                try { stale?.Dispose(); } catch { }
+            }
+        }
+
+        // WinRT 不可用 → SAPI 回退
+        try
+        {
+            StartSapiRecognizer(s);
+            if (!string.IsNullOrWhiteSpace(winrtError))
+            {
+                _workspace.AppendConnectionLog("asr", "WinRT 系统语音识别不可用，已回退 SAPI：" + AppConfig.SanitizeForLog(winrtError));
+                Info?.Invoke("WinRT 系统语音识别不可用，已回退 SAPI：" + AppConfig.SanitizeForLog(winrtError));
+            }
+            else
+            {
+                _workspace.AppendConnectionLog("asr", "系统语音识别使用 SAPI 回退");
+                Info?.Invoke("正在使用 Windows 系统语音识别（SAPI 回退）监听…");
+            }
+        }
+        catch (Exception ex)
+        {
+            var detail = string.IsNullOrWhiteSpace(winrtError)
+                ? AppConfig.SanitizeForLog(ex.Message)
+                : AppConfig.SanitizeForLog(winrtError + "；SAPI：" + ex.Message);
+            Error?.Invoke(SystemSpeechPolicy.UnavailableMessage(true) + "（" + detail + "）");
             CancelListeningInternal();
+        }
+    }
+
+    private void OnWinRtResultGenerated(int generation, SpeechContinuousRecognitionResultGeneratedEventArgs args)
+    {
+        if (generation != Volatile.Read(ref _systemGeneration)) return;
+        var result = args.Result;
+        if (result is null) return;
+        if (result.Status != SpeechRecognitionResultStatus.Success)
+        {
+            if (result.Status is SpeechRecognitionResultStatus.MicrophoneUnavailable or SpeechRecognitionResultStatus.NetworkFailure)
+                Error?.Invoke("系统语音识别错误：" + DescribeRecognitionStatus(result.Status));
+            return;
+        }
+        var text = result.Text?.Trim();
+        if (string.IsNullOrWhiteSpace(text)) return;
+        string joined;
+        lock (_lock)
+        {
+            if (generation != _systemGeneration) return;
+            _systemTexts.Add(text);
+            joined = string.Join("", _systemTexts);
+        }
+        PartialTranscript?.Invoke(joined);
+    }
+
+    private void OnWinRtCompleted(int generation, SpeechContinuousRecognitionCompletedEventArgs args)
+    {
+        if (generation != Volatile.Read(ref _systemGeneration)) return;
+        if (args.Status is SpeechRecognitionResultStatus.Success or SpeechRecognitionResultStatus.UserCanceled) return;
+        Error?.Invoke("系统语音识别结束：" + DescribeRecognitionStatus(args.Status));
+    }
+
+    private static async Task StopWinRtSessionAsync(SpeechContinuousRecognitionSession session)
+    {
+        var stopTask = Task.Run(async () =>
+        {
+            try { await session.StopAsync(); } catch { }
+        });
+        if (await Task.WhenAny(stopTask, Task.Delay(2000)).ConfigureAwait(false) != stopTask)
+        {
+            try { await session.CancelAsync(); } catch { }
+        }
+    }
+
+    private static string DescribeRecognitionStatus(SpeechRecognitionResultStatus status) => status switch
+    {
+        SpeechRecognitionResultStatus.Success => "成功",
+        SpeechRecognitionResultStatus.TopicLanguageNotSupported => "系统语音包不支持所选语言",
+        SpeechRecognitionResultStatus.GrammarLanguageMismatch => "语法语言不匹配",
+        SpeechRecognitionResultStatus.GrammarCompilationFailure => "约束编译失败",
+        SpeechRecognitionResultStatus.AudioQualityFailure => "音频质量不足",
+        SpeechRecognitionResultStatus.UserCanceled => "已取消",
+        SpeechRecognitionResultStatus.TimeoutExceeded => "识别超时",
+        SpeechRecognitionResultStatus.NetworkFailure => "在线语音服务网络失败（可检查网络或安装离线语音包）",
+        SpeechRecognitionResultStatus.MicrophoneUnavailable => "麦克风不可用（请检查 Windows 隐私设置 → 麦克风）",
+        _ => status.ToString()
+    };
+
+    private void StartSapiRecognizer(SkydiveRESettings s)
+    {
+        var installed = SpeechRecognitionEngine.InstalledRecognizers();
+        var culture = TryCulture(s.ASRLanguage);
+        var info = installed.FirstOrDefault(r => culture is not null && r.Culture.Name.Equals(culture.Name, StringComparison.OrdinalIgnoreCase))
+            ?? installed.FirstOrDefault(r => r.Culture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase))
+            ?? installed.FirstOrDefault();
+        if (info is null)
+        {
+            throw new InvalidOperationException("系统未安装可用的 SAPI 语音识别语言包");
+        }
+        var engine = new SpeechRecognitionEngine(info);
+        engine.LoadGrammar(new DictationGrammar());
+        engine.SpeechRecognized += (_, e) =>
+        {
+            var text = e.Result?.Text?.Trim();
+            if (!string.IsNullOrWhiteSpace(text))
+            {
+                string joined;
+                lock (_lock)
+                {
+                    _systemTexts.Add(text);
+                    joined = string.Join("", _systemTexts);
+                }
+                PartialTranscript?.Invoke(joined);
+            }
+        };
+        engine.RecognizeCompleted += (_, e) =>
+        {
+            if (e.Error is not null) Error?.Invoke("系统语音识别错误：" + e.Error.Message);
+        };
+        engine.SetInputToDefaultAudioDevice();
+        engine.RecognizeAsync(RecognizeMode.Multiple);
+        lock (_lock)
+        {
+            _systemEngine = engine;
+            _systemBackend = SystemSpeechBackend.Sapi;
         }
     }
 
@@ -278,6 +474,8 @@ public sealed class VoiceService : IDisposable
         WaveInEvent? waveIn;
         StreamingASRSession? streamSession;
         SpeechRecognitionEngine? systemEngine;
+        WinRtSpeechRecognizer? winrtRecognizer;
+        SpeechContinuousRecognitionSession? winrtSession;
         MemoryStream? pcm;
         CancellationTokenSource? cts;
         lock (_lock)
@@ -288,6 +486,8 @@ public sealed class VoiceService : IDisposable
             waveIn = _waveIn; _waveIn = null;
             streamSession = _streamSession; _streamSession = null;
             systemEngine = _systemEngine; _systemEngine = null;
+            winrtRecognizer = _winrtRecognizer; _winrtRecognizer = null;
+            winrtSession = _winrtSession; _winrtSession = null;
             pcm = _pcm; _pcm = null;
             cts = _sessionCts; _sessionCts = null;
         }
@@ -296,6 +496,18 @@ public sealed class VoiceService : IDisposable
         {
             if (mode == ASRMode.SystemSpeech)
             {
+                if (winrtSession is not null)
+                {
+                    await StopWinRtSessionAsync(winrtSession).ConfigureAwait(false);
+                    // 给 WinRT 留一点时间投递最后一条识别结果
+                    await Task.Delay(250).ConfigureAwait(false);
+                }
+                if (winrtRecognizer is not null || winrtSession is not null)
+                {
+                    Interlocked.Increment(ref _systemGeneration);
+                    lock (_lock) _systemBackend = SystemSpeechBackend.None;
+                    try { winrtRecognizer?.Dispose(); } catch { }
+                }
                 if (systemEngine is not null)
                 {
                     try
@@ -305,6 +517,7 @@ public sealed class VoiceService : IDisposable
                     }
                     catch { }
                     try { systemEngine.Dispose(); } catch { }
+                    lock (_lock) _systemBackend = SystemSpeechBackend.None;
                 }
                 string text;
                 lock (_lock) text = string.Join("", _systemTexts).Trim();
@@ -422,6 +635,8 @@ public sealed class VoiceService : IDisposable
 
     private void CancelListeningInternal()
     {
+        WinRtSpeechRecognizer? winrtRecognizer = null;
+        SpeechContinuousRecognitionSession? winrtSession = null;
         lock (_lock)
         {
             _listening = false;
@@ -430,10 +645,24 @@ public sealed class VoiceService : IDisposable
             _pcm?.Dispose(); _pcm = null;
             try { _systemEngine?.Dispose(); } catch { }
             _systemEngine = null;
+            winrtRecognizer = _winrtRecognizer;
+            winrtSession = _winrtSession;
+            _winrtRecognizer = null;
+            _winrtSession = null;
+            _systemBackend = SystemSpeechBackend.None;
+            Interlocked.Increment(ref _systemGeneration);
             try { _sessionCts?.Cancel(); } catch { }
             _sessionCts?.Dispose(); _sessionCts = null;
             if (_streamSession is not null) { try { _streamSession.Close(); } catch { } _streamSession = null; }
         }
+        if (winrtSession is not null)
+        {
+            _ = Task.Run(async () =>
+            {
+                try { await winrtSession.CancelAsync(); } catch { }
+            });
+        }
+        try { winrtRecognizer?.Dispose(); } catch { }
         ListeningChanged?.Invoke(false);
     }
 
@@ -445,6 +674,7 @@ public sealed class VoiceService : IDisposable
 
     public void StopSpeaking()
     {
+        try { _ttsPlayer?.Stop(); } catch { }
         try { _synthesizer?.SpeakAsyncCancelAll(); } catch { }
         lock (_lock) _speaking = false;
     }
@@ -480,12 +710,49 @@ public sealed class VoiceService : IDisposable
         if (text == _lastSpoken && now - _lastSpokenAt < TimeSpan.FromSeconds(3)) return;
         _lastSpoken = text;
         _lastSpokenAt = now;
+        _ = SpeakTextAsync(text, s);
+    }
+
+    private async Task SpeakTextAsync(string text, SkydiveRESettings s)
+    {
+        try
+        {
+            if (_ttsPlayer is null)
+            {
+                _ttsPlayer = new WinRtTtsPlayer();
+                _ttsPlayer.Completed += () => { lock (_lock) _speaking = false; };
+                _ttsPlayer.Failed += msg =>
+                {
+                    lock (_lock) _speaking = false;
+                    _workspace.AppendAudit("speech-error", "朗读失败：" + msg);
+                };
+            }
+            lock (_lock) _speaking = true;
+            var result = await _ttsPlayer.SpeakAsync(text, s.SpeechRate, s.SpeechVolume, s.SpeechVoice).ConfigureAwait(false);
+            if (result.Started) return;
+            if (result.Cancelled)
+            {
+                lock (_lock) _speaking = false;
+                return;
+            }
+            // WinRT TTS 不可用/失败 → SAPI 回退
+            SpeakWithSapi(text, s, result.Error);
+        }
+        catch (Exception ex)
+        {
+            SpeakWithSapi(text, s, AppConfig.SanitizeForLog(ex.Message));
+        }
+    }
+
+    private void SpeakWithSapi(string text, SkydiveRESettings s, string? winrtError)
+    {
         try
         {
             if (_synthesizer is null)
             {
                 _synthesizer = new SpeechSynthesizer();
                 _synthesizer.SetOutputToDefaultAudioDevice();
+                _synthesizer.SpeakCompleted += (_, _) => { lock (_lock) _speaking = false; };
             }
             try
             {
@@ -494,17 +761,20 @@ public sealed class VoiceService : IDisposable
                     _synthesizer.SelectVoice(s.SpeechVoice);
                 else
                 {
-                    var zh = voices.FirstOrDefault(v => v.Enabled && (v.VoiceInfo.Culture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase)));
+                    var zh = voices.FirstOrDefault(v => v.Enabled && v.VoiceInfo.Culture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase));
                     if (zh is not null) _synthesizer.SelectVoice(zh.VoiceInfo.Name);
                 }
             }
             catch { }
-            _synthesizer.Volume = (int)Math.Round(Math.Clamp(s.SpeechVolume, 0, 1) * 100);
-            _synthesizer.Rate = (int)Math.Round(Math.Clamp((s.SpeechRate - 0.5) * 4, -3, 3));
+            _synthesizer.Volume = SystemSpeechPolicy.SapiVolume(s.SpeechVolume);
+            _synthesizer.Rate = SystemSpeechPolicy.SapiRate(s.SpeechRate);
             _synthesizer.SpeakAsyncCancelAll();
             lock (_lock) _speaking = true;
-            _synthesizer.SpeakCompleted += (_, _) => { lock (_lock) _speaking = false; };
             _synthesizer.SpeakAsync(text);
+            if (!string.IsNullOrWhiteSpace(winrtError))
+            {
+                _workspace.AppendConnectionLog("speech", "WinRT 语音合成不可用，已回退 SAPI：" + AppConfig.SanitizeForLog(winrtError));
+            }
         }
         catch (Exception ex)
         {
@@ -516,6 +786,8 @@ public sealed class VoiceService : IDisposable
     public void Dispose()
     {
         CancelListeningInternal();
+        try { _ttsPlayer?.Dispose(); } catch { }
+        _ttsPlayer = null;
         try { _synthesizer?.Dispose(); } catch { }
         _synthesizer = null;
     }

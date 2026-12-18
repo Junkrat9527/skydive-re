@@ -1,9 +1,12 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using NAudio.Wave;
 using SkydiveRE.Core;
+using SkydiveRE.Windows.Native;
 using SkydiveRE.Windows.Services;
 
 namespace SkydiveRE.Windows;
@@ -20,6 +23,9 @@ public sealed class SettingsWindow : Window
     private readonly Label _modelTestResult = new() { Foreground = Ui.B(Ui.Sub), FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
     private readonly Label _status = new() { Foreground = Ui.B(Ui.Red), FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock _asrDetail;
+    private TextBlock _asrStatus = null!;
+    private TextBlock _helloStatus = null!;
+    private TextBlock _voiceStatus = null!;
     private string _selectedVoice = "";
 
     public SettingsWindow(AppServices services)
@@ -96,18 +102,51 @@ public sealed class SettingsWindow : Window
         root.Children.Add(Ui.Scroll(content));
         Content = root;
         if (_combo.TryGetValue("ASRMode", out var asrCombo))
-            asrCombo.SelectionChanged += (_, _) => UpdateAsrDetail();
+            asrCombo.SelectionChanged += (_, _) => { UpdateAsrDetail(); UpdateAsrStatus(); };
+        Loaded += (_, _) =>
+        {
+            UpdateAsrStatus();
+            _ = RefreshHelloStatusAsync();
+        };
     }
 
     private void UpdateAsrDetail()
     {
-        if (_combo.TryGetValue("ASRMode", out var combo) && combo.SelectedItem is ComboBoxItem item && _asrDetail is not null)
+        if (_combo.TryGetValue("ASRMode", out var combo) && _asrDetail is not null)
         {
-            // 从 ToString 不一定能还原枚举，直接按索引映射
             var modes = Enum.GetValues<ASRMode>();
             if (combo.SelectedIndex >= 0 && combo.SelectedIndex < modes.Length)
                 _asrDetail.Text = modes[combo.SelectedIndex].Detail();
         }
+    }
+
+    private void UpdateAsrStatus()
+    {
+        if (_asrStatus is null) return;
+        var mode = _combo.TryGetValue("ASRMode", out var combo) ? SelectedEnum(combo, ASRMode.Off) : ASRMode.Off;
+        var available = mode switch
+        {
+            ASRMode.Off => true,
+            ASRMode.SystemSpeech => _services.Voice.IsAvailableForMode(ASRMode.SystemSpeech),
+            ASRMode.BatchHTTP => !string.IsNullOrWhiteSpace(_text["ASRBaseURL"].Text) && !string.IsNullOrWhiteSpace(_text["ASRModel"].Text),
+            ASRMode.StreamingWS => !string.IsNullOrWhiteSpace(_text["ASRWSURL"].Text),
+            _ => false
+        };
+        _asrStatus.Foreground = Ui.B(available ? Ui.Green : Ui.Orange);
+        _asrStatus.Text = (mode == ASRMode.Off ? "识别方式：关闭（文字输入仍可用）" : available ? "配置检查：当前模式所需地址/系统语音包已满足" : "配置检查：当前模式缺少必要地址、模型或系统语音包")
+            + "；" + _services.Voice.DescribeSystemSpeechStatus();
+    }
+
+    private async Task RefreshHelloStatusAsync()
+    {
+        if (_helloStatus is null) return;
+        var availability = await WindowsHelloService.CheckAvailabilityAsync();
+        if (!IsLoaded) return;
+        _helloStatus.Text = "当前状态：" + WindowsHelloPolicy.AvailabilityText(availability) +
+                            (_original.UseWindowsHello && availability == WindowsHelloAvailability.Available
+                                ? "；高风险确认框会显示 Hello 验证按钮，失败回退普通确认"
+                                : "；仍使用普通确认框");
+        _helloStatus.Foreground = Ui.B(availability == WindowsHelloAvailability.Available ? Ui.Sub : Ui.Orange);
     }
 
     private TextBox TextBox(string key, string initial, bool password = false, bool multiline = false, double height = 0)
@@ -222,7 +261,10 @@ public sealed class SettingsWindow : Window
             Ui.Field("音频格式", TextBox("ASRFormat", _original.ASRFormat))));
         panel.Children.Add(CheckBox("ASRFallback", "流式识别失败时自动回退到整段 HTTP 转写", _original.ASRFallbackEnabled));
         panel.Children.Add(CheckBox("AutoSendVoice", "语音识别完成后自动发送任务", _original.AutoSendVoice));
-        return Ui.Section("语音识别（ASR）", "关闭时仍可文字输入；未配置或系统缺少语音包会给出中文提示。", panel) is var card ? TagAsr(card, detail) : card;
+        _asrStatus = Ui.T("", 12, color: Ui.Sub, wrap: true);
+        panel.Children.Add(_asrStatus);
+        panel.Children.Add(Ui.Row(Ui.Btn("检查 ASR 配置与系统语音包", () => UpdateAsrStatus(), ghost: true)));
+        return Ui.Section("语音识别（ASR）", "关闭时仍可文字输入；系统语音识别优先 WinRT SpeechRecognizer（SAPI 回退），未安装语音包会给出中文提示。", panel) is var card ? TagAsr(card, detail) : card;
     }
 
     private static Border TagAsr(Border card, TextBlock detail)
@@ -264,12 +306,14 @@ public sealed class SettingsWindow : Window
             Ui.Field("指定显示器", Combo("DisplayUUID", displays, currentUuid, d => displayLabels.TryGetValue(d, out var label) ? label : d), "仅在“指定显示器”模式下生效。")));
         panel.Children.Add(CheckBox("CompositeCursor", "截图时合成鼠标指针", _original.CompositeVideoCursor));
         panel.Children.Add(CheckBox("ContinuousCapture", "启用连续最新帧缓存（避免每次临时抓屏闪烁）", _original.ContinuousCaptureEnabled));
+        panel.Children.Add(Ui.Field("采集后端（WGC 优先，GDI 回退）", Combo("CaptureBackend", Enum.GetValues<CaptureBackend>(), _original.CaptureBackend, b => b.DisplayName()),
+            "自动：Windows 10 2004+ 用 Windows.Graphics.Capture 连续采集，受保护内容/失败时自动回退 GDI BitBlt；也可强制 GDI 排障。"));
         panel.Children.Add(Grid(
             Ui.Field("连续抓帧 FPS（1–10）", TextBox("ContinuousFPS", _original.ContinuousCaptureFPS.ToString())),
             Ui.Field("截图最长边（像素）", TextBox("ContinuousEdge", _original.ContinuousCaptureMaxEdge.ToString())),
             Ui.Field("截图 JPEG 质量（0.1–1）", TextBox("ContinuousQuality", _original.ContinuousCaptureQuality.ToString(CultureInfo.InvariantCulture)))));
-        panel.Children.Add(Ui.T("当前 Windows 实现使用 GDI BitBlt + 连续缓存（未启用 WGC/DXGI 连续流）；依赖真实 Windows 桌面环境，CI 仅验证编译。", 12, color: Ui.Sub, wrap: true));
-        return Ui.Section("屏幕捕捉与显示", "多显示器坐标按物理像素映射；混合 DPI 与负坐标显示器由系统虚拟桌面处理。", panel);
+        panel.Children.Add(Ui.T($"当前 WGC 支持：{(_services.Capture.WgcSupported ? "是" : "否（可能系统低于 Win10 2004）")}；最近后端状态：{(_services.Capture.LastBackendStatus is { Length: > 0 } status ? status : "尚未采集")}。WGC 依赖真实桌面，CI 仅编译验证。", 12, color: Ui.Sub, wrap: true));
+        return Ui.Section("屏幕捕捉与显示", "WGC 连续采集 + GDI 回退；多显示器按物理像素/虚拟桌面映射，支持负坐标与 Per-Monitor V2 DPI。", panel);
     }
 
     private Border BuildInputSection()
@@ -285,7 +329,20 @@ public sealed class SettingsWindow : Window
         panel.Children.Add(CheckBox("PauseOnPhysical", "检测到真实键鼠输入时自动暂停（注入事件不会自触发）", _original.PauseOnPhysicalInput));
         panel.Children.Add(CheckBox("PTT", "启用 Ctrl+Shift 按住说话（用键盘钩子检测，不抢占系统热键）", _original.ControlShiftPTTEnabled));
         panel.Children.Add(CheckBox("PostKeyboard", "键盘输入优先投递到目标窗口（失败回退前景）", _original.PostKeyboardToTargetProcess));
-        panel.Children.Add(Ui.Field("麦克风设备（留空为系统默认）", TextBox("AudioInputDevice", _original.AudioInputDevice)));
+        var micDevices = new List<string> { "" };
+        try
+        {
+            for (var i = 0; i < WaveIn.DeviceCount; i++)
+            {
+                var name = WaveIn.GetCapabilities(i).ProductName;
+                if (!string.IsNullOrWhiteSpace(name) && !micDevices.Contains(name)) micDevices.Add(name);
+            }
+        }
+        catch { }
+        if (!string.IsNullOrWhiteSpace(_original.AudioInputDevice) && !micDevices.Contains(_original.AudioInputDevice))
+            micDevices.Add(_original.AudioInputDevice);
+        var micSelected = micDevices.Contains(_original.AudioInputDevice) ? _original.AudioInputDevice : "";
+        panel.Children.Add(Ui.Field("麦克风设备（用于语音识别与录制）", Combo("AudioInputDevice", micDevices, micSelected, d => d.Length == 0 ? "系统默认输入设备" : d)));
         return Ui.Section("输入与暂停", "输入执行通过 SendInput 注入并带注入标记；安全桌面/UAC/凭据界面/管理员前台窗口默认拒绝输入。", panel);
     }
 
@@ -298,7 +355,10 @@ public sealed class SettingsWindow : Window
         panel.Children.Add(Grid(
             Ui.Field("高风险确认超时（秒）", TextBox("ConfirmTimeout", _original.ConfirmationTimeoutSeconds.ToString())),
             Ui.Field("", CheckBox("DryRun", "默认仅演练（不执行真实输入）", _original.DryRunByDefault))));
-        panel.Children.Add(Ui.T("标准模式：高风险动作弹出确认框，超时自动拒绝；严格模式：高风险直接阻断。模型复核只能升级为阻断，不能绕过本地规则。", 12, color: Ui.Sub, wrap: true));
+        panel.Children.Add(CheckBox("WindowsHello", "高风险确认时提供 Windows Hello 验证（可选；失败/不可用自动回退普通确认）", _original.UseWindowsHello));
+        _helloStatus = Ui.T("正在检测 Windows Hello 可用性…", 12, color: Ui.Sub, wrap: true);
+        panel.Children.Add(_helloStatus);
+        panel.Children.Add(Ui.T("标准模式：高风险动作弹出确认框，超时自动拒绝；严格模式：高风险直接阻断。Windows Hello 仅作为附加确认，不会绕过本地规则或安全桌面/UAC；模型复核只能升级为阻断。", 12, color: Ui.Sub, wrap: true));
         return Ui.Section("安全复核", "本地规则 + 可选模型复核；任何模式都不绕过 Windows 安全桌面或 UAC。", panel);
     }
 
@@ -312,15 +372,33 @@ public sealed class SettingsWindow : Window
             voices.AddRange(synth.GetInstalledVoices().Where(v => v.Enabled).Select(v => v.VoiceInfo.Name));
         }
         catch { }
+        try
+        {
+            var winrtVoices = global::Windows.Media.SpeechSynthesis.SpeechSynthesizer.AllVoices;
+            if (winrtVoices is not null)
+            {
+                foreach (var v in winrtVoices)
+                {
+                    var name = string.IsNullOrWhiteSpace(v.DisplayName) ? v.Id : v.DisplayName;
+                    if (!string.IsNullOrWhiteSpace(name) && !voices.Contains(name)) voices.Add(name);
+                }
+            }
+        }
+        catch { }
+        if (!string.IsNullOrWhiteSpace(_original.SpeechVoice) && !voices.Contains(_original.SpeechVoice)) voices.Add(_original.SpeechVoice);
         _selectedVoice = voices.Contains(_original.SpeechVoice) ? _original.SpeechVoice : "";
         var panel = new StackPanel();
         panel.Children.Add(Grid(
             Ui.Field("朗读策略", Combo("SpeechPolicy", policies, _original.SpeechOutputPolicy, p => p.DisplayName())),
-            Ui.Field("语音（系统已安装音色）", Combo("SpeechVoice", voices, _selectedVoice, v => v.Length == 0 ? "自动选择中文音色" : v)),
+            Ui.Field("语音（WinRT/SAPI 已安装音色）", Combo("SpeechVoice", voices, _selectedVoice, v => v.Length == 0 ? "自动选择中文音色" : v)),
             Ui.Field("语速（0.1–1.0）", TextBox("SpeechRate", _original.SpeechRate.ToString(CultureInfo.InvariantCulture))),
             Ui.Field("音量（0–1）", TextBox("SpeechVolume", _original.SpeechVolume.ToString(CultureInfo.InvariantCulture))),
             Ui.Field("最大朗读字数（40–1000）", TextBox("SpeechMaxChars", _original.SpeechMaxChars.ToString()))));
-        panel.Children.Add(Ui.T("朗读前会清洗动作协议、JSON、网址与 Markdown；正在语音监听或安全审批时会自动静音防回声。使用 Windows 系统语音合成，不需要联网。", 12, color: Ui.Sub, wrap: true));
+        _voiceStatus = Ui.T("系统语音合成：" + _services.Voice.DescribeSystemSpeechStatus(), 12, color: Ui.Sub, wrap: true);
+        panel.Children.Add(_voiceStatus);
+        panel.Children.Add(Ui.Row(Ui.Btn("朗读测试", () => _services.Voice.SpeakNotification("语音输出正常，这是一条测试朗读。"), ghost: true),
+            Ui.Btn("停止朗读", () => _services.Voice.StopSpeaking(), ghost: true)));
+        panel.Children.Add(Ui.T("朗读前会清洗动作协议、JSON、网址与 Markdown；优先使用 WinRT SpeechSynthesizer（中文音色、可停止打断），不可用时回退 SAPI。正在语音监听或安全审批时会自动静音防回声。", 12, color: Ui.Sub, wrap: true));
         return Ui.Section("语音朗读（TTS）", "只朗读关键结果、澄清提问与阻断/错误提示；可随时被停止或新任务打断。", panel);
     }
 
@@ -333,10 +411,10 @@ public sealed class SettingsWindow : Window
         panel.Children.Add(CheckBox("SaveRecordings", "保存任务录屏到本机目录", _original.SaveTaskRecordings));
         panel.Children.Add(Grid(
             Ui.Field("分辨率", Combo("RecordingResolution", resolutions, _original.RecordingResolution, r => r.DisplayName())),
-            Ui.Field("编码器（UI 预留）", Combo("RecordingCodec", codecs, _original.RecordingCodec, c => c.DisplayName())),
+            Ui.Field("视频编码器", Combo("RecordingCodec", codecs, _original.RecordingCodec, c => c.DisplayName()), "HEVC 不可用时自动回退 H.264 并明确提示。"),
             Ui.Field("录制音频", Combo("RecordingAudio", audioModes, _original.RecordingAudioMode, a => a.DisplayName())),
             Ui.Field("帧率（1–60）", TextBox("RecordFPS", _original.RecordFPS.ToString())),
-            Ui.Field("画质（0.1–1）", TextBox("RecordQuality", _original.RecordQuality.ToString(CultureInfo.InvariantCulture)))));
+            Ui.Field("画质（0.1–1，决定码率/JPEG 质量）", TextBox("RecordQuality", _original.RecordQuality.ToString(CultureInfo.InvariantCulture)))));
         panel.Children.Add(Grid(
             Ui.Field("麦克风增益（0–2）", TextBox("MicGain", _original.RecordingMicGain.ToString(CultureInfo.InvariantCulture))),
             Ui.Field("系统声音增益（0–2）", TextBox("SystemGain", _original.RecordingSystemGain.ToString(CultureInfo.InvariantCulture))),
@@ -346,8 +424,11 @@ public sealed class SettingsWindow : Window
         panel.Children.Add(CheckBox("SplitLong", "长录制自动分段", _original.SplitLongRecordings));
         panel.Children.Add(CheckBox("RecordAfter", "任务结束后保留尾段录制", _original.RecordAfterTaskEnds));
         panel.Children.Add(Ui.Field("录制目录（留空使用本机默认）", TextBox("RecordingsDir", _original.RecordingsDirectory)));
-        panel.Children.Add(Ui.T("当前 Windows 实现：视频为真实 MJPEG AVI 分段文件，音频为并排 WAV（麦克风/系统声/混音），尚未封装 H.264/HEVC MP4 与 AAC 音轨；编码器选项仅预留，不谎报生成 MP4。", 12, color: Ui.Orange, wrap: true));
-        return Ui.Section("录屏与录音", "使用 WASAPI 采集麦克风与系统回环声；录屏文件保存到本地目录。", panel);
+        panel.Children.Add(Ui.Row(
+            Ui.Btn("打开录制目录", () => OpenFolder(string.IsNullOrWhiteSpace(_text["RecordingsDir"].Text) ? AppPaths.RecordingsDir : _text["RecordingsDir"].Text.Trim()), ghost: true),
+            Ui.Btn("恢复默认目录", () => { _text["RecordingsDir"].Text = ""; }, ghost: true)));
+        panel.Children.Add(Ui.T("录制优先 Media Foundation MP4：H.264/HEVC 视频 + AAC 音轨（麦克风/系统声音可混为单轨或双音轨），按分辨率/帧率/码率/分段时长保存；HEVC 编码器缺失自动回退 H.264 并提示。MP4 初始化或封装失败会明确回退 MJPEG AVI + 并排 WAV（不假装 MP4 成功）。", 12, color: Ui.Sub, wrap: true));
+        return Ui.Section("录屏与录音", "使用 WASAPI 采集麦克风与系统回环声；录制文件保存在会话子目录 task-yyyyMMdd-HHmmss 中。", panel);
     }
 
     private Border BuildHotkeySection()
@@ -383,9 +464,12 @@ public sealed class SettingsWindow : Window
             Ui.Field("标注自动淡出（秒，0 关闭）", TextBox("AnnotationFade", _original.AnnotationAutoFadeSeconds.ToString(CultureInfo.InvariantCulture))),
             Ui.Field("标注自动清空（秒，0 关闭）", TextBox("AnnotationClear", _original.AnnotationAutoClearSeconds.ToString(CultureInfo.InvariantCulture)))));
         panel.Children.Add(CheckBox("KeepSessions", "窗口隐藏时保持会话运行", _original.KeepSessionsActiveWhenHidden));
+        panel.Children.Add(CheckBox("LaunchAtLogin", "登录 Windows 时自动启动 SkydiveRE（写入当前用户启动项）", _original.LaunchAtLogin));
         panel.Children.Add(CheckBox("NotesTop", "笔记窗口始终置顶", _original.NotesAlwaysOnTop));
         panel.Children.Add(Ui.Row(
             Ui.Btn("重新查看权限与新手引导", () => { new PermissionsWindow(_services).ShowDialog(); }, ghost: true),
+            Ui.Btn("打开配置目录", () => OpenFolder(AppPaths.RoamingRoot), ghost: true),
+            Ui.Btn("打开日志目录", () => OpenFolder(AppPaths.LogsDir), ghost: true),
             Ui.Btn("重置新手引导完成标记", () => { _resetOnboarding = true; _status.Foreground = Ui.B(Ui.Green); _status.Content = "已标记：保存后下次启动显示引导"; }, ghost: true)));
         panel.Children.Add(Ui.T("配置文件：%APPDATA%\\SkydiveRE\\settings.json；工作区与日志：%LOCALAPPDATA%\\SkydiveRE\\。", 12, color: Ui.Sub, wrap: true));
         return Ui.Section("高级与界面", "所有配置仅保存在本机，不包含任何预置账号、模型厂商或内部地址。", panel);
@@ -393,49 +477,17 @@ public sealed class SettingsWindow : Window
 
     private bool _resetOnboarding;
 
-    private static string FormatHotkey(uint mods, uint vk, string fallback)
+    private static string FormatHotkey(uint mods, uint vk, string fallback) =>
+        vk == 0 ? fallback : HotkeySpec.Format(mods, vk);
+
+    private static void OpenFolder(string path)
     {
-        if (vk == 0) return fallback;
-        var parts = new List<string>();
-        if ((mods & 2) != 0) parts.Add("Ctrl");
-        if ((mods & 1) != 0) parts.Add("Alt");
-        if ((mods & 4) != 0) parts.Add("Shift");
-        if ((mods & 8) != 0) parts.Add("Win");
         try
         {
-            var key = KeyInterop.KeyFromVirtualKey((int)vk);
-            parts.Add(key.ToString());
-            return string.Join("+", parts);
+            Directory.CreateDirectory(path);
+            Process.Start(new ProcessStartInfo("explorer.exe", "\"" + path + "\"") { UseShellExecute = true });
         }
-        catch { return fallback; }
-    }
-
-    private static (uint Mods, uint Vk) ParseHotkey(string text, (uint Mods, uint Vk) fallback)
-    {
-        var trimmed = text.Trim();
-        if (trimmed.Length == 0) return fallback;
-        uint mods = 0, vk = 0;
-        foreach (var raw in trimmed.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            switch (raw.ToLowerInvariant())
-            {
-                case "ctrl": case "control": mods |= 2; break;
-                case "alt": mods |= 1; break;
-                case "shift": mods |= 4; break;
-                case "win": case "windows": mods |= 8; break;
-                default:
-                    if (Enum.TryParse<Key>(raw, true, out var key))
-                    {
-                        vk = (uint)KeyInterop.VirtualKeyFromKey(key);
-                    }
-                    else if (raw.Length == 1)
-                    {
-                        vk = (uint)KeyInterop.VirtualKeyFromKey((Key)Enum.Parse(typeof(Key), raw.ToUpperInvariant()));
-                    }
-                    break;
-            }
-        }
-        return vk == 0 ? fallback : (mods, vk);
+        catch { }
     }
 
     private static double D(string raw) => double.TryParse(raw.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : 0;
@@ -507,6 +559,7 @@ public sealed class SettingsWindow : Window
 
             s.DisplaySelectionMode = SelectedEnum(_combo["DisplayMode"], _original.DisplaySelectionMode);
             s.DisplayUUID = SelectedString(_combo["DisplayUUID"], _original.DisplayUUID);
+            s.CaptureBackend = SelectedEnum(_combo["CaptureBackend"], _original.CaptureBackend);
             s.CompositeVideoCursor = _check["CompositeCursor"].IsChecked == true;
             s.ContinuousCaptureEnabled = _check["ContinuousCapture"].IsChecked == true;
             s.ContinuousCaptureFPS = I(_text["ContinuousFPS"].Text);
@@ -522,12 +575,13 @@ public sealed class SettingsWindow : Window
             s.PauseOnPhysicalInput = _check["PauseOnPhysical"].IsChecked == true;
             s.ControlShiftPTTEnabled = _check["PTT"].IsChecked == true;
             s.PostKeyboardToTargetProcess = _check["PostKeyboard"].IsChecked == true;
-            s.AudioInputDevice = _text["AudioInputDevice"].Text.Trim();
+            s.AudioInputDevice = SelectedString(_combo["AudioInputDevice"], _original.AudioInputDevice).Trim();
 
             s.AutoSafetyReviewEnabled = _check["AutoSafetyReview"].IsChecked == true;
             s.SafetyReviewStrictness = SelectedEnum(_combo["SafetyStrictness"], _original.SafetyReviewStrictness);
             s.ConfirmationTimeoutSeconds = D(_text["ConfirmTimeout"].Text);
             s.DryRunByDefault = _check["DryRun"].IsChecked == true;
+            s.UseWindowsHello = _check["WindowsHello"].IsChecked == true;
 
             s.SpeechOutputPolicy = SelectedEnum(_combo["SpeechPolicy"], _original.SpeechOutputPolicy);
             s.SpeechVoice = SelectedString(_combo["SpeechVoice"], _original.SpeechVoice);
@@ -551,9 +605,15 @@ public sealed class SettingsWindow : Window
             s.RecordingsDirectory = _text["RecordingsDir"].Text.Trim();
 
             s.LauncherShortcutEnabled = _check["LauncherShortcut"].IsChecked == true;
-            (s.LauncherShortcutModifiers, s.LauncherShortcutKeyCode) = ParseHotkey(_text["LauncherHotkey"].Text, (_original.LauncherShortcutModifiers == 0 ? 3u : _original.LauncherShortcutModifiers, _original.LauncherShortcutKeyCode == 0 ? 0x20u : _original.LauncherShortcutKeyCode));
+            if (!HotkeySpec.TryParse(_text["LauncherHotkey"].Text, out var launcherSpec, out var launcherError))
+                throw new InvalidOperationException("启动器快捷键无效：" + launcherError);
+            s.LauncherShortcutModifiers = launcherSpec.Modifiers;
+            s.LauncherShortcutKeyCode = launcherSpec.Vk;
             s.StopShortcutEnabled = _check["StopShortcut"].IsChecked == true;
-            (s.StopShortcutModifiers, s.StopShortcutKeyCode) = ParseHotkey(_text["StopHotkey"].Text, (_original.StopShortcutModifiers == 0 ? 3u : _original.StopShortcutModifiers, _original.StopShortcutKeyCode == 0 ? 0x51u : _original.StopShortcutKeyCode));
+            if (!HotkeySpec.TryParse(_text["StopHotkey"].Text, out var stopSpec, out var stopError))
+                throw new InvalidOperationException("停止快捷键无效：" + stopError);
+            s.StopShortcutModifiers = stopSpec.Modifiers;
+            s.StopShortcutKeyCode = stopSpec.Vk;
 
             s.NotesDirectory = _text["NotesDirectory"].Text.Trim();
             s.NotesContextEnabled = _check["NotesContext"].IsChecked == true;
@@ -568,6 +628,7 @@ public sealed class SettingsWindow : Window
             s.AnnotationAutoFadeSeconds = D(_text["AnnotationFade"].Text);
             s.AnnotationAutoClearSeconds = D(_text["AnnotationClear"].Text);
             s.KeepSessionsActiveWhenHidden = _check["KeepSessions"].IsChecked == true;
+            s.LaunchAtLogin = _check["LaunchAtLogin"].IsChecked == true;
             s.NotesAlwaysOnTop = _check["NotesTop"].IsChecked == true;
             if (_resetOnboarding)
             {

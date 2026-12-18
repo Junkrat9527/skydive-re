@@ -59,6 +59,12 @@ jobs:
           set -o pipefail
           dotnet publish windows/src/SkydiveRE.Windows/SkydiveRE.Windows.csproj -c Release -r win-x64 --self-contained true --no-restore -p:PublishSingleFile=false -o publish/windows-x64 2>&1 | tee publish.log
 
+      - name: Windows CLI selftest (MP4/WGC/WinRT/Hello probe)
+        shell: bash
+        run: |
+          set -o pipefail
+          ./publish/windows-x64/SkydiveRE.exe --selftest selftest.log 2>&1 | tee selftest-stdout.log
+
       - name: List build artifacts
         if: always()
         shell: bash
@@ -86,6 +92,8 @@ jobs:
             test.log
             publish-restore.log
             publish.log
+            selftest.log
+            selftest-stdout.log
           if-no-files-found: ignore
 
       - name: Upload Windows publish output

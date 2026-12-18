@@ -875,3 +875,247 @@ public class ModelClientTests
         Assert.Contains("reasoning", empty.Message);
     }
 }
+
+public class WindowsParityLogicTests
+{
+    [Fact]
+    public void RecordingSpecComputesEvenDimensionsAndBitrate()
+    {
+        var p720 = RecordingVideoSpec.Dimensions(2560, 1600, RecordingResolution.P720);
+        Assert.Equal(1280, p720.Width);
+        Assert.Equal(800, p720.Height);
+        Assert.Equal(0, p720.Width % 2);
+        Assert.Equal(0, p720.Height % 2);
+        var source = RecordingVideoSpec.Dimensions(1921, 1081, RecordingResolution.Source);
+        Assert.Equal(1920, source.Width);
+        Assert.Equal(1080, source.Height);
+
+        var h264 = RecordingVideoSpec.ComputeBitRate(0.75, 1280, 720, RecordingCodec.H264);
+        var hevc = RecordingVideoSpec.ComputeBitRate(0.75, 1280, 720, RecordingCodec.Hevc);
+        Assert.Equal(1_500_000, h264);
+        Assert.True(hevc < h264);
+        Assert.True(RecordingVideoSpec.ComputeBitRate(1.0, 3840, 2160, RecordingCodec.H264) <= 30_000_000);
+        Assert.True(RecordingVideoSpec.ComputeBitRate(0.1, 320, 240, RecordingCodec.Hevc) >= 100_000);
+    }
+
+    [Fact]
+    public void RecordingPlanBuildsSessionPathsAndRotation()
+    {
+        var at = new DateTimeOffset(2026, 12, 18, 10, 11, 12, TimeSpan.Zero);
+        var settings = new SkydiveRESettings
+        {
+            RecordingsDirectory = "/tmp/rec",
+            RecordFPS = 200,
+            RecordQuality = 2.0,
+            RecordingResolution = RecordingResolution.P1080,
+            RecordingCodec = RecordingCodec.Hevc,
+            RecordingAudioMode = RecordingAudioMode.Both,
+            RecordingMicGain = 5,
+            RecordingSystemGain = -1,
+            RecordingMixToSingleTrack = false
+        };
+        var plan = RecordingPlan.FromSettings(settings, 1920, 1080, at);
+        Assert.Equal("task-20261218-101112", plan.SessionName);
+        Assert.Equal(60, plan.FramesPerSecond);
+        Assert.Equal(1.0, plan.Quality);
+        Assert.Equal(2.0, plan.MicGain);
+        Assert.Equal(0.0, plan.SystemGain);
+        Assert.Equal(1920, plan.OutputWidth);
+        Assert.Equal(1080, plan.OutputHeight);
+        Assert.EndsWith("recording-002.hevc.mp4", plan.Mp4Path(2).Replace('\\', '/'));
+        Assert.EndsWith("recording-002.avi", plan.AviPath(2).Replace('\\', '/'));
+        Assert.EndsWith("recording-002-mic.wav", plan.WavPath(2, "mic").Replace('\\', '/'));
+        Assert.True(RecordingPlan.ShouldRotate(at, at.AddMinutes(10), 10));
+        Assert.False(RecordingPlan.ShouldRotate(at, at.AddMinutes(9), 10));
+        Assert.False(RecordingPlan.ShouldRotate(at, at.AddHours(1), 0));
+        Assert.Contains("双音轨", plan.Summary);
+    }
+
+    [Fact]
+    public void CodecPolicyFallsBackToH264WhenHevcMissing()
+    {
+        var fallback = RecordingCodecPolicy.Resolve(RecordingCodec.Hevc, hevcAvailable: false);
+        Assert.Equal(RecordingCodec.H264, fallback.Effective);
+        Assert.True(fallback.FallbackUsed);
+        Assert.Contains("回退", fallback.Message);
+        var hevc = RecordingCodecPolicy.Resolve(RecordingCodec.Hevc, hevcAvailable: true);
+        Assert.Equal(RecordingCodec.Hevc, hevc.Effective);
+        Assert.False(hevc.FallbackUsed);
+        var h264 = RecordingCodecPolicy.Resolve(RecordingCodec.H264, hevcAvailable: false);
+        Assert.Equal(RecordingCodec.H264, h264.Effective);
+        Assert.Contains("AVI", RecordingCodecPolicy.Mp4UnavailableMessage());
+    }
+
+    [Fact]
+    public void Nv12ConverterProducesLumaAndChromaForBlackWhite()
+    {
+        const int w = 4, h = 2;
+        var black = new byte[w * h * 4];
+        var nv12 = Nv12Converter.BgraToNv12(black, w, h);
+        Assert.Equal(w * h * 3 / 2, nv12.Length);
+        Assert.All(nv12.Take(w * h), b => Assert.Equal(16, b));
+        Assert.All(nv12.Skip(w * h), b => Assert.Equal(128, b));
+
+        var white = new byte[w * h * 4];
+        for (var i = 0; i < white.Length; i++) white[i] = 255;
+        white[0] = 0; white[1] = 0; white[2] = 0; // 保持单像素黑色，验证只做有限变化
+        var whiteNv12 = Nv12Converter.BgraToNv12(white, w, h);
+        Assert.True(whiteNv12[1] > 200);
+        Assert.InRange(whiteNv12[w * h], 120, 136);
+        var odd = Nv12Converter.BgraToNv12(black, 3, 3);
+        Assert.Equal(2 * 2 * 3 / 2, odd.Length);
+        var shortBuffer = Nv12Converter.BgraToNv12(new byte[4], 4, 4);
+        Assert.Equal(4 * 4 * 3 / 2, shortBuffer.Length);
+    }
+
+    [Fact]
+    public void CaptureGeometryMapsNegativeCoordinatesAndMixedDpi()
+    {
+        var left = new DisplayInfo { DisplayID = "left", UUID = "left", Bounds = new RectD(-1920, 0, 1920, 1080), PixelWidth = 1920, PixelHeight = 1080, Scale = 1 };
+        var main = new DisplayInfo { DisplayID = "main", UUID = "main", IsMain = true, Bounds = new RectD(0, 0, 2560, 1440), PixelWidth = 2560, PixelHeight = 1440, Scale = 1.5 };
+        var union = CaptureGeometry.UnionBounds(new List<DisplayInfo> { left, main });
+        Assert.Equal(-1920, union.X);
+        Assert.Equal(0, union.Y);
+        Assert.Equal(4480, union.Width);
+        Assert.Equal(1440, union.Height);
+
+        var dip = CaptureGeometry.PhysicalToDip(-100, 300, -1920, 0, 1.0, 1.0);
+        Assert.Equal(1820, dip.X);
+        Assert.Equal(300, dip.Y);
+        var mainDip = CaptureGeometry.PhysicalToDip(300, 150, 0, 0, 1.5, 1.5);
+        Assert.Equal(200, mainDip.X);
+        Assert.Equal(100, mainDip.Y);
+        var back = CaptureGeometry.DipToPhysical(200, 100, 0, 0, 1.5, 1.5);
+        Assert.Equal(300, back.X);
+        Assert.Equal(150, back.Y);
+
+        var clamped = CaptureGeometry.ClampRectTo(new RectD(-500, -20, 700, 100), new RectD(-1920, 0, 1920, 1080));
+        Assert.Equal(-500, clamped.X);
+        Assert.Equal(0, clamped.Y);
+        Assert.Equal(500, clamped.Width);
+        Assert.Equal(80, clamped.Height);
+        Assert.Equal((1280, 720), CaptureGeometry.FitWithin(2560, 1440, 1280));
+        Assert.Equal((1200, 800), CaptureGeometry.FitWithin(1200, 800, 4096));
+        Assert.Equal(2.0, CaptureGeometry.DpiScaleFromDpi(192), 3);
+    }
+
+    [Fact]
+    public void FrameChangeDetectorUsesFingerprintThreshold()
+    {
+        var detector = new FrameChangeDetector(6.0);
+        var dark = FrameFingerprint.FromBgra(new byte[16 * 16 * 4], 16, 16, 16 * 4);
+        var first = detector.Evaluate(dark);
+        Assert.True(first.Changed);
+        Assert.Equal(0, first.Difference);
+        var same = detector.Evaluate(dark);
+        Assert.False(same.Changed);
+        var brightBytes = Enumerable.Repeat((byte)200, 16 * 16 * 4).ToArray();
+        var bright = FrameFingerprint.FromBgra(brightBytes, 16, 16, 16 * 4);
+        var changed = detector.Evaluate(bright);
+        Assert.True(changed.Changed);
+        Assert.True(changed.Difference > 50);
+        detector.Reset();
+        Assert.True(detector.Evaluate(dark).Changed);
+    }
+
+    [Fact]
+    public void HotkeySpecParsesFormatsAndRejectsUnsafeKeys()
+    {
+        Assert.True(HotkeySpec.TryParse("Ctrl+Alt+Space", out var spec, out _));
+        Assert.Equal(HotkeySpec.DefaultLauncher.Modifiers, spec.Modifiers);
+        Assert.Equal(0x20u, spec.Vk);
+        Assert.Equal("Ctrl+Alt+Space", HotkeySpec.Format(spec.Modifiers, spec.Vk));
+        Assert.True(HotkeySpec.TryParse("Shift+Win+Q", out var spec2, out _));
+        Assert.Equal("Shift+Win+Q", HotkeySpec.Format(spec2.Modifiers, spec2.Vk));
+        Assert.True(HotkeySpec.TryParse("F9", out var f9, out _));
+        Assert.Equal(0x78u, f9.Vk);
+        Assert.False(HotkeySpec.TryParse("", out _, out var err1));
+        Assert.Contains("不能为空", err1);
+        Assert.False(HotkeySpec.TryParse("Ctrl+Alt", out _, out var err2));
+        Assert.Contains("缺少主按键", err2);
+        Assert.False(HotkeySpec.TryParse("A", out _, out var err3));
+        Assert.Contains("至少需要一个", err3);
+        Assert.False(HotkeySpec.TryParse("Ctrl+A+B", out _, out var err4));
+        Assert.Contains("只能包含一个", err4);
+        Assert.False(HotkeySpec.TryParse("Ctrl+NoSuchKey", out _, out var err5));
+        Assert.Contains("无法识别", err5);
+        Assert.Equal("Ctrl+Alt+Q", HotkeySpec.Format(HotkeySpec.DefaultStop.Modifiers, HotkeySpec.DefaultStop.Vk));
+    }
+
+    [Fact]
+    public void WindowsHelloPolicyMapsAvailabilityAndFallback()
+    {
+        Assert.Equal(WindowsHelloAvailability.Available, WindowsHelloPolicy.FromAvailabilityResult(0));
+        Assert.Equal(WindowsHelloAvailability.Unavailable, WindowsHelloPolicy.FromAvailabilityResult(1));
+        Assert.Equal(WindowsHelloAvailability.NotConfigured, WindowsHelloPolicy.FromAvailabilityResult(2));
+        Assert.Equal(WindowsHelloAvailability.Unavailable, WindowsHelloPolicy.FromAvailabilityResult(3));
+        Assert.Equal(WindowsHelloAvailability.Unavailable, WindowsHelloPolicy.FromAvailabilityResult(4));
+        Assert.Equal(WindowsHelloAvailability.Available, WindowsHelloPolicy.FromVerifierResult(0));
+        Assert.Equal(WindowsHelloAvailability.NotConfigured, WindowsHelloPolicy.FromVerifierResult(2));
+        Assert.Equal(WindowsHelloAvailability.Unavailable, WindowsHelloPolicy.FromVerifierResult(6));
+        Assert.True(WindowsHelloPolicy.ShouldOffer(true, WindowsHelloAvailability.Available));
+        Assert.False(WindowsHelloPolicy.ShouldOffer(false, WindowsHelloAvailability.Available));
+        Assert.False(WindowsHelloPolicy.ShouldOffer(true, WindowsHelloAvailability.NotConfigured));
+        Assert.Contains("回退到普通确认", WindowsHelloPolicy.FailureFallbackMessage("user canceled"));
+        Assert.DoesNotContain("apiKey", WindowsHelloPolicy.FailureFallbackMessage("api_key=sk-secret123456"));
+        Assert.Contains("可用", WindowsHelloPolicy.AvailabilityText(WindowsHelloAvailability.Available));
+    }
+
+    [Fact]
+    public void SystemSpeechPolicyPrefersWinRtAndMapsRates()
+    {
+        Assert.Equal(SystemSpeechBackend.WinRt, SystemSpeechPolicy.ChooseRecognition(true, true));
+        Assert.Equal(SystemSpeechBackend.Sapi, SystemSpeechPolicy.ChooseRecognition(false, true));
+        Assert.Equal(SystemSpeechBackend.None, SystemSpeechPolicy.ChooseRecognition(false, false));
+        Assert.Equal(SystemSpeechBackend.WinRt, SystemSpeechPolicy.ChooseSynthesis(true, false));
+        Assert.Equal(SystemSpeechBackend.Sapi, SystemSpeechPolicy.ChooseSynthesis(false, true));
+        Assert.Equal(1.0, SystemSpeechPolicy.TtsProsodyRate(0.5), 3);
+        Assert.Equal(0.2, SystemSpeechPolicy.TtsProsodyRate(0.01), 3);
+        Assert.Equal(2.0, SystemSpeechPolicy.TtsProsodyRate(9), 3);
+        Assert.Equal(0, SystemSpeechPolicy.SapiRate(0.5));
+        Assert.Equal(2, SystemSpeechPolicy.SapiRate(1.0));
+        Assert.Equal(-2, SystemSpeechPolicy.SapiRate(0.1));
+        Assert.Equal(50, SystemSpeechPolicy.SapiVolume(0.5));
+        var ssml = SystemSpeechPolicy.BuildSsml("打开 <设置> & 确认", 0.5, "zh-CN", "Microsoft Xiaoxiao");
+        Assert.Contains("<prosody rate=\"1\">", ssml);
+        Assert.Contains("&lt;设置&gt; &amp; 确认", ssml);
+        Assert.Contains("Microsoft Xiaoxiao", ssml);
+        Assert.Contains("未安装", SystemSpeechPolicy.UnavailableMessage(true));
+    }
+
+    [Fact]
+    public void SettingsRoundTripAndNormalizeNewWindowsOptions()
+    {
+        Assert.Contains("ms-settings:privacy-microphone", WindowsPermissionGuide.Links.Select(l => l.Uri));
+        Assert.Contains("ms-settings:privacy-webcam", WindowsPermissionGuide.Links.Select(l => l.Uri));
+        Assert.Contains("ms-settings:privacy-speech", WindowsPermissionGuide.Links.Select(l => l.Uri));
+
+        var path = Path.Combine(Path.GetTempPath(), "skydive-settings-" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            var store = new SettingsStore(path, new Base64SecretProtector());
+            var settings = new SkydiveRESettings
+            {
+                UseTouchID = true,
+                LaunchAtLogin = true,
+                CaptureBackend = CaptureBackend.Gdi,
+                ModelAPIKey = "sk-test-secret-key",
+                ASRAPIKey = "asr-secret-key"
+            };
+            store.Save(settings);
+            var loaded = store.Load();
+            Assert.True(loaded.UseWindowsHello);
+            Assert.True(loaded.LaunchAtLogin);
+            Assert.Equal(CaptureBackend.Gdi, loaded.CaptureBackend);
+            Assert.Equal("sk-test-secret-key", loaded.ModelAPIKey);
+            Assert.Equal("asr-secret-key", loaded.ASRAPIKey);
+            var raw = File.ReadAllText(path);
+            Assert.DoesNotContain("sk-test-secret-key", raw);
+            Assert.DoesNotContain("asr-secret-key", raw);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+}

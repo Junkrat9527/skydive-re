@@ -8,8 +8,8 @@ using static SkydiveRE.Windows.Native.Win32;
 namespace SkydiveRE.Windows.Native;
 
 /// <summary>
-/// 屏幕抓取实现：GDI BitBlt（兼容性好、无 WGC 会话授权初始化失败问题）+ Per-Monitor DPI 物理坐标。
-/// 连续感知采用后台增量抓帧缓存；WGC/DXGI 连续流预留为后续优化（见 docs/WINDOWS_PORT.md）。
+/// 屏幕抓取实现：优先 Windows.Graphics.Capture (WGC) 连续/单帧采集，失败或用户选择 GDI 时回退 GDI BitBlt。
+/// 坐标统一为 Per-Monitor V2 物理像素（支持负坐标多显示器）；连续模式缓存最新帧并做变化检测。
 /// </summary>
 public sealed class ScreenCaptureService : IDisposable
 {
@@ -24,8 +24,27 @@ public sealed class ScreenCaptureService : IDisposable
     private DisplaySelectionMode _mode = DisplaySelectionMode.FollowMouse;
     private string _displayUuid = "";
     private bool _includeCursor = true;
+    private CaptureBackend _backend = CaptureBackend.Auto;
+    private readonly WgcCaptureService _wgc = new();
+    private DateTimeOffset _wgcOneShotCooldownUntil = DateTimeOffset.MinValue;
+    private string _lastBackendStatus = "";
+    private string _lastFallbackReason = "";
 
     public event Action<string>? CaptureError;
+    public event Action<string>? BackendStatusChanged;
+    public string LastBackendStatus { get { lock (_lock) return _lastBackendStatus; } }
+    public string LastFallbackReason { get { lock (_lock) return _lastFallbackReason; } }
+    public bool UsingWgc { get { lock (_lock) return _wgc.IsRunning; } }
+    public bool WgcSupported => WgcCaptureService.IsSupported();
+
+    public ScreenCaptureService()
+    {
+        _wgc.Error += msg =>
+        {
+            lock (_lock) _lastFallbackReason = msg;
+            CaptureError?.Invoke(msg);
+        };
+    }
 
     public IReadOnlyList<DisplayInfo> GetDisplays()
     {
@@ -39,13 +58,20 @@ public sealed class ScreenCaptureService : IDisposable
                 var device = (info.szDevice ?? "").TrimEnd('\0');
                 var isMain = (info.dwFlags & 1) != 0;
                 var hash = Math.Abs((device + ":" + b.Left + "," + b.Top + "," + b.Right + "," + b.Bottom).GetHashCode());
+                var scale = 1.0;
+                try
+                {
+                    if (GetDpiForMonitor(hMonitor, 0, out var dpiX, out _) == 0 && dpiX > 0)
+                        scale = CaptureGeometry.DpiScaleFromDpi((int)dpiX);
+                }
+                catch { }
                 list.Add(new DisplayInfo
                 {
                     DisplayID = device.Length > 0 ? device : "display-" + hash,
                     UUID = device.Length > 0 ? device : "uuid-" + hash.ToString("x8"),
                     IsMain = isMain,
                     Bounds = new RectD(b.Left, b.Top, Math.Max(1, b.Right - b.Left), Math.Max(1, b.Bottom - b.Top)),
-                    Scale = 1,
+                    Scale = scale,
                     PixelWidth = Math.Max(1, b.Right - b.Left),
                     PixelHeight = Math.Max(1, b.Bottom - b.Top)
                 });
@@ -89,16 +115,165 @@ public sealed class ScreenCaptureService : IDisposable
         var cursor = GetCursorPosition();
         var display = DisplaySelector.Select(mode, displayUUID, cursor, displays)
             ?? throw new InvalidOperationException("未找到可用显示器");
+
+        // 1) 连续 WGC 会话已有该显示器的新鲜帧
+        if (_wgc.TryGetLatest(TimeSpan.FromMilliseconds(1200), out var live) && live is not null &&
+            SameDisplay(_wgc.CurrentDisplay, display))
+        {
+            return BuildFrameFromBgra(live, display, displays, cursor, includeCursor, maxLongEdge, jpegQuality);
+        }
+
+        // 2) 单帧 WGC 尝试（Auto/Wgc 且当前没有连续 WGC 会话）
+        var backend = _backend;
+        if (backend != CaptureBackend.Gdi && !_wgc.IsRunning && WgcCaptureService.IsSupported() &&
+            DateTimeOffset.UtcNow >= _wgcOneShotCooldownUntil)
+        {
+            var oneShot = TryCaptureWgcOneShot(display, includeCursor, out var wgcFrame, out var reason);
+            if (oneShot && wgcFrame is not null)
+                return BuildFrameFromBgra(wgcFrame, display, displays, cursor, includeCursor, maxLongEdge, jpegQuality);
+            if (!oneShot && !string.IsNullOrEmpty(reason))
+            {
+                _wgcOneShotCooldownUntil = DateTimeOffset.UtcNow.AddSeconds(15);
+                ReportFallback(reason);
+            }
+        }
+
+        // 3) 回退 GDI BitBlt
+        return CaptureGdi(display, displays, cursor, includeCursor, maxLongEdge, jpegQuality);
+    }
+
+    private bool TryCaptureWgcOneShot(DisplayInfo display, bool includeCursor, out WgcFrame? frame, out string reason)
+    {
+        frame = null;
+        reason = "";
+        using var temp = new WgcCaptureService();
+        if (!temp.TryStart(display, includeCursor, out reason)) return false;
+        if (temp.WaitForFrame(TimeSpan.FromMilliseconds(1500), out frame) && frame is not null) return true;
+        reason = "WGC 单帧等待超时（可能受保护内容或桌面锁定）";
+        return false;
+    }
+
+    private void ReportFallback(string reason)
+    {
+        lock (_lock) _lastFallbackReason = reason;
+        SetBackendStatus("GDI BitBlt 回退" + (string.IsNullOrWhiteSpace(reason) ? "" : "：" + reason));
+    }
+
+    private void SetBackendStatus(string status)
+    {
+        var changed = false;
+        lock (_lock)
+        {
+            if (_lastBackendStatus != status) { _lastBackendStatus = status; changed = true; }
+        }
+        if (changed) BackendStatusChanged?.Invoke(status);
+    }
+
+    private static bool SameDisplay(DisplayInfo? a, DisplayInfo b)
+    {
+        if (a is null) return false;
+        if (!string.IsNullOrEmpty(a.UUID) && a.UUID.Equals(b.UUID, StringComparison.OrdinalIgnoreCase)) return true;
+        return Math.Abs(a.Bounds.X - b.Bounds.X) < 1 && Math.Abs(a.Bounds.Y - b.Bounds.Y) < 1 &&
+               a.PixelWidth == b.PixelWidth && a.PixelHeight == b.PixelHeight;
+    }
+
+    private CaptureFrame BuildFrameFromBgra(WgcFrame frame, DisplayInfo display, IReadOnlyList<DisplayInfo> displays,
+        PointD? cursor, bool includeCursor, int maxLongEdge, double jpegQuality)
+    {
+        var w = frame.Width;
+        var h = frame.Height;
+        var (outW, outH) = CaptureGeometry.FitWithin(w, h, maxLongEdge);
+        var jpeg = EncodeJpeg(frame.Bgra, w, h, outW, outH, Math.Clamp(jpegQuality, 0.1, 1.0));
+        var currentDisplay = display with { PixelWidth = w, PixelHeight = h };
+        var ctx = new ScreenshotContext
+        {
+            Display = currentDisplay,
+            ImageWidth = outW,
+            ImageHeight = outH,
+            CursorLocation = cursor,
+            CursorOnSelectedDisplay = cursor is PointD p && DisplaySelector.Contains(p, display.Bounds),
+            Displays = displays
+        };
+        return new CaptureFrame
+        {
+            Jpeg = jpeg,
+            PixelWidth = outW,
+            PixelHeight = outH,
+            Context = ctx,
+            Fingerprint = frame.Fingerprint
+        };
+    }
+
+    /// <summary>
+    /// 为 MP4 录制抓取所选显示器的原始 BGRA 像素（WGC 最新帧优先，失败回退 GDI BitBlt 原始缓冲，不经过 JPEG）。
+    /// 输出尺寸为所选显示器物理像素；多屏负坐标由显示器 bounds 决定。
+    /// </summary>
+    public bool TryCaptureBgra(DisplaySelectionMode mode, string displayUUID, bool includeCursor,
+        out byte[] bgra, out int width, out int height)
+    {
+        bgra = Array.Empty<byte>();
+        width = 0;
+        height = 0;
+        try
+        {
+            var displays = GetDisplays();
+            var cursor = GetCursorPosition();
+            var display = DisplaySelector.Select(mode, displayUUID, cursor, displays);
+            if (display is null) return false;
+
+            if (_wgc.TryGetLatest(TimeSpan.FromMilliseconds(1200), out var live) && live is not null &&
+                SameDisplay(_wgc.CurrentDisplay, display))
+            {
+                bgra = live.Bgra;
+                width = live.Width;
+                height = live.Height;
+                return width > 0 && height > 0;
+            }
+
+            var backend = _backend;
+            if (backend != CaptureBackend.Gdi && !_wgc.IsRunning && WgcCaptureService.IsSupported() &&
+                DateTimeOffset.UtcNow >= _wgcOneShotCooldownUntil)
+            {
+                if (TryCaptureWgcOneShot(display, includeCursor, out var wgcFrame, out var reason) &&
+                    wgcFrame is not null)
+                {
+                    bgra = wgcFrame.Bgra;
+                    width = wgcFrame.Width;
+                    height = wgcFrame.Height;
+                    return width > 0 && height > 0;
+                }
+                if (!string.IsNullOrEmpty(reason))
+                {
+                    _wgcOneShotCooldownUntil = DateTimeOffset.UtcNow.AddSeconds(15);
+                    ReportFallback(reason);
+                }
+            }
+
+            var pixels = GrabGdiBgra(display, cursor, includeCursor, out width, out height);
+            bgra = pixels;
+            return width > 0 && height > 0;
+        }
+        catch (Exception ex)
+        {
+            CaptureError?.Invoke("录制抓帧失败：" + ex.Message);
+            return false;
+        }
+    }
+
+    private static byte[] GrabGdiBgra(DisplayInfo display, PointD? cursor, bool includeCursor, out int w, out int h)
+    {
         var bounds = display.Bounds;
-        var w = (int)Math.Max(1, Math.Round(bounds.Width));
-        var h = (int)Math.Max(1, Math.Round(bounds.Height));
+        w = (int)Math.Max(1, Math.Round(bounds.Width));
+        h = (int)Math.Max(1, Math.Round(bounds.Height));
+        var width = w;
+        var height = h;
         var screenDc = GetDC(IntPtr.Zero);
         var memDc = CreateCompatibleDC(screenDc);
-        var hbm = CreateCompatibleBitmap(screenDc, w, h);
+        var hbm = CreateCompatibleBitmap(screenDc, width, height);
         var old = SelectObject(memDc, hbm);
         try
         {
-            if (!BitBlt(memDc, 0, 0, w, h, screenDc, (int)Math.Round(bounds.X), (int)Math.Round(bounds.Y), SRCCOPY | CAPTUREBLT))
+            if (!BitBlt(memDc, 0, 0, width, height, screenDc, (int)Math.Round(bounds.X), (int)Math.Round(bounds.Y), SRCCOPY | CAPTUREBLT))
                 throw new InvalidOperationException($"BitBlt 抓屏失败（Win32 错误 {Marshal.GetLastWin32Error()}）");
             if (includeCursor && cursor is PointD cp && DisplaySelector.Contains(cp, bounds))
             {
@@ -127,43 +302,18 @@ public sealed class ScreenCaptureService : IDisposable
                 bmiHeader = new BITMAPINFOHEADER
                 {
                     biSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>(),
-                    biWidth = w,
-                    biHeight = -h,
+                    biWidth = width,
+                    biHeight = -height,
                     biPlanes = 1,
                     biBitCount = 32,
                     biCompression = BI_RGB
                 },
                 bmiColors = new uint[3]
             };
-            var pixels = new byte[w * h * 4];
-            var lines = GetDIBits(memDc, hbm, 0, (uint)h, pixels, ref bmi, DIB_RGB_COLORS);
+            var pixels = new byte[width * height * 4];
+            var lines = GetDIBits(memDc, hbm, 0, (uint)height, pixels, ref bmi, DIB_RGB_COLORS);
             if (lines == 0) throw new InvalidOperationException("GetDIBits 读取像素失败");
-            var fingerprint = FrameFingerprint.FromBgra(pixels, w, h, w * 4);
-
-            var targetEdge = Math.Clamp(maxLongEdge <= 0 ? 1280 : maxLongEdge, 320, 4096);
-            var scale = Math.Min(1.0, (double)targetEdge / Math.Max(w, h));
-            var outW = Math.Max(1, (int)Math.Round(w * scale));
-            var outH = Math.Max(1, (int)Math.Round(h * scale));
-            var jpeg = EncodeJpeg(pixels, w, h, outW, outH, Math.Clamp(jpegQuality, 0.1, 1.0));
-
-            var currentDisplay = display with { PixelWidth = w, PixelHeight = h };
-            var ctx = new ScreenshotContext
-            {
-                Display = currentDisplay,
-                ImageWidth = outW,
-                ImageHeight = outH,
-                CursorLocation = cursor,
-                CursorOnSelectedDisplay = cursor is PointD p && DisplaySelector.Contains(p, bounds),
-                Displays = displays
-            };
-            return new CaptureFrame
-            {
-                Jpeg = jpeg,
-                PixelWidth = outW,
-                PixelHeight = outH,
-                Context = ctx,
-                Fingerprint = fingerprint
-            };
+            return pixels;
         }
         finally
         {
@@ -172,6 +322,36 @@ public sealed class ScreenCaptureService : IDisposable
             DeleteDC(memDc);
             ReleaseDC(IntPtr.Zero, screenDc);
         }
+    }
+
+    private CaptureFrame CaptureGdi(DisplayInfo display, IReadOnlyList<DisplayInfo> displays, PointD? cursor,
+        bool includeCursor, int maxLongEdge, double jpegQuality)
+    {
+        var bounds = display.Bounds;
+        var pixels = GrabGdiBgra(display, cursor, includeCursor, out var w, out var h);
+        var fingerprint = FrameFingerprint.FromBgra(pixels, w, h, w * 4);
+
+        var (outW, outH) = CaptureGeometry.FitWithin(w, h, maxLongEdge);
+        var jpeg = EncodeJpeg(pixels, w, h, outW, outH, Math.Clamp(jpegQuality, 0.1, 1.0));
+
+        var currentDisplay = display with { PixelWidth = w, PixelHeight = h };
+        var ctx = new ScreenshotContext
+        {
+            Display = currentDisplay,
+            ImageWidth = outW,
+            ImageHeight = outH,
+            CursorLocation = cursor,
+            CursorOnSelectedDisplay = cursor is PointD p && DisplaySelector.Contains(p, bounds),
+            Displays = displays
+        };
+        return new CaptureFrame
+        {
+            Jpeg = jpeg,
+            PixelWidth = outW,
+            PixelHeight = outH,
+            Context = ctx,
+            Fingerprint = fingerprint
+        };
     }
 
     private static byte[] EncodeJpeg(byte[] bgra, int srcW, int srcH, int outW, int outH, double quality)
@@ -221,7 +401,7 @@ public sealed class ScreenCaptureService : IDisposable
     }
 
     public void ConfigureContinuous(bool enabled, int fps, int maxEdge, double quality,
-        DisplaySelectionMode mode, string displayUuid, bool includeCursor)
+        DisplaySelectionMode mode, string displayUuid, bool includeCursor, CaptureBackend backend = CaptureBackend.Auto)
     {
         lock (_lock)
         {
@@ -231,9 +411,10 @@ public sealed class ScreenCaptureService : IDisposable
             _mode = mode;
             _displayUuid = displayUuid;
             _includeCursor = includeCursor;
+            _backend = backend;
             if (!enabled) { StopContinuousLocked(); return; }
         }
-        if (enabled) StartContinuous(default);
+        if (enabled) StartContinuous(includeCursor);
     }
 
     public void StartContinuous(bool includeCursor)
@@ -243,34 +424,119 @@ public sealed class ScreenCaptureService : IDisposable
             if (_loopTask is { IsCompleted: false }) return;
             _loopCts = new CancellationTokenSource();
             var ct = _loopCts.Token;
-            _loopTask = Task.Run(async () =>
+        }
+        if (_backend != CaptureBackend.Gdi && WgcCaptureService.IsSupported())
+        {
+            if (TryStartWgcLocked(out var reason))
             {
-                while (!ct.IsCancellationRequested)
+                SetBackendStatus("WGC 连续采集");
+                StartWgcWatchdog();
+                return;
+            }
+            ReportFallback(reason);
+        }
+        else if (_backend == CaptureBackend.Wgc && !WgcCaptureService.IsSupported())
+        {
+            ReportFallback("当前系统不支持 WGC");
+        }
+        else
+        {
+            SetBackendStatus(_backend == CaptureBackend.Gdi ? "GDI BitBlt（用户选择）" : "GDI BitBlt 连续缓存");
+        }
+        StartGdiLoop();
+    }
+
+    private bool TryStartWgcLocked(out string reason)
+    {
+        var displays = GetDisplays();
+        var cursor = GetCursorPosition();
+        var display = DisplaySelector.Select(_mode, _displayUuid, cursor, displays);
+        if (display is null) { reason = "没有可选显示器"; return false; }
+        var ok = _wgc.TryStart(display, _includeCursor, out reason);
+        return ok;
+    }
+
+    private void StartWgcWatchdog()
+    {
+        var ct = _loopCts!.Token;
+        _loopTask = Task.Run(async () =>
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                try
                 {
-                    try
+                    await Task.Delay(350, ct).ConfigureAwait(false);
+                    var needRestart = false;
+                    string reason = "";
+                    lock (_lock)
                     {
-                        var frame = Capture(_mode, _displayUuid, _includeCursor, _maxEdge, _quality);
-                        lock (_lock)
+                        var displays = GetDisplays();
+                        var cursor = GetCursorPosition();
+                        var desired = DisplaySelector.Select(_mode, _displayUuid, cursor, displays);
+                        if (desired is null) continue;
+                        if (!_wgc.IsRunning) needRestart = true;
+                        else if (!SameDisplay(_wgc.CurrentDisplay, desired)) { _wgc.Stop(); needRestart = true; }
+                        if (needRestart)
                         {
-                            _latestFrame = frame;
-                            _latestAt = DateTimeOffset.UtcNow;
+                            if (!_wgc.TryStart(desired, _includeCursor, out reason))
+                            {
+                                // WGC 运行中失败：回退 GDI 连续缓存
+                                SetBackendStatus("GDI BitBlt 回退" + (string.IsNullOrWhiteSpace(reason) ? "" : "：" + reason));
+                                StartGdiLoop();
+                                return;
+                            }
+                            SetBackendStatus("WGC 连续采集");
                         }
                     }
-                    catch (Exception ex)
-                    {
-                        CaptureError?.Invoke(ex.Message);
-                    }
-                    var delay = 1000 / Math.Max(1, _captureFps);
-                    try { await Task.Delay(delay, ct).ConfigureAwait(false); }
-                    catch (OperationCanceledException) { break; }
                 }
-            }, ct);
-        }
+                catch (OperationCanceledException) { break; }
+                catch (Exception ex)
+                {
+                    CaptureError?.Invoke("WGC 监控：" + ex.Message);
+                }
+            }
+            _wgc.Stop();
+        }, ct);
+    }
+
+    private void StartGdiLoop()
+    {
+        var ct = _loopCts?.Token ?? CancellationToken.None;
+        if (_loopTask is { IsCompleted: false }) return;
+        _loopTask = Task.Run(async () =>
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    DisplaySelectionMode mode;
+                    string uuid;
+                    bool cursor;
+                    int edge;
+                    double quality;
+                    lock (_lock) { mode = _mode; uuid = _displayUuid; cursor = _includeCursor; edge = _maxEdge; quality = _quality; }
+                    var frame = Capture(mode, uuid, cursor, edge, quality);
+                    lock (_lock)
+                    {
+                        _latestFrame = frame;
+                        _latestAt = DateTimeOffset.UtcNow;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    CaptureError?.Invoke(ex.Message);
+                }
+                var delay = 1000 / Math.Max(1, _captureFps);
+                try { await Task.Delay(delay, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
+            }
+        }, ct);
     }
 
     public void StopContinuous()
     {
         lock (_lock) StopContinuousLocked();
+        _wgc.Stop();
     }
 
     private void StopContinuousLocked()
@@ -279,10 +545,35 @@ public sealed class ScreenCaptureService : IDisposable
         _loopCts?.Dispose();
         _loopCts = null;
         _loopTask = null;
+        _latestFrame = null;
     }
 
     public bool TryGetLatestFrame(TimeSpan maxAge, out CaptureFrame? frame)
     {
+        if (_wgc.TryGetLatest(maxAge, out var wgcFrame) && wgcFrame is not null)
+        {
+            try
+            {
+                DisplaySelectionMode mode;
+                string uuid;
+                bool includeCursor;
+                int edge;
+                double quality;
+                lock (_lock)
+                {
+                    mode = _mode; uuid = _displayUuid; includeCursor = _includeCursor; edge = _maxEdge; quality = _quality;
+                }
+                var displays = GetDisplays();
+                var cursor = GetCursorPosition();
+                var display = DisplaySelector.Select(mode, uuid, cursor, displays);
+                if (display is not null && SameDisplay(_wgc.CurrentDisplay, display))
+                {
+                    frame = BuildFrameFromBgra(wgcFrame, display, displays, cursor, includeCursor, edge, quality);
+                    return true;
+                }
+            }
+            catch { }
+        }
         lock (_lock)
         {
             if (_latestFrame is not null && DateTimeOffset.UtcNow - _latestAt <= maxAge)
@@ -295,7 +586,11 @@ public sealed class ScreenCaptureService : IDisposable
         }
     }
 
-    public void Dispose() => StopContinuous();
+    public void Dispose()
+    {
+        StopContinuous();
+        _wgc.Dispose();
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct CURSORINFO

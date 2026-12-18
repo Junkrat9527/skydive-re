@@ -265,7 +265,7 @@ public sealed class MainWindow : Window
         else
         {
             _services.StartRecording();
-            _hint.Text = "录制中（MJPEG AVI + WAV 音频；停止后保存到 " + _services.Settings.EffectiveRecordingsDirectory + "）";
+            _hint.Text = "录制中（优先 MP4 H.264/HEVC + AAC，失败回退 MJPEG AVI + WAV；停止后保存到 " + _services.Settings.EffectiveRecordingsDirectory + "）";
         }
         UpdateRecordButton();
     }

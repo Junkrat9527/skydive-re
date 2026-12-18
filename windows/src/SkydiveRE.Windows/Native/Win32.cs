@@ -198,6 +198,11 @@ internal static class Win32
     [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
     [DllImport("user32.dll")] public static extern IntPtr MonitorFromRect(ref RECT rect, uint flags);
     [DllImport("user32.dll")] public static extern int GetDpiForWindow(IntPtr hwnd);
+    [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr hMonitor, int dpiType, out uint dpiX, out uint dpiY);
+    [DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint affinity);
+    public const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
+    public static bool ExcludeWindowFromCapture(IntPtr hwnd) { try { return hwnd != IntPtr.Zero && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE); } catch { return false; } }
+    public static bool ExcludeWindowFromCapture(System.Windows.Window window) { try { return ExcludeWindowFromCapture(new System.Windows.Interop.WindowInteropHelper(window).Handle); } catch { return false; } }
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);

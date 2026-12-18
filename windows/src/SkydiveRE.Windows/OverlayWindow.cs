@@ -9,14 +9,15 @@ using System.Windows.Media.Animation;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using SkydiveRE.Core;
-using SkydiveRE.Windows.Services;
 using SkydiveRE.Windows.Native;
+using SkydiveRE.Windows.Services;
 
 namespace SkydiveRE.Windows;
 
 /// <summary>
-/// 桌面透明批注层：置顶、无边框、默认鼠标穿透；支持画笔/荧光笔/橡皮、撤销重做、清空、保存到 Ink 素材库，
-/// 以及模型协议里的箭头/文字/矩形/椭圆/高亮/路径/编号/聚光/变暗等标注指令。
+/// 桌面透明批注层：覆盖整个虚拟桌面（支持负坐标/多屏），默认鼠标穿透；画笔/荧光笔/橡皮、撤销重做、清空、
+/// 保存到 Ink 素材库，以及模型协议里的箭头/文字/矩形/椭圆/高亮/路径/编号/聚光/变暗等标注指令。
+/// 坐标使用物理像素 → 窗口 DIP 的按实际窗口矩形换算（混合 DPI 多屏为近似，详见文档）。
 /// </summary>
 public sealed class OverlayWindow : Window
 {
@@ -25,6 +26,8 @@ public sealed class OverlayWindow : Window
     private const int WS_EX_TOOLWINDOW = 0x80;
     private const int WS_EX_LAYERED = 0x80000;
     private const int WS_EX_NOACTIVATE = 0x08000000;
+    private const uint SWP_NOACTIVATE = 0x0010;
+    private static readonly IntPtr HWND_TOPMOST = new(-1);
     [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll")] private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
 
@@ -37,6 +40,7 @@ public sealed class OverlayWindow : Window
         public string Kind { get; init; } = "freehand";
         public string? Text { get; init; }
         public bool Filled { get; init; }
+        public double Opacity { get; init; } = 1.0;
     }
 
     private readonly AppServices _services;
@@ -44,7 +48,6 @@ public sealed class OverlayWindow : Window
     private readonly Canvas _toolbar = new();
     private readonly List<Stroke> _strokes = new();
     private readonly Stack<Stroke> _redo = new();
-    private readonly List<UIElement> _extraVisuals = new();
     private readonly Border _toolbarHost;
     private readonly TextBlock _hint;
     private Stroke? _current;
@@ -134,7 +137,26 @@ public sealed class OverlayWindow : Window
             else if (e.Key == Key.Z && Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) Undo();
             else if (e.Key == Key.Y && Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) Redo();
         };
-        SourceInitialized += (_, _) => ApplyClickThrough(!_interactive);
+        SourceInitialized += (_, _) =>
+        {
+            ApplyClickThrough(!_interactive);
+            PositionOverVirtualDesktop();
+        };
+    }
+
+    private void PositionOverVirtualDesktop()
+    {
+        try
+        {
+            var handle = new WindowInteropHelper(this).Handle;
+            if (handle == IntPtr.Zero) return;
+            var x = Win32.GetSystemMetrics(Win32.SM_XVIRTUALSCREEN);
+            var y = Win32.GetSystemMetrics(Win32.SM_YVIRTUALSCREEN);
+            var w = Math.Max(1, Win32.GetSystemMetrics(Win32.SM_CXVIRTUALSCREEN));
+            var h = Math.Max(1, Win32.GetSystemMetrics(Win32.SM_CYVIRTUALSCREEN));
+            Win32.SetWindowPos(handle, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        }
+        catch { }
     }
 
     public void SetInteractive(bool interactive)
@@ -160,6 +182,7 @@ public sealed class OverlayWindow : Window
     public void BeginAnnotation()
     {
         Show();
+        PositionOverVirtualDesktop();
         SetInteractive(true);
     }
 
@@ -258,6 +281,7 @@ public sealed class OverlayWindow : Window
             _strokes.Add(_current);
             _current = null;
             _currentLine = null;
+            ScheduleFade();
         }
     }
 
@@ -267,7 +291,7 @@ public sealed class OverlayWindow : Window
         var removed = false;
         for (var i = _strokes.Count - 1; i >= 0; i--)
         {
-            if (_strokes[i].Points.Any(q => (q - p).Length <= radius))
+            if (StrokeHit(_strokes[i], p, radius))
             {
                 _strokes.RemoveAt(i);
                 removed = true;
@@ -276,11 +300,29 @@ public sealed class OverlayWindow : Window
         if (removed) Rebuild();
     }
 
+    private static bool StrokeHit(Stroke s, Point p, double radius)
+    {
+        if (s.Kind is "rect" or "ellipse" or "highlight" or "spotlight" or "dim" && s.Points.Count >= 2)
+        {
+            var r = new Rect(s.Points[0], s.Points[1]);
+            r.Inflate(radius, radius);
+            return r.Contains(p);
+        }
+        if (s.Kind == "badge" && s.Points.Count >= 1)
+            return (s.Points[0] - p).Length <= 18 + radius;
+        if (s.Kind == "text" && s.Points.Count >= 1)
+        {
+            var origin = s.Points[0];
+            var estimated = new Rect(origin.X, origin.Y, Math.Max(60, (s.Text?.Length ?? 1) * Math.Max(12, s.Width * 6)), Math.Max(20, s.Width * 6 * 1.4));
+            return estimated.Contains(p);
+        }
+        return s.Points.Any(q => (q - p).Length <= radius);
+    }
+
     private void PushUndoSnapshot()
     {
         if (_strokes.Count > 0)
         {
-            // 清空操作：将全部线条压入重做栈，撤销可恢复
             _redo.Clear();
             foreach (var s in Enumerable.Reverse(_strokes)) _redo.Push(s);
         }
@@ -306,7 +348,6 @@ public sealed class OverlayWindow : Window
     {
         _strokes.Clear();
         _redo.Clear();
-        _extraVisuals.Clear();
         _invertTint = false;
         Rebuild();
     }
@@ -314,94 +355,237 @@ public sealed class OverlayWindow : Window
     private void Rebuild()
     {
         _canvas.Children.Clear();
-        if (_invertTint)
-            _canvas.Children.Add(new Rectangle { Width = ActualWidth, Height = ActualHeight, Fill = new SolidColorBrush(Color.FromArgb(70, 255, 255, 255)), IsHitTestVisible = false });
-        foreach (var s in _strokes) AddStrokeVisual(s, 1.0, top: false);
-        foreach (var el in _extraVisuals) _canvas.Children.Add(el);
+        if (_invertTint || _strokes.Any(s => s.Kind == "dim"))
+            _canvas.Children.Add(new Rectangle { Width = ActualWidth, Height = ActualHeight, Fill = new SolidColorBrush(Color.FromArgb(_invertTint ? (byte)70 : (byte)90, 0, 0, 0)), IsHitTestVisible = false });
+        foreach (var s in _strokes) AddStrokeVisual(s);
         _canvas.Children.Add(_toolbar);
     }
 
-    private void AddStrokeVisual(Stroke s, double scale, bool top)
+    private void AddStrokeVisual(Stroke s)
     {
-        if (s.Kind == "text" && s.Text is not null && s.Points.Count > 0)
+        switch (s.Kind)
         {
-            var tb = new TextBlock
-            {
-                Text = s.Text,
-                Foreground = new SolidColorBrush(s.Color),
-                FontSize = Math.Max(12, s.Width * 6),
-                FontFamily = Ui.Font,
-                Background = new SolidColorBrush(Color.FromArgb(120, 0, 0, 0)),
-                Padding = new Thickness(4, 2, 4, 2),
-                IsHitTestVisible = false
-            };
-            Canvas.SetLeft(tb, s.Points[0].X * scale);
-            Canvas.SetTop(tb, s.Points[0].Y * scale);
-            _canvas.Children.Add(tb);
-            return;
+            case "text":
+                if (s.Text is null || s.Points.Count == 0) return;
+                var tb = new TextBlock
+                {
+                    Text = s.Text,
+                    Foreground = new SolidColorBrush(s.Color),
+                    FontSize = Math.Max(12, s.Width * 6),
+                    FontFamily = Ui.Font,
+                    Background = new SolidColorBrush(Color.FromArgb(120, 0, 0, 0)),
+                    Padding = new Thickness(4, 2, 4, 2),
+                    IsHitTestVisible = false
+                };
+                Canvas.SetLeft(tb, s.Points[0].X);
+                Canvas.SetTop(tb, s.Points[0].Y);
+                _canvas.Children.Add(tb);
+                return;
+            case "rect":
+            case "ellipse":
+            case "highlight":
+            case "spotlight":
+                if (s.Points.Count < 2) return;
+                var a = s.Points[0];
+                var b = s.Points[1];
+                var left = Math.Min(a.X, b.X);
+                var top = Math.Min(a.Y, b.Y);
+                var w = Math.Max(1, Math.Abs(b.X - a.X));
+                var h = Math.Max(1, Math.Abs(b.Y - a.Y));
+                if (s.Kind == "spotlight")
+                {
+                    var ring = new Ellipse
+                    {
+                        Width = w, Height = h,
+                        Fill = Brushes.Transparent,
+                        Stroke = new SolidColorBrush(Color.FromArgb(230, 255, 255, 255)),
+                        StrokeThickness = 3,
+                        IsHitTestVisible = false
+                    };
+                    Canvas.SetLeft(ring, left); Canvas.SetTop(ring, top);
+                    _canvas.Children.Add(ring);
+                    return;
+                }
+                if (s.Kind == "ellipse")
+                {
+                    var ellipse = new Ellipse
+                    {
+                        Width = w, Height = h,
+                        Stroke = new SolidColorBrush(s.Color),
+                        StrokeThickness = Math.Max(1, s.Width),
+                        Fill = s.Filled ? new SolidColorBrush(Color.FromArgb(60, s.Color.R, s.Color.G, s.Color.B)) : null,
+                        IsHitTestVisible = false
+                    };
+                    Canvas.SetLeft(ellipse, left); Canvas.SetTop(ellipse, top);
+                    _canvas.Children.Add(ellipse);
+                    return;
+                }
+                var rect = new Rectangle
+                {
+                    Width = w, Height = h,
+                    Stroke = new SolidColorBrush(s.Color),
+                    StrokeThickness = Math.Max(1, s.Width),
+                    Fill = s.Kind == "highlight"
+                        ? new SolidColorBrush(Color.FromArgb(89, s.Color.R, s.Color.G, s.Color.B))
+                        : null,
+                    RadiusX = s.Kind == "highlight" ? 6 : 0,
+                    RadiusY = s.Kind == "highlight" ? 6 : 0,
+                    IsHitTestVisible = false
+                };
+                Canvas.SetLeft(rect, left); Canvas.SetTop(rect, top);
+                _canvas.Children.Add(rect);
+                return;
+            case "badge":
+                if (s.Points.Count < 1) return;
+                var badge = new Border
+                {
+                    Width = 28, Height = 28, CornerRadius = new CornerRadius(14),
+                    Background = new SolidColorBrush(s.Color),
+                    Child = new TextBlock
+                    {
+                        Text = s.Text ?? "1",
+                        Foreground = Brushes.Black,
+                        FontWeight = FontWeights.Bold,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center
+                    },
+                    IsHitTestVisible = false
+                };
+                Canvas.SetLeft(badge, s.Points[0].X - 14);
+                Canvas.SetTop(badge, s.Points[0].Y - 14);
+                _canvas.Children.Add(badge);
+                return;
+            case "dim":
+                return; // Rebuild 已画整屏暗层
         }
-        if (s.Points.Count == 1) return;
+        if (s.Points.Count < 2) return;
         var line = new Polyline
         {
             Stroke = new SolidColorBrush(s.Color),
             StrokeThickness = s.Width,
-            Opacity = s.Highlighter ? 0.35 : 1,
+            Opacity = s.Highlighter ? 0.35 : s.Opacity,
             Fill = s.Filled ? new SolidColorBrush(Color.FromArgb(60, s.Color.R, s.Color.G, s.Color.B)) : null,
             StrokeLineJoin = PenLineJoin.Round,
             StrokeStartLineCap = PenLineCap.Round,
             StrokeEndLineCap = PenLineCap.Round,
             IsHitTestVisible = false
         };
-        foreach (var p in s.Points) line.Points.Add(new Point(p.X * scale, p.Y * scale));
+        foreach (var p in s.Points) line.Points.Add(p);
         _canvas.Children.Add(line);
+        if (s.Kind == "arrow")
+        {
+            var from = s.Points[0];
+            var to = s.Points[^1];
+            var angle = Math.Atan2(to.Y - from.Y, to.X - from.X);
+            var len = Math.Max(10, (s.Width + 2) * 3);
+            var p1 = new Point(to.X - len * Math.Cos(angle - 0.45), to.Y - len * Math.Sin(angle - 0.45));
+            var p2 = new Point(to.X - len * Math.Cos(angle + 0.45), to.Y - len * Math.Sin(angle + 0.45));
+            var head = new Polygon { Fill = new SolidColorBrush(s.Color), IsHitTestVisible = false };
+            head.Points.Add(to); head.Points.Add(p1); head.Points.Add(p2);
+            _canvas.Children.Add(head);
+        }
+    }
+
+    private (double OriginX, double OriginY, double ScaleX, double ScaleY) GetPhysicalToDipMapping()
+    {
+        var handle = new WindowInteropHelper(this).Handle;
+        if (handle != IntPtr.Zero && Win32.GetWindowRect(handle, out var rect) &&
+            rect.Right > rect.Left && rect.Bottom > rect.Top && ActualWidth > 0 && ActualHeight > 0)
+        {
+            // 物理像素/窗口 DIP；覆盖负坐标与不同 DPI 缩放
+            return (rect.Left, rect.Top, (rect.Right - rect.Left) / ActualWidth, (rect.Bottom - rect.Top) / ActualHeight);
+        }
+        var bounds = _services.Capture.VirtualScreenBounds();
+        var sx = ActualWidth > 0 ? ActualWidth / Math.Max(1, bounds.Width) : 1;
+        var sy = ActualHeight > 0 ? ActualHeight / Math.Max(1, bounds.Height) : 1;
+        return (bounds.X, bounds.Y, 1.0 / Math.Max(0.1, sx), 1.0 / Math.Max(0.1, sy));
     }
 
     /// <summary>执行模型协议中的桌面标注动作（坐标为物理屏幕像素）。</summary>
     public void ApplyAction(SkydiveRE.Core.Action action)
     {
         if (!IsVisible) Show();
+        PositionOverVirtualDesktop();
         CancelTimers();
-        var bounds = _services.Capture.VirtualScreenBounds();
-        // 屏幕物理像素 → 覆盖层 DIP（简化：按窗口与虚拟桌面宽度比例缩放；混合 DPI 详见文档已知限制）
-        var sx = ActualWidth > 0 ? ActualWidth / Math.Max(1, bounds.Width) : 1;
-        var sy = ActualHeight > 0 ? ActualHeight / Math.Max(1, bounds.Height) : 1;
-        double X(double px) => (px - bounds.X) * sx;
-        double Y(double py) => (py - bounds.Y) * sy;
+        var map = GetPhysicalToDipMapping();
+        double X(double px) => (px - map.OriginX) / Math.Max(0.1, map.ScaleX);
+        double Y(double py) => (py - map.OriginY) / Math.Max(0.1, map.ScaleY);
+        double W(double px) => px / Math.Max(0.1, map.ScaleX);
+        double H(double py) => py / Math.Max(0.1, map.ScaleY);
         var color = ParseColor(action.Color) ?? Ui.Accent;
         var width = Math.Max(1, action.LineWidth);
         switch (action.Kind)
         {
             case ActionKind.DrawArrow:
-                _strokes.Add(new Stroke { Color = color, Width = width, Kind = "arrow", Points = { new Point(X(action.FromX), Y(action.FromY)), new Point(X(action.ToX), Y(action.ToY)) } });
-                AddArrowHead(new Point(X(action.FromX), Y(action.FromY)), new Point(X(action.ToX), Y(action.ToY)), color, width + 2);
+                _strokes.Add(new Stroke
+                {
+                    Color = color, Width = width, Kind = "arrow",
+                    Points = { new Point(X(action.FromX), Y(action.FromY)), new Point(X(action.ToX), Y(action.ToY)) }
+                });
                 break;
             case ActionKind.DrawLine:
-                _strokes.Add(new Stroke { Color = color, Width = width, Kind = "line", Points = { new Point(X(action.FromX), Y(action.FromY)), new Point(X(action.ToX), Y(action.ToY)) } });
+                _strokes.Add(new Stroke
+                {
+                    Color = color, Width = width, Kind = "line",
+                    Points = { new Point(X(action.FromX), Y(action.FromY)), new Point(X(action.ToX), Y(action.ToY)) }
+                });
                 break;
             case ActionKind.DrawRect:
-                AddRect(X(action.X), Y(action.Y), action.Width * sx, action.Height * sy, color, width);
+                _strokes.Add(new Stroke
+                {
+                    Color = color, Width = width, Kind = "rect",
+                    Points = { new Point(X(action.X), Y(action.Y)), new Point(X(action.X) + W(action.Width), Y(action.Y) + H(action.Height)) }
+                });
                 break;
             case ActionKind.DrawEllipse:
-                AddEllipse(X(action.X), Y(action.Y), action.Width * sx, action.Height * sy, color, width);
+                _strokes.Add(new Stroke
+                {
+                    Color = color, Width = width, Kind = "ellipse",
+                    Points = { new Point(X(action.X), Y(action.Y)), new Point(X(action.X) + W(action.Width), Y(action.Y) + H(action.Height)) }
+                });
                 break;
             case ActionKind.DrawHighlight:
-                AddRect(X(action.X), Y(action.Y), action.Width * sx, action.Height * sy, Color.FromArgb(255, 255, 214, 64), 10, 0.35, radius: 6);
+                _strokes.Add(new Stroke
+                {
+                    Color = Color.FromRgb(255, 255, 214), Width = 10, Kind = "highlight",
+                    Points = { new Point(X(action.X), Y(action.Y)), new Point(X(action.X) + W(action.Width), Y(action.Y) + H(action.Height)) }
+                });
                 break;
             case ActionKind.DrawText:
-                _strokes.Add(new Stroke { Color = color, Width = Math.Max(2, action.Size / 6.0), Kind = "text", Text = action.Text ?? "", Points = { new Point(X(action.X), Y(action.Y)) } });
+                _strokes.Add(new Stroke
+                {
+                    Color = color, Width = Math.Max(2, action.Size / 6.0), Kind = "text", Text = action.Text ?? "",
+                    Points = { new Point(X(action.X), Y(action.Y)) }
+                });
                 break;
             case ActionKind.DrawPath:
                 if (action.Points is { Count: > 1 })
-                    _strokes.Add(new Stroke { Color = color, Width = width, Kind = "path", Points = action.Points.Select(p => new Point(X(p.X), Y(p.Y))).ToList() });
+                    _strokes.Add(new Stroke
+                    {
+                        Color = color, Width = width, Kind = "path",
+                        Points = action.Points.Select(p => new Point(X(p.X), Y(p.Y))).ToList()
+                    });
                 break;
             case ActionKind.DrawBadge:
-                AddBadge(X(action.X), Y(action.Y), action.Number ?? action.Count, color);
+                _strokes.Add(new Stroke
+                {
+                    Color = color, Width = 3, Kind = "badge", Text = (action.Number ?? action.Count).ToString(),
+                    Points = { new Point(X(action.X), Y(action.Y)) }
+                });
                 break;
             case ActionKind.Spotlight:
-                AddSpotlight(X(action.X), Y(action.Y), action.Width * sx, action.Height * sy);
+                _strokes.Add(new Stroke
+                {
+                    Color = color, Width = 3, Kind = "spotlight",
+                    Points = { new Point(X(action.X), Y(action.Y)), new Point(X(action.X) + W(action.Width), Y(action.Y) + H(action.Height)) }
+                });
                 break;
             case ActionKind.DimScreen:
-                AddRect(0, 0, ActualWidth, ActualHeight, Colors.Black, 0, 0.35);
+                _strokes.Add(new Stroke
+                {
+                    Color = Colors.Black, Width = 0, Kind = "dim",
+                    Points = { new Point(0, 0), new Point(ActualWidth, ActualHeight) }
+                });
                 break;
             case ActionKind.InvertScreen:
                 _invertTint = true;
@@ -419,6 +603,7 @@ public sealed class OverlayWindow : Window
                 RemoveByTarget(action.Target);
                 return;
         }
+        _redo.Clear();
         Rebuild();
         ScheduleFade();
     }
@@ -443,92 +628,14 @@ public sealed class OverlayWindow : Window
     private void RemoveByTarget(string? target)
     {
         if (string.IsNullOrWhiteSpace(target)) return;
-        if (int.TryParse(target, out var index))
+        if (int.TryParse(target, out _))
         {
-            // 编号形式：移除对应徽章及最后一条线
-            var badges = _extraVisuals.OfType<Border>().Where(b => (b.Tag as string) == target).ToList();
-            foreach (var b in badges) { _extraVisuals.Remove(b); _canvas.Children.Remove(b); }
+            _strokes.RemoveAll(s => s.Kind == "badge" && s.Text == target);
+            Rebuild();
             return;
         }
-        // 文本/标记匹配
         _strokes.RemoveAll(s => s.Kind == "text" && (s.Text ?? "").Contains(target, StringComparison.Ordinal));
         Rebuild();
-    }
-
-    private void AddArrowHead(Point from, Point to, Color color, double size)
-    {
-        var angle = Math.Atan2(to.Y - from.Y, to.X - from.X);
-        var len = Math.Max(10, size * 3);
-        var p1 = new Point(to.X - len * Math.Cos(angle - 0.45), to.Y - len * Math.Sin(angle - 0.45));
-        var p2 = new Point(to.X - len * Math.Cos(angle + 0.45), to.Y - len * Math.Sin(angle + 0.45));
-        var poly = new Polygon { Fill = new SolidColorBrush(color), IsHitTestVisible = false };
-        poly.Points.Add(to); poly.Points.Add(p1); poly.Points.Add(p2);
-        _extraVisuals.Add(poly);
-    }
-
-    private void AddRect(double x, double y, double w, double h, Color color, double thickness, double opacity = 1, double radius = 0)
-    {
-        var r = new Rectangle
-        {
-            Width = Math.Max(1, w),
-            Height = Math.Max(1, h),
-            Stroke = new SolidColorBrush(color),
-            StrokeThickness = thickness,
-            Fill = thickness == 0 ? new SolidColorBrush(Color.FromArgb((byte)(opacity * 255), color.R, color.G, color.B)) : null,
-            Opacity = opacity,
-            RadiusX = radius,
-            RadiusY = radius,
-            IsHitTestVisible = false
-        };
-        Canvas.SetLeft(r, x); Canvas.SetTop(r, y);
-        _extraVisuals.Add(r);
-        _canvas.Children.Add(r);
-    }
-
-    private void AddEllipse(double x, double y, double w, double h, Color color, double thickness)
-    {
-        var e = new Ellipse
-        {
-            Width = Math.Max(1, w),
-            Height = Math.Max(1, h),
-            Stroke = new SolidColorBrush(color),
-            StrokeThickness = thickness,
-            IsHitTestVisible = false
-        };
-        Canvas.SetLeft(e, x); Canvas.SetTop(e, y);
-        _extraVisuals.Add(e);
-        _canvas.Children.Add(e);
-    }
-
-    private void AddBadge(double x, double y, int number, Color color)
-    {
-        var b = new Border
-        {
-            Width = 28, Height = 28, CornerRadius = new CornerRadius(14),
-            Background = new SolidColorBrush(color),
-            Child = new TextBlock { Text = number.ToString(), Foreground = Brushes.Black, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center },
-            Tag = number.ToString(),
-            IsHitTestVisible = false
-        };
-        Canvas.SetLeft(b, x - 14); Canvas.SetTop(b, y - 14);
-        _extraVisuals.Add(b);
-        _canvas.Children.Add(b);
-    }
-
-    private void AddSpotlight(double x, double y, double w, double h)
-    {
-        AddRect(0, 0, ActualWidth, ActualHeight, Colors.Black, 0, 0.32);
-        var e = new Ellipse
-        {
-            Width = Math.Max(8, w), Height = Math.Max(8, h),
-            Fill = Brushes.Transparent,
-            Stroke = new SolidColorBrush(Color.FromArgb(230, 255, 255, 255)),
-            StrokeThickness = 3,
-            IsHitTestVisible = false
-        };
-        Canvas.SetLeft(e, x); Canvas.SetTop(e, y);
-        _extraVisuals.Add(e);
-        _canvas.Children.Add(e);
     }
 
     private static Color? ParseColor(string? raw)
@@ -591,7 +698,7 @@ public sealed class OverlayWindow : Window
     {
         var data = new
         {
-            version = 1,
+            version = 2,
             width = ActualWidth,
             height = ActualHeight,
             created_at = DateTimeOffset.UtcNow,

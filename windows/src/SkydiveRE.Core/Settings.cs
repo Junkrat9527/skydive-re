@@ -41,6 +41,8 @@ public enum SafetyReviewStrictness { Standard, Strict }
 
 public enum ASRMode { Off, SystemSpeech, BatchHTTP, StreamingWS }
 
+public enum CaptureBackend { Auto, Wgc, Gdi }
+
 public static class SettingsDisplay
 {
     public static string DisplayName(this ModelSpeed speed) => speed switch
@@ -158,10 +160,18 @@ public static class SettingsDisplay
     public static string DisplayName(this ASRMode m) => m switch
     {
         ASRMode.Off => "关闭语音识别",
-        ASRMode.SystemSpeech => "Windows 系统语音识别",
+        ASRMode.SystemSpeech => "Windows 系统语音识别（WinRT 优先，SAPI 回退）",
         ASRMode.BatchHTTP => "兼容接口整段转写",
         ASRMode.StreamingWS => "流式 WebSocket 转写",
         _ => m.ToString()
+    };
+
+    public static string DisplayName(this CaptureBackend b) => b switch
+    {
+        CaptureBackend.Auto => "自动（WGC 优先，失败回退 GDI）",
+        CaptureBackend.Wgc => "Windows Graphics Capture（失败回退 GDI）",
+        CaptureBackend.Gdi => "GDI BitBlt（兼容模式）",
+        _ => b.ToString()
     };
 }
 
@@ -280,6 +290,8 @@ public sealed record SkydiveRESettings
     public int RecordingTrailingSeconds { get; set; } = 2;
 
     public bool UseTouchID { get; set; }
+    public bool UseWindowsHello { get; set; }
+    public bool LaunchAtLogin { get; set; }
     public string AudioInputDevice { get; set; } = "";
     public bool ControlShiftPTTEnabled { get; set; } = true;
 
@@ -318,6 +330,7 @@ public sealed record SkydiveRESettings
 
     public DisplaySelectionMode DisplaySelectionMode { get; set; } = DisplaySelectionMode.FollowMouse;
     public string DisplayUUID { get; set; } = "";
+    public CaptureBackend CaptureBackend { get; set; } = CaptureBackend.Auto;
     public bool CompositeVideoCursor { get; set; } = true;
     public bool ContinuousCaptureEnabled { get; set; } = true;
     public int ContinuousCaptureFPS { get; set; } = 3;
@@ -369,6 +382,7 @@ public sealed record SkydiveRESettings
         s.AccessibilityContextMaxChars = Math.Clamp(s.AccessibilityContextMaxChars, 0, 12000);
         s.AnnotationAutoFadeSeconds = Math.Clamp(s.AnnotationAutoFadeSeconds, 0, 300);
         s.AnnotationAutoClearSeconds = Math.Clamp(s.AnnotationAutoClearSeconds, 0, 300);
+        if (s.UseTouchID && !s.UseWindowsHello) s.UseWindowsHello = true;
         if (s.HasCompletedOnboarding && s.OnboardingCompletedVersion == 0) s.OnboardingCompletedVersion = 1;
         return s;
     }
@@ -493,6 +507,8 @@ public sealed class SettingsStore
         public int RecordingRotationMinutes { get; set; } = 10;
         public int RecordingTrailingSeconds { get; set; } = 2;
         public bool UseTouchID { get; set; }
+        public bool UseWindowsHello { get; set; }
+        public bool LaunchAtLogin { get; set; }
         public string AudioInputDevice { get; set; } = "";
         public bool ControlShiftPTTEnabled { get; set; } = true;
         public SpeechOutputPolicy SpeechOutputPolicy { get; set; } = SpeechOutputPolicy.VoiceOnly;
@@ -525,7 +541,8 @@ public sealed class SettingsStore
         public double RemoteQuality { get; set; } = 1;
         public DisplaySelectionMode DisplaySelectionMode { get; set; } = DisplaySelectionMode.FollowMouse;
         public string DisplayUUID { get; set; } = "";
-        public bool CompositeVideoCursor { get; set; } = true;
+        public CaptureBackend CaptureBackend { get; set; } = CaptureBackend.Auto;
+    public bool CompositeVideoCursor { get; set; } = true;
         public bool ContinuousCaptureEnabled { get; set; } = true;
         public int ContinuousCaptureFPS { get; set; } = 3;
         public int ContinuousCaptureMaxEdge { get; set; } = 1280;

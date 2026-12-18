@@ -1,10 +1,12 @@
-# Windows 移植实现说明（已合并到 main，v0.4.0 提供安装包）
+# Windows 移植开发记录（已下架，暂不提供安装包）
 
-> 一句话结论：`windows-port` 分支已合并进 `main`，是一套**可编译、Core 离线单测通过、能由 Windows CI 打出 self-contained exe、执行 CLI 自检并生成 Inno Setup 安装器**的独立 C#/.NET 8 实现（Core + WPF Windows 应用 + xUnit 测试）。WGC 采集、Media Foundation MP4、WinRT 系统语音、Windows Hello、全形状桌面批注、托盘/热键/单实例/开机启动等已补齐到“有真实代码 + CI 编译 + 可测部分有单测/自检”；`v0.4.0` Release 已追加 Windows 安装包与便携 zip（原有 macOS 资产未改动）。**没有在真实 Windows 桌面上做 GUI、键鼠、录屏、语音硬件与多屏 DPI 实机验证**，不能称为“全功能已验证”。
+> **状态：Windows 版已下架（2026-12-18）。** GitHub Release 已移除全部 Windows 安装包与校验文件，不再对外提供下载；仓库仅保留 Windows 适配开发代码与本文开发记录，不构成可用产品承诺。以下历史构建验证记录仅作开发留档。
+
+> 一句话结论：`windows-port` 分支已合并进 `main`，是一套**可编译、Core 离线单测通过、能由 Windows CI 打出 self-contained exe、执行 CLI 自检并生成 Inno Setup 安装器**的独立 C#/.NET 8 实现（Core + WPF Windows 应用 + xUnit 测试）。WGC 采集、Media Foundation MP4、WinRT 系统语音、Windows Hello、全形状桌面批注、托盘/热键/单实例/开机启动等已补齐到“有真实代码 + CI 编译 + 可测部分有单测/自检”；**没有在真实 Windows 桌面上做 GUI、键鼠、录屏、语音硬件与多屏 DPI 实机验证**，不能称为“全功能已验证”。
 
 - 分支：`main`（原开发分支 `windows-port` 保留，代码已全部合并）
-- 安装包：`SkydiveRE-0.4.0-Windows-x64-Setup.exe`（Inno Setup）+ `SkydiveRE-0.4.0-Windows-x64-Portable.zip`（见 [v0.4.0 Release](https://github.com/Junkrat9527/skydive-re/releases/tag/v0.4.0)）
-- CI 工作流：`.github/workflows/windows-ci.yml`（`runs-on: windows-latest`，含安装器构建与 tag 自动上传）
+- 安装包：**已下架**，Release 不再提供 Windows 安装包或校验文件（仅保留开发构建配置）
+- CI 工作流：`.github/workflows/windows-ci.yml`（`runs-on: windows-latest`，仅编译/测试/构建 CI 制品；不再自动上传 Windows 安装包到 Release）
 - 最近一次完整验证记录见第 4 节（提交 hash、Actions run URL、制品大小与 hash 以最新 `main` run 为准）。
 - 本文档区分四类状态：**[已实现且 CI 编译]**、**[已单测/CLI 自检覆盖]**、**[仅编译未真机验证]**、**[仍简化或未做]**。
 
@@ -13,7 +15,7 @@
 - **为什么不是 WinUI 3**：WPF（.NET 8，`net8.0-windows10.0.19041.0`）构建链在 Windows runner 上确定、不依赖 Windows App SDK / MSIX 打包；因此本分支采用 **WPF + .NET 8 深色样式**，并保留 WinForms `NotifyIcon` 仅用于系统托盘。WinRT API（WGC / SpeechRecognizer / SpeechSynthesizer / UserConsentVerifier）通过 `net8.0-windows10.0.19041.0` 内置投影直接调用，无需额外 WinRT 包。
 - **clean-room**：Windows 侧代码、XAML/控件样式、图标均为独立实现；没有复制 Skydive 官方、ChatGPT 或 macOS 版应用的界面素材、图标或二进制。`Assets/skydive.ico` 为自绘脚本生成。
 - **脱敏**：公开配置全部来自设置页或用户本机配置；代码和文档不含真实模型厂商/型号、内网地址、个人路径、公司项目名、真实 Key、邮箱或账号。API Key 使用 Windows DPAPI（`ProtectedData`，CurrentUser 范围）加密落盘；日志、审计、异常与 Windows Hello 提示走脱敏函数。
-- **不改 macOS**：未修改 `Sources/`、macOS 测试、签名脚本与现有 `v0.4.0` Release 的 macOS 资产；Windows 代码、安装器配置、Windows CI workflow 与文档均已合并在 `main`，Release 只追加 Windows 资产。
+- **不改 macOS**：未修改 `Sources/`、macOS 测试、签名脚本与现有 `v0.4.0` Release 的 macOS 资产；Windows 资产已全部下架，Release 仅保留 macOS 资产。
 
 ## 2. 代码结构
 
@@ -90,7 +92,7 @@ windows/
 4. **录制**：MP4 音频固定输出 48kHz 双声道 AAC、视频 NV12 软件/硬件变换由系统 Sink Writer 决定；未做可变帧率、字幕/水印、暂停录制、设备切换无缝续录；AVI 回退仍为 MJPEG + 并排 WAV；未实测长时录制与音画同步。
 5. **输入/钩子/UIA**：SendInput 的 IME 组合态、多键盘布局、UIPI 提权窗口、低级钩子超时/杀软拦截、UIA 虚拟化列表/跨进程超时未实测。
 6. **Overlay 混合 DPI**：物理↔DIP 为基于窗口矩形与 DIP 尺寸的动态换算，单 DPI 准确，混合 DPI 下多屏偏移仍可能为近似，需实机校准。
-7. **安装与分发**：已提供 Inno Setup 安装器（`SkydiveRE-0.4.0-Windows-x64-Setup.exe`，开始菜单/桌面快捷方式、卸载信息、应用图标；卸载不删除 `%APPDATA%\SkydiveRE` 与 `%LOCALAPPDATA%\SkydiveRE` 用户数据）与便携 zip。仍无 MSIX、无 Authenticode 签名、无 SmartScreen 信誉/自动更新。
+7. **安装与分发**：安装器与便携包配置仅保留在仓库供开发/源码构建；Windows 版已下架，不再对外发布安装包。仍无 MSIX、无 Authenticode 签名、无 SmartScreen 信誉/自动更新。
 8. **托盘/通知**：无 Toast 通知、无任务栏缩略图工具栏按钮；托盘菜单仅基础项。
 9. **ASR 流式 WebSocket**：仍为项目自定义 JSON 协议，与具体服务端兼容性取决于实现；失败回退整段 HTTP 未实机测。
 10. **暂停粒度**：步骤边界暂停，已在执行中的单次注入动作不会中途撤销；取消延迟依赖网络/等待取消响应。
@@ -114,8 +116,8 @@ windows/
 4. `dotnet restore ... -r win-x64`
 5. `dotnet publish ... -c Release -r win-x64 --self-contained true -o publish/windows-x64`
 6. `./publish/windows-x64/SkydiveRE.exe --selftest selftest.log`（实际执行 NV12/录制计划/热键/DPAPI/MP4 H.264+AAC/HEVC 回退 自检，并记录 WGC/WinRT/Hello 能力探测；日志随 `windows-build-logs` 制品上传）
-7. 读取 csproj `<Version>`，用 Inno Setup（CI 预装，缺失时 Chocolatey 安装）编译 `windows/installer/SkydiveRE.iss` 生成 `SkydiveRE-0.4.0-Windows-x64-Setup.exe`，并打包 `SkydiveRE-0.4.0-Windows-x64-Portable.zip`，生成各自 `.sha256`
-8. 上传 `skydive-windows-x64`、`skydive-windows-installer`、`windows-test-results`、`windows-build-logs`；推送 `v*` tag 时由 `release-windows` job（仅该 job 有 `contents: write`）把安装器资产附加到已有 Release
+7. 读取 csproj `<Version>`，用 Inno Setup（CI 预装，缺失时 Chocolatey 安装）编译 `windows/installer/SkydiveRE.iss`，并打包便携 zip，生成各自 `.sha256`（仅作为 CI 制品，不上传到 Release）
+8. 上传 `skydive-windows-x64`、`skydive-windows-installer`、`windows-test-results`、`windows-build-logs`；Windows 版已下架，CI 不再自动把安装包附加到 GitHub Release
 
 - **实测通过记录（功能提交 `5df47aa5c0b8e645297e6e493fea26a8611cc012`）**：
   - Actions run：https://github.com/Junkrat9527/skydive-re/actions/runs/50271440315 （`conclusion: success`，全部步骤成功）
@@ -126,24 +128,18 @@ windows/
   - 制品：`skydive-windows-x64`（79,629,420 字节，Artifact ID 17214977443）、`windows-test-results`、`windows-build-logs`（含 `selftest.log`）
   - `SkydiveRE.exe` sha256：`02e232aad3e8d8bf88d830cabc560e46c32f54defa401507a2fc991cdc4dd218`（158,720 字节）
 - **安装器 build 实测通过记录（合并 `windows-port` 后，提交 `07253276c134af50196b21d1abaef6ca91678483`）**：
-  - Actions run：https://github.com/Junkrat9527/skydive-re/actions/runs/50278158532 （`conclusion: success`，含 build/test/selftest/installer/upload 全部步骤）
+  - Actions run：https://github.com/Junkrat9527/skydive-re/actions/runs/50278158532 （`conclusion: success`，含 build/test/selftest/installer 全部步骤）
   - 安装器编译：Inno Setup 6.7.1（`C:\ProgramData\Chocolatey\bin\ISCC.exe`），`Successful compile (38.078 sec)`
-  - `SkydiveRE-0.4.0-Windows-x64-Setup.exe`：55,470,151 字节，SHA-256 `eeefbe00772ee01ccaff2ce0539e06d0faa3f50ac05658927cbcd7c2fea7bdde`（PE32 GUI 安装器，`file` 识别为 PE32 executable (GUI) Intel 80386）
-  - `SkydiveRE-0.4.0-Windows-x64-Portable.zip`：79,896,230 字节，SHA-256 `9dc7b4ff0523adfb445cfa9f006cc72c6911df0c9b28aa2d27e45e00cc1c02de`
-  - 两个 `.sha256` 已用 `shasum -a 256 -c` 校验通过；已上传到 `v0.4.0` Release（与 6 个 macOS 资产并存，未改名/覆盖/删除任何原有资产）
-  - 制品：`skydive-windows-installer`（Artifact ID 17217778708）
+  - 安装器与便携 zip 均编译通过并生成 `.sha256`；Windows 版已下架，安装包与校验值不再公开提供。
+  - 制品：`skydive-windows-installer`（Artifact ID 17217778708，仅 Actions 历史制品）
   - **未实测**：真实 Windows 上双击安装、SmartScreen 提示、快捷方式/卸载程序、安装后启动 GUI。
 - 注意：runner 镜像可能含更高版本 .NET SDK，但项目按 `net8.0` 目标构建/测试；CI 不启动图形界面，不做真实桌面自动化。
 
-## 5. 在 Windows 上安装、拉取与构建
+## 5. 在 Windows 上源码构建（仅开发）
 
-### 5.1 直接安装（推荐）
+> Windows 版已下架，不提供安装包下载；以下步骤仅供源码开发与本地验证。
 
-从 [v0.4.0 Release](https://github.com/Junkrat9527/skydive-re/releases/tag/v0.4.0) 下载 `SkydiveRE-0.4.0-Windows-x64-Setup.exe`（Inno Setup **图形化安装向导**，双击弹出向导窗口，可自选安装目录、开始菜单/可选桌面快捷方式、安装后启动与卸载入口；不是 CLI/静默安装器）或 `SkydiveRE-0.4.0-Windows-x64-Portable.zip`（便携版），并下载同名 `.sha256` 核对。安装包未签名，SmartScreen 可能提示，选择「更多信息 → 仍要运行」。安装器支持全用户（默认 Program Files）或仅当前用户，创建开始菜单/可选桌面快捷方式，卸载保留 `%APPDATA%\SkydiveRE` 与 `%LOCALAPPDATA%\SkydiveRE` 中的设置、历史与笔记。
-
-### 5.2 从源码构建
-
-要求：Windows 10 2004+（WGC 需 2004+；更老系统自动走 GDI）/ Windows 11 x64，安装 .NET 8 SDK（或直接使用 Release 安装包 / CI 自包含制品）。
+要求：Windows 10 2004+（WGC 需 2004+；更老系统自动走 GDI）/ Windows 11 x64，安装 .NET 8 SDK（Windows 版未发布安装包，仅可从源码构建或使用 CI 制品）。
 
 ```powershell
 git clone https://github.com/Junkrat9527/skydive-re.git
@@ -175,7 +171,7 @@ ISCC.exe /DAppVersion=0.4.0 /O"$PWD\dist\windows" windows\installer\SkydiveRE.is
 
 ## 6. 建议的实机验证顺序
 
-1. 隔离 Windows 11 x64 虚拟机：核对 `.sha256` → 双击安装器（SmartScreen 提示）→ 安装目录/开始菜单/桌面快捷方式/卸载项 → 卸载后确认 `%APPDATA%\SkydiveRE` 与 `%LOCALAPPDATA%\SkydiveRE` 仍保留；启动 GUI 检查 Onboarding、设置保存/取消、托盘、单实例第二次启动激活、开机启动项写入/删除。
+1. 隔离 Windows 11 x64 虚拟机：使用本地源码构建或 CI 制品（不再提供公开安装包）核对安装器/便携包（SmartScreen 提示）→ 安装目录/开始菜单/桌面快捷方式/卸载项 → 卸载后确认 `%APPDATA%\SkydiveRE` 与 `%LOCALAPPDATA%\SkydiveRE` 仍保留；启动 GUI 检查 Onboarding、设置保存/取消、托盘、单实例第二次启动激活、开机启动项写入/删除。
 2. 抓屏与多屏：单屏→双屏负坐标→不同 DPI，核对截图坐标与 Overlay 笔迹；WGC 正常与切换 GDI 回退日志。
 3. 录制：H.264/HEVC 选择、麦克风/系统回环/混音/双音轨、分辨率/帧率/分段；检查 MP4 可播放与音画同步；断网/占用路径触发回退 AVI+WAV 的提示。
 4. 语音：中文 WinRT 识别与 TTS、停止朗读、无语音包中文提示与 SAPI 回退；中文/流式 ASR 服务联调。

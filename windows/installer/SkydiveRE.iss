@@ -1,4 +1,4 @@
-; Skydive RE Windows x64 installer (Inno Setup 6)
+; Skydive RE Windows x64 graphical installer (Inno Setup 6 wizard; not a CLI/silent installer)
 ; Build after `dotnet publish ... -o publish/windows-x64`:
 ;   ISCC.exe /DAppVersion=0.4.0 windows\installer\SkydiveRE.iss
 ; User data lives in %APPDATA%\SkydiveRE and %LOCALAPPDATA%\SkydiveRE and is

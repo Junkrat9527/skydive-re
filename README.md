@@ -5,13 +5,13 @@
 [![GitHub Release](https://img.shields.io/github/v/release/Junkrat9527/skydive-re)](https://github.com/Junkrat9527/skydive-re/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**立即下载：** [最新版本（GitHub Releases）](https://github.com/Junkrat9527/skydive-re/releases/latest) — macOS 安装包（.dmg，支持 Apple Silicon 与 Intel），当前版本 `v0.4.0`
+**立即下载：** [最新版本（GitHub Releases）](https://github.com/Junkrat9527/skydive-re/releases/latest) — macOS 安装包（.dmg，支持 Apple Silicon 与 Intel）与 Windows x64 安装包（.exe，未签名），当前版本 `v0.4.0`
 
 > Skydive RE 是一个 **clean-room、独立实现、非官方** 的桌面代理应用。与 Skydive 官方、OpenAI 及任何模型/ASR 服务商均无关联、无合作、无背书；不包含、不复制任何第三方应用的二进制、界面素材或私有协议。
 
 ## 这是什么
 
-Skydive RE 是一个原生 macOS 桌面应用，能“看着屏幕、听懂人话、直接帮你操作 Mac”。它把屏幕截图、辅助功能元素树和可选的语音输入交给你自己配置的 OpenAI 兼容模型，由模型以流式命令驱动点击、输入、窗口聚焦、剪贴板、打开 URL 等桌面操作，并在本机保存任务上下文与笔记。
+Skydive RE 是一个原生 macOS 桌面应用（另有 clean-room 独立实现的 Windows x64 版），能“看着屏幕、听懂人话、直接帮你操作电脑”。它把屏幕截图、辅助功能元素树和可选的语音输入交给你自己配置的 OpenAI 兼容模型，由模型以流式命令驱动点击、输入、窗口聚焦、剪贴板、打开 URL 等桌面操作，并在本机保存任务上下文与笔记。
 
 应用不内置账号体系、模型或 API Key，也不使用任何官方端点；你提供模型服务（以及可选的语音识别服务），Skydive RE 负责把任务循环、权限与安全边界跑起来。
 
@@ -50,23 +50,46 @@ Skydive RE 是一个原生 macOS 桌面应用，能“看着屏幕、听懂人�
 
 > 也可以把 `SkydiveRE.app` 放在其他目录直接运行；放到「应用程序」只是更方便管理。
 
+### Windows 安装包（x64）
+
+Windows 版与 macOS 版同仓库、同版本号（当前 `v0.4.0`），是 clean-room 独立实现的 C#/.NET 8 (WPF) 桌面应用：
+
+| 你的 Windows | 下载文件 | 大小 | SHA-256 |
+|---|---|---|---|
+| Windows 10 2004+ / 11 x64（推荐安装器） | `SkydiveRE-0.4.0-Windows-x64-Setup.exe` | 55,470,151 字节 | `eeefbe00772ee01ccaff2ce0539e06d0faa3f50ac05658927cbcd7c2fea7bdde` |
+| 不想安装、解压即用 | `SkydiveRE-0.4.0-Windows-x64-Portable.zip` | 79,896,230 字节 | `9dc7b4ff0523adfb445cfa9f006cc72c6911df0c9b28aa2d27e45e00cc1c02de` |
+
+每个文件都有同名 `.sha256` 校验文件，可在 Release 资产中一并下载。
+
+**安装步骤：**
+
+1. 下载并双击 `SkydiveRE-0.4.0-Windows-x64-Setup.exe`。它是 Inno Setup 生成的**图形化安装向导**（默认弹出向导窗口，可选择安装目录、是否创建桌面快捷方式与安装后启动；不是命令行/静默安装器），默认安装到 Program Files，也可选择仅当前用户安装。
+2. **安装包未签名**（无 Authenticode 证书），Windows SmartScreen 可能提示「Windows 已保护你的电脑」。点击「更多信息」→「仍要运行」即可；建议先用 `.sha256` 核对文件完整。
+3. 卸载可在「设置 → 应用」或开始菜单中执行；**卸载不会删除**你的设置、历史与笔记（保存在 `%APPDATA%\SkydiveRE` 与 `%LOCALAPPDATA%\SkydiveRE`）。
+4. 便携版解压后直接运行目录中的 `SkydiveRE.exe`。
+
+**系统要求：** Windows 10 版本 2004（build 19041）及以上 / Windows 11，x64。
+
+> **验证状态**：本安装包由 GitHub Actions `windows-latest` 构建，CI 完成了 Release 编译、58 项 Core 单元测试、self-contained 发布、CLI 自检与 Inno Setup 编译；**未在真实 Windows 实机上验证 GUI、抓屏、键鼠注入、录屏、语音硬件与多屏 DPI**。详见 [docs/WINDOWS_PORT.md](docs/WINDOWS_PORT.md)。
+
 ### 系统要求
 
 - **最低系统版本：macOS 14.0**（`LSMinimumSystemVersion = 14.0`）
 - **架构**：Apple Silicon（arm64）与 Intel（x86_64）均提供独立安装包，另提供 universal 通用包
 - **实际验证环境**：macOS 15.6.1、arm64（Apple Silicon）原生运行；x86_64 二进制及 universal 包的 x86_64 切片已在本机通过 Rosetta 2 运行离线自测（3169 项通过 / 0 失败），**但未在真实 Intel 硬件上运行验证**；macOS 14.x 未实测
-- 本表的 macOS 发布版不支持 Windows / Linux。Windows 端在独立分支 `windows-port` 开发中（C#/.NET 8，WPF + Core + xUnit；GitHub Actions `windows-latest` 已通过编译/单元测试/发布），尚未发布安装包、未做 Windows 实机验证，详见 [docs/WINDOWS_PORT.md](docs/WINDOWS_PORT.md)。
+- 本表的 macOS 发布版不支持 Windows / Linux。Windows x64 使用仓库 `main` 分支中的 clean-room C#/.NET 8 实现，提供独立安装包（见上文「Windows 安装包」），尚未做真实 Windows 实机验证，详见 [docs/WINDOWS_PORT.md](docs/WINDOWS_PORT.md)。
 
-### Windows 开发分支（进行中，非正式发布）
+### Windows 版（已合并到 main）
 
-`windows-port` 分支包含独立 clean-room 的 C#/.NET 8 Windows 实现：
+`windows-port` 分支已合并进 `main`，Windows 代码、CI 工作流与文档都在主分支中：
 
 - `windows/src/SkydiveRE.Core`：跨平台 `net8.0` 核心（动作解析、流式模型客户端、安全门/复核、工作区、ASR 协议、任务引擎）。
 - `windows/src/SkydiveRE.Windows`：WPF Windows 应用（中文界面、抓屏、SendInput、UIA、托盘、批注覆盖层、语音/录制等原生层）。
+- `windows/installer/SkydiveRE.iss`：Inno Setup 安装器配置（生成 `SkydiveRE-0.4.0-Windows-x64-Setup.exe`；另生成便携 zip）。
 - `windows/tests/SkydiveRE.Core.Tests`：58 项 xUnit 离线测试。
-- `.github/workflows/windows-ci.yml`：`windows-latest` 上执行 Release 构建、测试与 self-contained win-x64 发布（当前 CI 结果见仓库 Actions）。
+- `.github/workflows/windows-ci.yml`：`windows-latest` 上执行 Release 构建、测试、self-contained win-x64 发布、CLI 自检、安装器与便携 zip 构建，并上传 `skydive-windows-installer` 制品；推送 `v*` tag 时自动把安装器附加到对应 GitHub Release。
 
-Windows 版已补齐 WGC 抓屏 + GDI 回退、Media Foundation MP4（H.264/HEVC + AAC，失败回退 MJPEG AVI + 并排 WAV）、WinRT 系统语音优先（SAPI 回退）、Windows Hello 可选确认、全形状桌面批注、托盘/热键/单实例/开机启动与权限引导；CI 在 `windows-latest` 上执行构建、Core 单测、self-contained 发布与 CLI 自检（DPAPI/MP4 短写/能力探测）。**仍未在真实 Windows 桌面做 GUI、键鼠、录屏、语音硬件与多屏 DPI 实机验证，不能称为全功能已验证**；详情、对齐审计、构建命令与已知限制见 [docs/WINDOWS_PORT.md](docs/WINDOWS_PORT.md)。该分支不改变 `main` 与现有 macOS `v0.4.0` 发布资产。
+Windows 版已补齐 WGC 抓屏 + GDI 回退、Media Foundation MP4（H.264/HEVC + AAC，失败回退 MJPEG AVI + 并排 WAV）、WinRT 系统语音优先（SAPI 回退）、Windows Hello 可选确认、全形状桌面批注、托盘/热键/单实例/开机启动与权限引导；**仍未在真实 Windows 桌面做 GUI、键鼠、录屏、语音硬件与多屏 DPI 实机验证，不能称为全功能已验证**；详情、对齐审计、构建命令与已知限制见 [docs/WINDOWS_PORT.md](docs/WINDOWS_PORT.md)。
 
 ### 校验下载文件（可选）
 
@@ -77,6 +100,16 @@ shasum -a 256 -c SkydiveRE-0.4.0-macOS-arm64.dmg.sha256
 ```
 
 输出 `OK` 即表示文件完整。也可以直接运行 `shasum -a 256 SkydiveRE-0.4.0-macOS-arm64.dmg`，与上表或 Release 页面公布的校验值比对。
+
+Windows 安装包（PowerShell，以 Setup 为例）：
+
+```powershell
+$line = Get-Content .\SkydiveRE-0.4.0-Windows-x64-Setup.exe.sha256
+$hash = (Get-FileHash .\SkydiveRE-0.4.0-Windows-x64-Setup.exe -Algorithm SHA256).Hash.ToLower()
+$line -eq "$hash  SkydiveRE-0.4.0-Windows-x64-Setup.exe"
+```
+
+输出 `True` 即表示文件完整。
 
 ## 首次配置
 
@@ -92,7 +125,7 @@ Skydive RE 不内置任何模型账号或密钥。安装后打开应用，进入
 | 请求超时 | 1–600 秒，默认 60 |
 | 最大重试次数 | 0–5，默认 2 |
 
-填写后可点击「测试连接」发起一次只读连通性检查。配置保存在 `~/.config/skydive-re/settings.json`（文件权限 `0600`），API Key 不会写入日志或错误提示。
+填写后可点击「测试连接」发起一次只读连通性检查。macOS 版配置保存在 `~/.config/skydive-re/settings.json`（文件权限 `0600`）；Windows 版保存在 `%APPDATA%\SkydiveRE\settings.json`（API Key 经 Windows DPAPI 加密），API Key 不会写入日志或错误提示。
 
 ### 语音识别（设置 → 语音识别（ASR））
 
@@ -140,7 +173,7 @@ Skydive RE 仅通过 macOS 公开 API 与标准授权流程申请权限，不绕
 - 真实桌面交互依赖 macOS 权限授权；未授权时应用会给出引导，不会自动绕过。
 - 真实录制、系统音频、语音播报、真实键鼠注入、系统语音识别与真实 ASR 服务受系统版本、权限与设备影响，离线自测未触发真实 TCC 与硬件流程。
 - 模型对推理档位、流式事件、工具调用等扩展字段的支持取决于你配置的服务实现；不支持时回退为基础兼容行为。
-- 仅实测 macOS 15.6.1 / arm64；x86_64 切片通过 Rosetta 2 自测但未在真实 Intel 硬件运行；macOS 14.x 未实测；Windows / Linux 未支持。
+- 仅实测 macOS 15.6.1 / arm64；x86_64 切片通过 Rosetta 2 自测但未在真实 Intel 硬件运行；macOS 14.x 未实测；Windows x64 安装包已发布但仅经 CI 编译/单测/CLI 自检，未做真实 Windows GUI、抓屏、键鼠、录屏、语音与多屏实机验证；Linux 未支持。
 
 ## 从源码构建（可选）
 

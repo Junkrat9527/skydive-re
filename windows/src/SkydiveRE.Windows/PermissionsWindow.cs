@@ -63,7 +63,7 @@ public sealed class PermissionsWindow : Window
             Ui.Btn("打开麦克风隐私设置", () => Open("ms-settings:privacy-microphone"), ghost: true),
             Ui.Btn("打开语音隐私设置", () => Open("ms-settings:privacy-speech"), ghost: true))));
         panel.Children.Add(Ui.Section("3. 屏幕捕获与输入执行", "屏幕抓取使用 GDI BitBlt（按当前显示器物理像素），输入使用带注入标记的 SendInput；任务运行中检测到真实键鼠输入会自动暂停。若目标程序以管理员身份运行，Windows 的 UIPI 可能阻止普通权限的输入注入；本应用不会提权绕过。", Ui.T("未执行真实任务时可以先在 设置 → 安全复核 勾选“默认仅演练”。", 12.5, color: Ui.Sub, wrap: true)));
-        panel.Children.Add(Ui.Section("4. 系统保护边界", "Windows 没有 macOS 的屏幕录制/辅助功能 TCC 授权弹窗，但以下边界同样严格：\n• 不绕过 UAC、安全桌面、锁屏或凭据界面；检测到安全桌面/提升权限前台窗口时直接阻断输入。\n• 不关闭 Defender、防火墙或修改系统安全策略；相关命令会被本地安全复核阻断或要求确认。\n• 不采集密码框内容；UI 自动化上下文只读取当前活动窗口的控件文本并限长。\n• 全局快捷键用 RegisterHotKey 注册；Ctrl+Shift 说话与双击 Esc 用低级钩子检测，不安装驱动。", 13, wrap: true)));
+        panel.Children.Add(Ui.Section("4. 系统保护边界", null, Ui.T("Windows 没有 macOS 的屏幕录制/辅助功能 TCC 授权弹窗，但以下边界同样严格：\n• 不绕过 UAC、安全桌面、锁屏或凭据界面；检测到安全桌面/提升权限前台窗口时直接阻断输入。\n• 不关闭 Defender、防火墙或修改系统安全策略；相关命令会被本地安全复核阻断或要求确认。\n• 不采集密码框内容；UI 自动化上下文只读取当前活动窗口的控件文本并限长。\n• 全局快捷键用 RegisterHotKey 注册；Ctrl+Shift 说话与双击 Esc 用低级钩子检测，不安装驱动。", 13, wrap: true)));
         var state = Ui.T("当前状态：" + (string.IsNullOrWhiteSpace(_services.Settings.ModelAPIKey) ? "模型 Key 尚未配置（可稍后在设置中填写）" : "模型 Key 已配置（已加密隐藏）")
             + " · 语音识别：" + (_services.Settings.ASRMode ?? ASRMode.Off).Title()
             + " · 快捷键：启动器 " + (_services.Hotkeys.LauncherRegistered ? "已注册" : "未注册") + " / 停止 " + (_services.Hotkeys.StopRegistered ? "已注册" : "未注册"), 12.5, color: Ui.Sub, wrap: true);

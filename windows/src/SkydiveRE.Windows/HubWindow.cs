@@ -193,7 +193,7 @@ public sealed class HubWindow : Window
         {
             taskPanel.Children.Add(Ui.Card(Ui.VStack(
                 Ui.T($"[{Ui.StatusDisplay(t.Status)}] {Shorten(t.Task, 90)}", 13, FontWeights.Medium, wrap: true),
-                Ui.T($"{(t.DryRun ? "演练" : "真实执行")} · 步数 {t.Steps}/{TaskStepBudget.IsUnlimited(t.MaxSteps) ? "不限" : t.MaxSteps.ToString()} · {t.UpdatedAt.ToLocalTime():yyyy-MM-dd HH:mm}" + (string.IsNullOrWhiteSpace(t.Summary) ? "" : " · " + Shorten(t.Summary, 80)), 11.5, color: Ui.Sub, wrap: true)),
+                Ui.T($"{(t.DryRun ? "演练" : "真实执行")} · 步数 {t.Steps}/{(TaskStepBudget.IsUnlimited(t.MaxSteps) ? "不限" : t.MaxSteps.ToString())} · {t.UpdatedAt.ToLocalTime():yyyy-MM-dd HH:mm}" + (string.IsNullOrWhiteSpace(t.Summary) ? "" : " · " + Shorten(t.Summary, 80)), 11.5, color: Ui.Sub, wrap: true)),
                 new Thickness(10), 10));
         }
         taskPanel.Children.Add(Ui.Row(Ui.Btn("清空任务历史", () => { _services.Workspace.ClearTasks(); ShowView("history"); }, danger: true)));

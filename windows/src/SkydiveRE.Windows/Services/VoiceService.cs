@@ -404,7 +404,8 @@ public sealed class VoiceService : IDisposable
                 Error?.Invoke("语音识别返回空文本。");
                 return;
             }
-            _workspace.AppendConnectionLog("asr", $"批量识别成功 {result.Text.Length} 字 ({result.Elapsed?.ToString("F2") ?? "?")}s)");
+            var elapsedText = result.Elapsed.HasValue ? result.Elapsed.Value.ToString("F2", System.Globalization.CultureInfo.InvariantCulture) : "?";
+            _workspace.AppendConnectionLog("asr", $"批量识别成功 {result.Text.Length} 字 ({elapsedText}s)");
             FinalTranscript?.Invoke(text);
         }
         catch (OperationCanceledException)

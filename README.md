@@ -20,7 +20,7 @@ ScreenPilot 是一个面向 macOS 的 clean-room 桌面代理：通过屏幕截�
 - **开发与验证环境**：macOS 15.6.1、arm64；本仓库的构建脚本按本机架构构建（已验证 arm64），未生成 universal binary，**Intel 未实测**。
 - **Swift 5.9+**（Xcode Command Line Tools）。
 - 可选：用于稳定签名和安装到 `/Applications` 的本地代码签名证书（见构建章节）。
-- 不支持 Windows/Linux；Windows 适配评估见 `docs/WINDOWS_PORT.md`（若仓库中已包含）。
+- 不支持 Windows/Linux；Windows 适配评估与分阶段建议见 [docs/WINDOWS_PORT.md](docs/WINDOWS_PORT.md)（仅为未验证的技术评估，尚未在 Windows 编译/运行）。
 
 ## 构建与自测
 
@@ -167,6 +167,7 @@ docs/                   架构、API 兼容、权限说明、路线图
 - [macOS API 与兼容性说明](docs/API_COMPAT.md)
 - [权限说明](docs/PERMISSIONS.md)
 - [路线图](docs/ROADMAP.md)
+- [Windows 适配评估（未验证）](docs/WINDOWS_PORT.md)
 
 ## 许可证
 

@@ -1,0 +1,37 @@
+# 构建产物
+.build/
+build/
+.swiftpm/
+DerivedData/
+*.app
+*.dSYM
+*.xcarchive
+*.xcuserstate
+*.bak
+*.tmp
+*.pid
+
+# 本地配置与密钥（禁止提交）
+.env
+.env.*
+!.env.example
+*.secret
+*.secrets
+config.local.json
+.secrets/
+
+# 运行产物 / 个人状态 / 日志 / 截图
+*.jpg
+*.jpeg
+*.png
+*.log
+*.jsonl
+capture-*.json
+screenpilot-audit.jsonl
+state.json
+checkpoint.json
+
+# macOS / 编辑器
+.DS_Store
+.vscode/
+.idea/

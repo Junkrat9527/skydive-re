@@ -1,0 +1,854 @@
+import Foundation
+import CoreGraphics
+import CoreImage
+import CoreMedia
+import CoreVideo
+import ScreenCaptureKit
+
+/// 连续感知的时间源抽象：默认系统时钟；离线自测可注入假时钟。
+public protocol FrameClock: Sendable {
+    func now() -> Date
+    func sleep(seconds: TimeInterval) async
+}
+
+public struct SystemFrameClock: FrameClock {
+    public init() {}
+    public func now() -> Date { Date() }
+    public func sleep(seconds: TimeInterval) async {
+        guard seconds > 0 else { return }
+        let nanos = UInt64(min(seconds, 3600) * 1_000_000_000)
+        try? await Task.sleep(nanoseconds: nanos)
+    }
+}
+
+/// 连续屏幕采集配置（FPS / 最长边 / JPEG 质量 / 变化阈值），带值域钳制。
+public struct ContinuousCaptureConfig: Equatable, Sendable {
+    public static let fpsRange: ClosedRange<Int> = 1...10
+    public static let maxLongEdgeRange: ClosedRange<Int> = 320...2560
+    public static let jpegQualityRange: ClosedRange<Double> = 0.1...1.0
+    public static let changeThresholdRange: ClosedRange<Double> = 0...100
+
+    public var fps: Int
+    public var maxLongEdge: Int
+    public var jpegQuality: Double
+    public var changeThreshold: Double
+
+    public init(
+        fps: Int = 3,
+        maxLongEdge: Int = 1280,
+        jpegQuality: Double = 0.7,
+        changeThreshold: Double = 6.0
+    ) {
+        self.fps = fps
+        self.maxLongEdge = maxLongEdge
+        self.jpegQuality = jpegQuality
+        self.changeThreshold = changeThreshold
+        normalize()
+    }
+
+    public mutating func normalize() {
+        fps = max(ContinuousCaptureConfig.fpsRange.lowerBound, min(ContinuousCaptureConfig.fpsRange.upperBound, fps))
+        maxLongEdge = max(ContinuousCaptureConfig.maxLongEdgeRange.lowerBound, min(ContinuousCaptureConfig.maxLongEdgeRange.upperBound, maxLongEdge))
+        if !jpegQuality.isFinite { jpegQuality = 0.7 }
+        jpegQuality = max(ContinuousCaptureConfig.jpegQualityRange.lowerBound, min(ContinuousCaptureConfig.jpegQualityRange.upperBound, jpegQuality))
+        if !changeThreshold.isFinite { changeThreshold = 6.0 }
+        changeThreshold = max(ContinuousCaptureConfig.changeThresholdRange.lowerBound, min(ContinuousCaptureConfig.changeThresholdRange.upperBound, changeThreshold))
+    }
+
+    public func normalized() -> ContinuousCaptureConfig {
+        var copy = self
+        copy.normalize()
+        return copy
+    }
+
+    public var frameInterval: TimeInterval {
+        1.0 / Double(max(1, fps))
+    }
+}
+
+/// 连续采集的错误（无权限 / 无显示器 / 枚举失败 / 流启动失败 / 编码失败）。
+public enum ContinuousCaptureError: Error, LocalizedError {
+    case permissionDenied
+    case noDisplay
+    case shareableContentFailed(String)
+    case streamFailed(String)
+    case encodeFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .permissionDenied:
+            return "未获得屏幕录制权限，无法启动连续屏幕采集。请在 系统设置 → 隐私与安全性 → 屏幕录制 中授权后重试。"
+        case .noDisplay:
+            return "没有找到可连续采集的显示器"
+        case .shareableContentFailed(let detail):
+            return "ScreenCaptureKit 枚举屏幕失败: \(detail)"
+        case .streamFailed(let detail):
+            return "SCStream 启动失败: \(detail)"
+        case .encodeFailed(let detail):
+            return "连续帧缩放/JPEG 编码失败: \(detail)"
+        }
+    }
+}
+
+/// 单帧连续流产出的一帧（带序号、时间戳、变化标记与 CapturedImage 元数据）。
+public struct StreamFrame: Sendable {
+    public let sequence: UInt64
+    public let image: CapturedImage
+    public let display: DisplayInfo
+    public let capturedAt: Date
+    public let changed: Bool
+    public let changeDifference: Double
+
+    public init(
+        sequence: UInt64,
+        image: CapturedImage,
+        display: DisplayInfo,
+        capturedAt: Date,
+        changed: Bool,
+        changeDifference: Double
+    ) {
+        self.sequence = sequence
+        self.image = image
+        self.display = display
+        self.capturedAt = capturedAt
+        self.changed = changed
+        self.changeDifference = changeDifference
+    }
+}
+
+/// 轻量变化检测器：比较相邻帧 16x16 亮度指纹，更新上次指纹并返回是否超过阈值。
+public struct FrameChangeDetector: Sendable {
+    public var threshold: Double
+    private var previous: FrameFingerprint?
+
+    public init(threshold: Double = 6.0) {
+        self.threshold = max(0, threshold)
+    }
+
+    public mutating func reset() {
+        previous = nil
+    }
+
+    public mutating func evaluate(_ fingerprint: FrameFingerprint) -> (changed: Bool, difference: Double) {
+        guard let prev = previous else {
+            previous = fingerprint
+            return (true, 0)
+        }
+        let diff = prev.meanAbsoluteDifference(to: fingerprint)
+        let changed = fingerprint.isChanged(comparedTo: prev, threshold: threshold)
+        previous = fingerprint
+        return (changed, diff)
+    }
+}
+
+/// 帧源抽象：真实实现是 `ContinuousScreenCapture`；离线自测可注入 fake。
+public protocol ScreenFrameSource: Sendable {
+    func start(request: DisplaySelectionRequest, config: ContinuousCaptureConfig) async throws
+    func stop() async
+    func isActive() async -> Bool
+    func latestFrame(maxAge: TimeInterval?) async -> StreamFrame?
+    func nextFrame(after sequence: UInt64, minTimestamp: Date?, timeout: TimeInterval) async -> StreamFrame?
+}
+
+/// 单帧 fallback 抽象：默认走现有 `ScreenCaptureService.captureJPEG`（SCScreenshotManager）。
+public protocol SingleFrameCapturing: Sendable {
+    func captureSingleFrame(request: DisplaySelectionRequest, maxLongEdge: Int, jpegQuality: Double) async throws -> CapturedImage
+}
+
+public struct ScreenCaptureSingleFrameProvider: SingleFrameCapturing {
+    public init() {}
+
+    public func captureSingleFrame(request: DisplaySelectionRequest, maxLongEdge: Int, jpegQuality: Double) async throws -> CapturedImage {
+        try await ScreenCaptureService.captureJPEG(
+            maxLongEdge: maxLongEdge,
+            jpegQuality: jpegQuality,
+            requestPermissionIfNeeded: false,
+            request: request
+        )
+    }
+}
+
+/// 最新帧小缓存（默认保留 2 帧）：提供新鲜度检查与异步等待新帧（超时回退最新帧）。
+public actor StreamFrameBuffer {
+    private var frames: [StreamFrame] = []
+    private let capacity: Int
+
+    public init(capacity: Int = 2) {
+        self.capacity = max(1, capacity)
+    }
+
+    public func insert(_ frame: StreamFrame) {
+        frames.append(frame)
+        if frames.count > capacity {
+            frames.removeFirst(frames.count - capacity)
+        }
+    }
+
+    public func latest(maxAge: TimeInterval? = nil, now: Date? = nil) -> StreamFrame? {
+        guard let last = frames.last else { return nil }
+        if let maxAge {
+            let current = now ?? Date()
+            if current.timeIntervalSince(last.capturedAt) > maxAge { return nil }
+        }
+        return last
+    }
+
+    public func snapshot() -> [StreamFrame] { frames }
+
+    public func removeAll() { frames.removeAll() }
+
+    /// 等待序号 > sequence（且时间 >= minTimestamp，若有）的新帧；超时返回当前最新帧（可能仍是旧序号）或 nil。
+    public func nextFrame(
+        after sequence: UInt64,
+        minTimestamp: Date? = nil,
+        timeout: TimeInterval,
+        clock: FrameClock = SystemFrameClock(),
+        pollInterval: TimeInterval = 0.015
+    ) async -> StreamFrame? {
+        let deadline = clock.now().addingTimeInterval(max(0, timeout))
+        let poll = max(0.001, pollInterval)
+        while true {
+            if let match = frames.last(where: { frame in
+                frame.sequence > sequence && (minTimestamp == nil || frame.capturedAt >= minTimestamp!)
+            }) {
+                return match
+            }
+            let now = clock.now()
+            if now >= deadline {
+                return frames.last
+            }
+            let remaining = deadline.timeIntervalSince(now)
+            await clock.sleep(seconds: min(poll, max(0.001, remaining)))
+        }
+    }
+}
+
+/// 显示器切换判定器（纯逻辑、可注入 fake displays/now）：复用 `DisplaySelectionStabilizer`，
+/// 仅在策略解析结果变化时返回新显示器（actor 据此重建 SCStream）。
+public struct ContinuousDisplayMonitor: Sendable {
+    private var stabilizer: DisplaySelectionStabilizer
+    private var currentDisplayID: CGDirectDisplayID?
+
+    public init(debounceSeconds: TimeInterval = 0.25) {
+        self.stabilizer = DisplaySelectionStabilizer(debounceSeconds: debounceSeconds)
+    }
+
+    public var currentID: CGDirectDisplayID? { currentDisplayID }
+
+    public mutating func reset() {
+        stabilizer.reset()
+        currentDisplayID = nil
+    }
+
+    public mutating func forceDisplay(_ id: CGDirectDisplayID?) {
+        currentDisplayID = id
+    }
+
+    /// 返回需要切换到的显示器；无变化返回 nil（首次调用返回解析出的显示器）。
+    public mutating func update(
+        displays: [DisplayInfo],
+        request: DisplaySelectionRequest,
+        pointer: CGPoint,
+        mainDisplayID: CGDirectDisplayID,
+        now: Date = Date()
+    ) -> DisplayInfo? {
+        if let currentID = currentDisplayID, !displays.contains(where: { $0.displayID == currentID }) {
+            stabilizer.reset()
+            currentDisplayID = nil
+        }
+        guard let resolved = stabilizer.resolve(
+            displays: displays,
+            request: request,
+            pointer: pointer,
+            mainDisplayID: mainDisplayID,
+            now: now
+        ) else {
+            return nil
+        }
+        if currentDisplayID == resolved.displayID { return nil }
+        currentDisplayID = resolved.displayID
+        return resolved
+    }
+}
+
+/// 持久 SCStream 连续屏幕采集（actor 线程安全）：
+/// - 按选中显示器持续出帧，配置 FPS/最长边/JPEG 质量/showsCursor；
+/// - 输出进入 `StreamFrameBuffer`（最近 2 帧），带序号、时间戳、变化标记和 CapturedImage 元数据；
+/// - 跟随鼠标模式检测到换屏时在后台重建流；
+/// - 无权限/启动失败/流中断记录清晰错误，由上层 TaskFrameSampler 回退单帧抓屏；
+/// - stop 时移除 output、停止流、取消监控任务并清理缓存。
+public actor ContinuousScreenCapture: ScreenFrameSource {
+    private let buffer: StreamFrameBuffer
+    private let clock: FrameClock
+    private let onLog: (@Sendable (String) -> Void)?
+    private let ciContext = CIContext()
+
+    private var config = ContinuousCaptureConfig()
+    private var request = DisplaySelectionRequest()
+    private var stream: SCStream?
+    private var outputProxy: StreamOutputProxy?
+    private var currentDisplay: DisplayInfo?
+    private var monitorTask: Task<Void, Never>?
+    private var displayMonitor = ContinuousDisplayMonitor(debounceSeconds: 0.25)
+    private var sequence: UInt64 = 0
+    private var generation: UInt64 = 0
+    private var changeDetector = FrameChangeDetector()
+    private var lastError: String?
+
+    public init(
+        clock: FrameClock = SystemFrameClock(),
+        bufferCapacity: Int = 2,
+        onLog: (@Sendable (String) -> Void)? = nil
+    ) {
+        self.clock = clock
+        self.buffer = StreamFrameBuffer(capacity: bufferCapacity)
+        self.onLog = onLog
+    }
+
+    deinit {
+        monitorTask?.cancel()
+    }
+
+    public func start(request: DisplaySelectionRequest, config: ContinuousCaptureConfig) async throws {
+        await stopInternal(clearBuffer: true, log: false)
+        guard ScreenCaptureService.preflightPermission() else {
+            let error = ContinuousCaptureError.permissionDenied
+            lastError = error.localizedDescription
+            onLog?("连续抓屏失败：\(error.localizedDescription)")
+            throw error
+        }
+        self.request = request
+        self.config = config.normalized()
+        self.displayMonitor = ContinuousDisplayMonitor(debounceSeconds: 0.25)
+        lastError = nil
+
+        let displays = ScreenCaptureService.onlineDisplays()
+        guard !displays.isEmpty else {
+            let error = ContinuousCaptureError.noDisplay
+            lastError = error.localizedDescription
+            onLog?("连续抓屏失败：\(error.localizedDescription)")
+            throw error
+        }
+        let pointer = ScreenCaptureService.pointerLocation()
+        let selected = displayMonitor.update(
+            displays: displays,
+            request: request,
+            pointer: pointer,
+            mainDisplayID: ScreenCaptureService.mainDisplayID(),
+            now: clock.now()
+        ) ?? displays.first
+        guard let selected else {
+            let error = ContinuousCaptureError.noDisplay
+            lastError = error.localizedDescription
+            throw error
+        }
+        do {
+            let content = try await fetchShareableContent()
+            try await startStream(display: selected, content: content)
+        } catch {
+            lastError = error.localizedDescription
+            onLog?("连续抓屏启动失败：\(error.localizedDescription)")
+            await stopInternal(clearBuffer: false, log: false)
+            throw error
+        }
+        startMonitorTask()
+        onLog?("连续抓屏已启动：displayID=\(selected.displayID) fps=\(self.config.fps) maxEdge=\(self.config.maxLongEdge) quality=\(String(format: "%.2f", self.config.jpegQuality)) showsCursor=\(request.showsCursor)")
+    }
+
+    public func stop() async {
+        await stopInternal(clearBuffer: true, log: true)
+    }
+
+    public func isActive() async -> Bool {
+        stream != nil
+    }
+
+    public func latestFrame(maxAge: TimeInterval?) async -> StreamFrame? {
+        await buffer.latest(maxAge: maxAge, now: clock.now())
+    }
+
+    public func nextFrame(after sequence: UInt64, minTimestamp: Date?, timeout: TimeInterval) async -> StreamFrame? {
+        await buffer.nextFrame(after: sequence, minTimestamp: minTimestamp, timeout: timeout, clock: clock)
+    }
+
+    public func currentDisplayID() -> CGDirectDisplayID? {
+        currentDisplay?.displayID
+    }
+
+    public func lastErrorMessage() -> String? {
+        lastError
+    }
+
+    // MARK: - 生命周期
+
+    private func stopInternal(clearBuffer: Bool, log: Bool) async {
+        monitorTask?.cancel()
+        monitorTask = nil
+        await teardownCurrentStream()
+        currentDisplay = nil
+        if clearBuffer {
+            await buffer.removeAll()
+        }
+        if log {
+            onLog?("连续抓屏已停止")
+        }
+    }
+
+    private func teardownCurrentStream() async {
+        let oldStream = stream
+        let oldProxy = outputProxy
+        stream = nil
+        outputProxy = nil
+        currentDisplay = nil
+        generation &+= 1
+        if let oldStream, let oldProxy {
+            do {
+                try oldStream.removeStreamOutput(oldProxy, type: .screen)
+            } catch {
+                // 流已停止时移除可能抛错，忽略但继续 stopCapture。
+            }
+        }
+        if let oldStream {
+            try? await oldStream.stopCapture()
+        }
+    }
+
+    private func startMonitorTask() {
+        monitorTask?.cancel()
+        monitorTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled, let self else { return }
+                await self.checkDisplaySelection()
+            }
+        }
+    }
+
+    private func checkDisplaySelection() async {
+        guard stream != nil, currentDisplay != nil else { return }
+        let displays = ScreenCaptureService.onlineDisplays()
+        guard !displays.isEmpty else { return }
+        let pointer = ScreenCaptureService.pointerLocation()
+        guard let target = displayMonitor.update(
+            displays: displays,
+            request: request,
+            pointer: pointer,
+            mainDisplayID: ScreenCaptureService.mainDisplayID(),
+            now: clock.now()
+        ) else { return }
+        guard target.displayID != currentDisplay?.displayID else { return }
+        await rebuildStream(for: target)
+    }
+
+    private func rebuildStream(for display: DisplayInfo) async {
+        let previousID = currentDisplay?.displayID
+        await teardownCurrentStream()
+        do {
+            let content = try await fetchShareableContent()
+            try await startStream(display: display, content: content)
+            lastError = nil
+            onLog?("显示器切换重建 SCStream：\(previousID.map(String.init) ?? "-") -> \(display.displayID)")
+        } catch {
+            lastError = error.localizedDescription
+            await teardownCurrentStream()
+            onLog?("显示器切换重建 SCStream 失败：\(error.localizedDescription)，将回退单帧抓屏")
+        }
+    }
+
+    private func fetchShareableContent() async throws -> SCShareableContent {
+        do {
+            return try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        } catch {
+            throw ContinuousCaptureError.shareableContentFailed(error.localizedDescription)
+        }
+    }
+
+    private func startStream(display: DisplayInfo, content: SCShareableContent) async throws {
+        let scDisplay = content.displays.first(where: { $0.displayID == display.displayID }) ?? content.displays.first
+        guard let scDisplay else { throw ContinuousCaptureError.noDisplay }
+        let includeSelf = ProcessInfo.processInfo.environment["SKYDIVE_CAPTURE_INCLUDE_SELF"] == "1"
+        let ownBundleID = Bundle.main.bundleIdentifier
+        let ownApps = includeSelf ? [] : content.applications.filter { app in
+            guard let ownBundleID else { return false }
+            return app.bundleIdentifier == ownBundleID
+        }
+        let filter = SCContentFilter(display: scDisplay, excludingApplications: ownApps, exceptingWindows: [])
+
+        let config = SCStreamConfiguration()
+        let srcW = max(1, display.pixelWidth)
+        let srcH = max(1, display.pixelHeight)
+        let scale = min(1.0, Double(self.config.maxLongEdge) / Double(max(srcW, srcH)))
+        config.width = max(2, Int((Double(srcW) * scale).rounded()))
+        config.height = max(2, Int((Double(srcH) * scale).rounded()))
+        config.minimumFrameInterval = CMTime(seconds: self.config.frameInterval, preferredTimescale: 600)
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.queueDepth = 3
+        config.capturesAudio = false
+        config.showsCursor = request.showsCursor
+
+        generation &+= 1
+        let gen = generation
+        let queue = DispatchQueue(label: "io.github.cleanroom.screenpilot.continuous.\(gen)")
+        let proxy = StreamOutputProxy(queue: queue)
+        proxy.onSample = { [weak self] sampleBuffer in
+            guard let self else { return }
+            Task { await self.handleSampleBuffer(sampleBuffer, generation: gen) }
+        }
+        proxy.onStop = { [weak self] error in
+            guard let self else { return }
+            Task { await self.handleStreamStopped(error: error, generation: gen) }
+        }
+
+        let stream = SCStream(filter: filter, configuration: config, delegate: proxy)
+        try stream.addStreamOutput(proxy, type: .screen, sampleHandlerQueue: queue)
+        do {
+            try await stream.startCapture()
+        } catch {
+            try? stream.removeStreamOutput(proxy, type: .screen)
+            throw ContinuousCaptureError.streamFailed(error.localizedDescription)
+        }
+        guard gen == generation, self.stream == nil else {
+            try? stream.removeStreamOutput(proxy, type: .screen)
+            try? await stream.stopCapture()
+            return
+        }
+        self.stream = stream
+        self.outputProxy = proxy
+        self.currentDisplay = display
+        self.changeDetector = FrameChangeDetector(threshold: self.config.changeThreshold)
+    }
+
+    // MARK: - 帧处理
+
+    private func handleSampleBuffer(_ sampleBuffer: CMSampleBuffer, generation gen: UInt64) async {
+        guard gen == generation, stream != nil, let display = currentDisplay else { return }
+        guard sampleBuffer.isValid, CMSampleBufferDataIsReady(sampleBuffer),
+              let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let capturedAt = clock.now()
+        let cursor = ScreenCaptureService.pointerLocation()
+        let displays = ScreenCaptureService.onlineDisplays()
+        let nextSequence = sequence + 1
+        let frame = Self.makeStreamFrame(
+            imageBuffer: imageBuffer,
+            display: display,
+            config: config,
+            cursor: cursor,
+            displays: displays,
+            capturedAt: capturedAt,
+            sequence: nextSequence,
+            ciContext: ciContext,
+            detector: &changeDetector
+        )
+        guard let frame else { return }
+        sequence = nextSequence
+        await buffer.insert(frame)
+    }
+
+    private static func makeStreamFrame(
+        imageBuffer: CVPixelBuffer,
+        display: DisplayInfo,
+        config: ContinuousCaptureConfig,
+        cursor: CGPoint,
+        displays: [DisplayInfo],
+        capturedAt: Date,
+        sequence: UInt64,
+        ciContext: CIContext,
+        detector: inout FrameChangeDetector
+    ) -> StreamFrame? {
+        let ciImage = CIImage(cvPixelBuffer: imageBuffer)
+        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else { return nil }
+        let encoded: (data: Data, width: Int, height: Int)
+        do {
+            encoded = try ScreenCaptureService.encodeJPEG(
+                cgImage: cgImage,
+                maxLongEdge: config.maxLongEdge,
+                quality: config.jpegQuality
+            )
+        } catch {
+            return nil
+        }
+        let fingerprint = FrameFingerprint.compute(from: cgImage)
+        let change = detector.evaluate(fingerprint)
+        let cursorDisplayID = DisplaySelector.displayID(containing: cursor, in: displays)
+        let image = CapturedImage(
+            jpegData: encoded.data,
+            pixelWidth: encoded.width,
+            pixelHeight: encoded.height,
+            originalWidth: cgImage.width,
+            originalHeight: cgImage.height,
+            displayID: display.displayID,
+            displayBounds: display.bounds,
+            capturedAt: capturedAt,
+            fingerprint: fingerprint,
+            displayUUID: display.uuid,
+            displayScale: display.scale,
+            displayPixelWidth: display.pixelWidth,
+            displayPixelHeight: display.pixelHeight,
+            cursorLocation: cursor,
+            cursorDisplayID: cursorDisplayID,
+            cursorOnSelectedDisplay: cursorDisplayID == display.displayID
+        )
+        return StreamFrame(
+            sequence: sequence,
+            image: image,
+            display: display,
+            capturedAt: capturedAt,
+            changed: change.changed,
+            changeDifference: change.difference
+        )
+    }
+
+    private func handleStreamStopped(error: Error, generation gen: UInt64) async {
+        guard gen == generation, stream != nil else { return }
+        let oldStream = stream
+        let oldProxy = outputProxy
+        stream = nil
+        outputProxy = nil
+        currentDisplay = nil
+        if let oldStream, let oldProxy {
+            try? oldStream.removeStreamOutput(oldProxy, type: .screen)
+        }
+        lastError = error.localizedDescription
+        onLog?("SCStream 中断：\(error.localizedDescription)，将回退单帧抓屏")
+    }
+}
+
+/// SCStream 回调代理：把 sample buffer / 停止事件转发给 actor，避免 actor 直接继承 NSObject。
+private final class StreamOutputProxy: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private let queue: DispatchQueue
+    var onSample: ((CMSampleBuffer) -> Void)?
+    var onStop: ((Error) -> Void)?
+
+    init(queue: DispatchQueue) {
+        self.queue = queue
+        super.init()
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of outputType: SCStreamOutputType) {
+        guard outputType == .screen else { return }
+        onSample?(sampleBuffer)
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        onStop?(error)
+    }
+}
+
+/// 一次可发送给模型的帧：来自连续流或单帧 fallback。
+public enum CaptureSource: String, Sendable {
+    case continuousStream = "stream"
+    case screenshotFallback = "screenshot_fallback"
+
+    public var displayName: String {
+        switch self {
+        case .continuousStream: return "stream"
+        case .screenshotFallback: return "fallback"
+        }
+    }
+}
+
+public struct AcquiredFrame: Sendable {
+    public let image: CapturedImage
+    public let source: CaptureSource
+    /// 连续流序号（fallback 帧沿用当前已知序号，便于之后等待更新的流帧）。
+    public let sequence: UInt64
+    public let changed: Bool
+    public let changeDifference: Double
+
+    public init(image: CapturedImage, source: CaptureSource, sequence: UInt64, changed: Bool, changeDifference: Double) {
+        self.image = image
+        self.source = source
+        self.sequence = sequence
+        self.changed = changed
+        self.changeDifference = changeDifference
+    }
+}
+
+public enum FrameWaitOutcome: Sendable {
+    case changed(AcquiredFrame)
+    case unchanged(AcquiredFrame?)
+    case interrupted
+    case failed(String)
+}
+
+/// 任务循环可测帧采集器：优先连续流（latest/nextFrame），流不可用/超时自动回退单帧抓屏。
+public actor TaskFrameSampler {
+    private let source: any ScreenFrameSource
+    private let fallback: any SingleFrameCapturing
+    private let request: DisplaySelectionRequest
+    private let config: ContinuousCaptureConfig
+    private let clock: FrameClock
+
+    private var continuousAvailable = false
+    private var lastStreamSequence: UInt64 = 0
+    private var lastStreamFailure: String?
+
+    public init(
+        source: any ScreenFrameSource,
+        fallback: any SingleFrameCapturing = ScreenCaptureSingleFrameProvider(),
+        request: DisplaySelectionRequest,
+        config: ContinuousCaptureConfig,
+        clock: FrameClock = SystemFrameClock()
+    ) {
+        self.source = source
+        self.fallback = fallback
+        self.request = request
+        self.config = config.normalized()
+        self.clock = clock
+    }
+
+    public var streamFailureReason: String? { lastStreamFailure }
+    public var isContinuousAvailable: Bool { continuousAvailable }
+
+    @discardableResult
+    public func startContinuous() async -> Bool {
+        do {
+            try await source.start(request: request, config: config)
+            continuousAvailable = true
+            lastStreamFailure = nil
+            return true
+        } catch {
+            continuousAvailable = false
+            lastStreamFailure = error.localizedDescription
+            return false
+        }
+    }
+
+    public func stop() async {
+        await source.stop()
+        continuousAvailable = false
+    }
+
+    /// 首轮/无缓存帧：取新鲜流帧 -> 等首帧 -> 回退单帧抓屏。
+    public func acquireInitialFrame(maxAge: TimeInterval = 1.0, timeout: TimeInterval = 0.75) async throws -> AcquiredFrame {
+        if continuousAvailable {
+            if let latest = await source.latestFrame(maxAge: maxAge) {
+                lastStreamSequence = max(lastStreamSequence, latest.sequence)
+                return AcquiredFrame(
+                    image: latest.image,
+                    source: .continuousStream,
+                    sequence: latest.sequence,
+                    changed: latest.changed,
+                    changeDifference: latest.changeDifference
+                )
+            }
+            if timeout > 0,
+               let next = await source.nextFrame(after: lastStreamSequence, minTimestamp: nil, timeout: timeout),
+               next.sequence > lastStreamSequence {
+                lastStreamSequence = next.sequence
+                return AcquiredFrame(
+                    image: next.image,
+                    source: .continuousStream,
+                    sequence: next.sequence,
+                    changed: next.changed,
+                    changeDifference: next.changeDifference
+                )
+            }
+            let active = await source.isActive()
+            if !active {
+                continuousAvailable = false
+                if lastStreamFailure == nil { lastStreamFailure = "连续抓屏流已中断" }
+            }
+        }
+        let image = try await fallback.captureSingleFrame(
+            request: request,
+            maxLongEdge: config.maxLongEdge,
+            jpegQuality: config.jpegQuality
+        )
+        return await makeFallbackFrame(image: image, changed: true, difference: 0)
+    }
+
+    /// 动作后等待新画面：优先流帧（须晚于 settle 且指纹变化），超时/中断回退单帧抓屏。
+    /// interruptCheck 返回 true（例如新的 steering 到达）时立即提前返回 .interrupted，不再空等完整 timeout。
+    public func waitForFrameChange(
+        after previous: AcquiredFrame,
+        timeout: TimeInterval = 2.0,
+        settle: TimeInterval? = nil,
+        threshold: Double? = nil,
+        interruptCheck: (@Sendable () -> Bool)? = nil
+    ) async -> FrameWaitOutcome {
+        let effectiveThreshold = threshold ?? config.changeThreshold
+        let effectiveSettle = max(0, settle ?? min(0.35, max(0.1, config.frameInterval)))
+        let reference = previous.image.fingerprint
+        let start = clock.now()
+        let deadline = start.addingTimeInterval(max(0, timeout))
+        let settleUntil = start.addingTimeInterval(effectiveSettle)
+
+        if continuousAvailable {
+            var cursorSequence = previous.sequence
+            while clock.now() < deadline {
+                if Task.isCancelled || interruptCheck?() == true { return .interrupted }
+                let remaining = deadline.timeIntervalSince(clock.now())
+                guard remaining > 0 else { break }
+                // 以 ≤50ms 分片轮询，保证新 steering/取消能即时唤醒；真实帧缓冲/超时仍推进时钟。
+                let slice = min(remaining, 0.05)
+                let callStart = clock.now()
+                let frame = await source.nextFrame(after: cursorSequence, minTimestamp: settleUntil, timeout: slice)
+                let progressed = clock.now() > callStart
+                if let frame {
+                    if frame.sequence <= cursorSequence {
+                        // 分片超时只拿到旧帧：继续等待直到 deadline；若无时钟推进（离线 fake）则退出避免空转。
+                        if !progressed || remaining <= 0.05 { break }
+                        continue
+                    }
+                    cursorSequence = frame.sequence
+                    lastStreamSequence = max(lastStreamSequence, frame.sequence)
+                    if frame.capturedAt < settleUntil { continue }
+                    let diff = reference.meanAbsoluteDifference(to: frame.image.fingerprint)
+                    if frame.image.fingerprint.isChanged(comparedTo: reference, threshold: effectiveThreshold) {
+                        return .changed(AcquiredFrame(
+                            image: frame.image,
+                            source: .continuousStream,
+                            sequence: frame.sequence,
+                            changed: true,
+                            changeDifference: diff
+                        ))
+                    }
+                    if remaining <= 0.05 { break }
+                } else {
+                    if !progressed || remaining <= 0.05 { break }
+                }
+            }
+            let active = await source.isActive()
+            if !active {
+                continuousAvailable = false
+                if lastStreamFailure == nil { lastStreamFailure = "连续抓屏流已中断" }
+            }
+        }
+
+        var settleLeft = min(effectiveSettle, max(0, deadline.timeIntervalSince(clock.now())))
+        while settleLeft > 0 {
+            if Task.isCancelled || interruptCheck?() == true { return .interrupted }
+            let step = min(0.05, settleLeft)
+            await clock.sleep(seconds: step)
+            settleLeft -= step
+        }
+        if Task.isCancelled || interruptCheck?() == true { return .interrupted }
+        do {
+            let image = try await fallback.captureSingleFrame(
+                request: request,
+                maxLongEdge: config.maxLongEdge,
+                jpegQuality: config.jpegQuality
+            )
+            let diff = reference.meanAbsoluteDifference(to: image.fingerprint)
+            let changed = image.fingerprint.isChanged(comparedTo: reference, threshold: effectiveThreshold)
+            let acquired = await makeFallbackFrame(image: image, changed: changed, difference: diff)
+            return changed ? .changed(acquired) : .unchanged(acquired)
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    private func makeFallbackFrame(image: CapturedImage, changed: Bool, difference: Double) async -> AcquiredFrame {
+        if continuousAvailable, let latest = await source.latestFrame(maxAge: nil), latest.sequence > lastStreamSequence {
+            lastStreamSequence = latest.sequence
+        }
+        return AcquiredFrame(
+            image: image,
+            source: .screenshotFallback,
+            sequence: lastStreamSequence,
+            changed: changed,
+            changeDifference: difference
+        )
+    }
+}

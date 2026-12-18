@@ -172,8 +172,8 @@ public final class ControlShiftHotKey {
 
     private let onPress: () -> Void
     private let onRelease: () -> Void
-    private let queue = DispatchQueue(label: "io.github.cleanroom.screenpilot.ctrlshift-hotkey")
-    private let debugQueue = DispatchQueue(label: "io.github.cleanroom.screenpilot.ctrlshift-hotkey.debug")
+    private let queue = DispatchQueue(label: "io.github.cleanroom.skydive-re.ctrlshift-hotkey")
+    private let debugQueue = DispatchQueue(label: "io.github.cleanroom.skydive-re.ctrlshift-hotkey.debug")
     private var state: ControlShiftPTTState
     private var modifiers = ModifierState()
     private var lastComputedComboDown = false
@@ -209,12 +209,12 @@ public final class ControlShiftHotKey {
         self.hasInjectedFlagsProvider = flagsProvider != nil
 
         let env = ProcessInfo.processInfo.environment
-        let debugValue = (env["SCREENPILOT_HOTKEY_DEBUG"] ?? "").lowercased()
+        let debugValue = (env["SKYDIVE_RE_HOTKEY_DEBUG"] ?? "").lowercased()
         self.debugEnabled = ["1", "true", "yes", "on"].contains(debugValue)
-        if let customPath = env["SCREENPILOT_HOTKEY_DEBUG_FILE"], !customPath.isEmpty {
+        if let customPath = env["SKYDIVE_RE_HOTKEY_DEBUG_FILE"], !customPath.isEmpty {
             self.debugLogURL = URL(fileURLWithPath: customPath)
         } else {
-            self.debugLogURL = URL(fileURLWithPath: NSHomeDirectory() + "/.local/share/screenpilot/hotkey-debug.log")
+            self.debugLogURL = URL(fileURLWithPath: AppPaths.homeDirectory + "/.local/share/skydive-re/hotkey-debug.log")
         }
 
         if let pollInterval, pollInterval > 0 {

@@ -175,7 +175,7 @@ public final class WorkspaceStore {
     public let notesDirectory: String
     public let notesStore: NotesFileStore
     public let checkpointStore: TaskCheckpointStore
-    private let queue = DispatchQueue(label: "io.github.cleanroom.screenpilot.workspace")
+    private let queue = DispatchQueue(label: "io.github.cleanroom.skydive-re.workspace")
     private var state: WorkspaceState
 
     public static let maxTasks = 200
@@ -191,9 +191,19 @@ public final class WorkspaceStore {
         markRunningInterruptedOnLoad: Bool = true
     ) {
         let env = ProcessInfo.processInfo.environment
-        let resolved = path
+        let usingDefaultPath = path == nil && (env["SKYDIVE_WORKSPACE"] ?? "").isEmpty
+        if usingDefaultPath {
+            LegacyDataMigration.migrateIfNeeded()
+        }
+        var resolved = path
             ?? env["SKYDIVE_WORKSPACE"]
-            ?? (NSHomeDirectory() + "/.local/share/screenpilot/state.json")
+            ?? (AppPaths.homeDirectory + "/.local/share/skydive-re/state.json")
+        if usingDefaultPath {
+            resolved = LegacyDataMigration.readablePath(
+                new: resolved,
+                legacy: LegacyDataMigration.legacyDataPath("state.json")
+            )
+        }
         let stateDir = (resolved as NSString).deletingLastPathComponent
         let envNotes = (env["SKYDIVE_NOTES_DIR"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedNotesDir: String

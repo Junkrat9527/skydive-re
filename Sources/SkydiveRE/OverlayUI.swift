@@ -1,7 +1,7 @@
 import Foundation
 import AppKit
 import AVFoundation
-import ScreenPilotCore
+import SkydiveRECore
 import QuartzCore
 
 /// 速度档位胶囊（自绘 gauge + 名称），点击循环切换。
@@ -256,7 +256,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     /// 当前运行任务对应的 Workspace TaskRecord id（用于笔记关联/断点保存）。
     var currentTaskID: UUID?
 
-    var settings: ScreenPilotSettings
+    var settings: SkydiveRESettings
     var dryRun: Bool
     var panel: GlassPanel!
     var statusItem: NSStatusItem?
@@ -505,8 +505,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         if let button = item.button {
             button.image = BlossomMarkView.menuBarImage(size: 18)
             button.imagePosition = .imageOnly
-            button.toolTip = "ScreenPilot 菜单栏"
-            button.setAccessibilityLabel("ScreenPilot 菜单栏")
+            button.toolTip = "Skydive RE 菜单栏"
+            button.setAccessibilityLabel("Skydive RE 菜单栏")
         }
         let menu = NSMenu()
         menu.delegate = self
@@ -576,7 +576,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
 
     /// Dock 右键菜单：不改 .accessory 激活策略；单击 Dock 行为保持不变。
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
-        let menu = NSMenu(title: "ScreenPilot")
+        let menu = NSMenu(title: "Skydive RE")
         menu.delegate = self
         menu.autoenablesItems = false
         populate(menu, specs: AppMenuCatalog.dockItems(state: currentMenuState()))
@@ -830,7 +830,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         topRow.distribution = .fill
         topRow.translatesAutoresizingMaskIntoConstraints = false
 
-        let title = UIHelpers.label("ScreenPilot", size: 14, weight: .semibold, color: .labelColor)
+        let title = UIHelpers.label("Skydive RE", size: 14, weight: .semibold, color: .labelColor)
         title.setContentHuggingPriority(.required, for: .horizontal)
         speedControl = SpeedPillControl()
         speedControl.target = self
@@ -1905,7 +1905,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             UIHelpers.runOnMain {
                 guard let self else { return }
                 self.setComposerText(text)
-                self.setStatus("Speak to ScreenPilot", color: UITheme.accentCyan, spinning: true, hint: text)
+                self.setStatus("Speak to Skydive RE", color: UITheme.accentCyan, spinning: true, hint: text)
             }
         }
         controller.onFinal = { [weak self] text in
@@ -1985,9 +1985,9 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     self.updateMicButton(listening: true)
                     self.speechOutput.setListening(true)
                     if self.running {
-                        self.setStatus("Speak to ScreenPilot", color: UITheme.accentCyan, spinning: true, hint: "说话以向运行中的任务补充指令")
+                        self.setStatus("Speak to Skydive RE", color: UITheme.accentCyan, spinning: true, hint: "说话以向运行中的任务补充指令")
                     } else {
-                        self.setStatus("Speak to ScreenPilot", color: UITheme.accentCyan, spinning: true, hint: ComposerStatusPresentation.idlePlaceholder)
+                        self.setStatus("Speak to Skydive RE", color: UITheme.accentCyan, spinning: true, hint: ComposerStatusPresentation.idlePlaceholder)
                     }
                 case .processing:
                     self.voiceIsListening = false
@@ -2126,9 +2126,9 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         NSSound(named: "Tink")?.play()
         updateMicButton(listening: true)
         if running {
-            setStatus("Speak to ScreenPilot", color: UITheme.accentCyan, spinning: true, hint: "说话以向运行中的任务补充指令")
+            setStatus("Speak to Skydive RE", color: UITheme.accentCyan, spinning: true, hint: "说话以向运行中的任务补充指令")
         } else {
-            setStatus("Speak to ScreenPilot", color: UITheme.accentCyan, spinning: true, hint: ComposerStatusPresentation.idlePlaceholder)
+            setStatus("Speak to Skydive RE", color: UITheme.accentCyan, spinning: true, hint: ComposerStatusPresentation.idlePlaceholder)
         }
         controller.start(maxDuration: maxDuration)
     }
@@ -2401,7 +2401,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     if started.ok {
                         axObserver = observer
                         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-                        let selfNote = frontPID == getpid() ? "（当前前台是 ScreenPilot 自身）" : ""
+                        let selfNote = frontPID == getpid() ? "（当前前台是 Skydive RE 自身）" : ""
                         self.workspace.appendAudit(kind: "ax", message: "AX 界面变化观察器已启动：\(started.message)\(selfNote)")
                     } else {
                         self.workspace.appendAudit(kind: "ax", message: "AX 界面变化观察器未启动，回退帧检测：\(started.message)")
@@ -3119,7 +3119,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         guard confirmCompletion != nil, !touchIDInFlight else { return }
         touchIDInFlight = true
         confirmReasonLabel?.stringValue = "等待 Touch ID…"
-        TouchIDAuthorizer.authenticate(reason: "允许 ScreenPilot 执行此操作") { [weak self] ok, message in
+        TouchIDAuthorizer.authenticate(reason: "允许 Skydive RE 执行此操作") { [weak self] ok, message in
             guard let self else { return }
             self.touchIDInFlight = false
             if ok {

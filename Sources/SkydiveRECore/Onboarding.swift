@@ -12,7 +12,7 @@ public enum OnboardingStep: String, CaseIterable, Codable, Sendable {
 
     public var title: String {
         switch self {
-        case .welcome: return "欢迎使用 ScreenPilot"
+        case .welcome: return "欢迎使用 Skydive RE"
         case .permissions: return "系统权限引导"
         case .voice: return "语音与 Ctrl + Shift"
         case .entryPoints: return "控制台、启动面板、历史与笔记"
@@ -77,7 +77,7 @@ public enum OnboardingStep: String, CaseIterable, Codable, Sendable {
             return [
                 "引导完成标记保存在本地 settings.json，不会覆盖你的其他设置",
                 "随时可在 设置 → 重新打开引导 重新打开本引导",
-                "命令行：screenpilot onboarding --status / --reset（仅重置完成标记，不重置 TCC）",
+                "命令行：skydive-re onboarding --status / --reset（仅重置完成标记，不重置 TCC）",
                 "如权限不足，按权限页提示打开系统设置手动授权即可"
             ]
         }
@@ -156,16 +156,16 @@ public struct OnboardingFlow: Equatable, Sendable {
     }
 }
 
-/// 引导完成标记的持久化辅助；只操作 ScreenPilotSettings，不触碰 TCC/系统权限。
+/// 引导完成标记的持久化辅助；只操作 SkydiveRESettings，不触碰 TCC/系统权限。
 public enum OnboardingState {
     public static let currentVersion = 1
 
-    public static func shouldAutoShow(_ settings: ScreenPilotSettings) -> Bool {
+    public static func shouldAutoShow(_ settings: SkydiveRESettings) -> Bool {
         !settings.hasCompletedOnboarding && settings.onboardingCompletedVersion == 0
     }
 
     @discardableResult
-    public static func markCompleted(store: SettingsStore) -> ScreenPilotSettings {
+    public static func markCompleted(store: SettingsStore) -> SkydiveRESettings {
         store.update { settings in
             settings.hasCompletedOnboarding = true
             settings.onboardingCompletedVersion = currentVersion
@@ -174,14 +174,14 @@ public enum OnboardingState {
 
     /// 重置完成标记（仅设置文件；不重置任何 macOS TCC 权限）。
     @discardableResult
-    public static func reset(store: SettingsStore) -> ScreenPilotSettings {
+    public static func reset(store: SettingsStore) -> SkydiveRESettings {
         store.update { settings in
             settings.hasCompletedOnboarding = false
             settings.onboardingCompletedVersion = 0
         }
     }
 
-    public static func statusText(_ settings: ScreenPilotSettings, settingsPath: String? = nil) -> String {
+    public static func statusText(_ settings: SkydiveRESettings, settingsPath: String? = nil) -> String {
         let state = settings.hasCompletedOnboarding ? "已完成" : "未完成"
         let version = settings.onboardingCompletedVersion
         var lines = [
@@ -212,7 +212,7 @@ public struct OnboardingPermissionContent: Equatable, Sendable {
         OnboardingPermissionContent(
             items: PermissionGuide.items(status: status, inputMonitoringAuthorized: inputMonitoringAuthorized),
             fullDiskAccessNote: PermissionGuide.fullDiskAccessNote,
-            footnote: "ScreenPilot 不会绕过 TCC：按钮只调用公开预检/请求 API 或打开对应系统设置面板；未授权也可先完成引导并使用文字/受限功能。"
+            footnote: "Skydive RE 不会绕过 TCC：按钮只调用公开预检/请求 API 或打开对应系统设置面板；未授权也可先完成引导并使用文字/受限功能。"
         )
     }
 }

@@ -138,7 +138,7 @@ public struct RecordingPlan: Equatable, Sendable {
     }
 
     public init(
-        settings: ScreenPilotSettings,
+        settings: SkydiveRESettings,
         startedAt: Date = Date(),
         nativePixelWidth: Int = 1920,
         nativePixelHeight: Int = 1080
@@ -245,9 +245,9 @@ private final class RecordingAudioPipeline {
 /// 视频支持 H.264/HEVC、分辨率档位、FPS/质量/码率、按分钟分片与 trailing 续录；
 /// SCStream 不可用时回退定时抓帧（此时仅保留视频与可用的麦克风音频）。受 TCC 权限约束。
 public final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-    private let queue = DispatchQueue(label: "io.github.cleanroom.screenpilot.recorder")
+    private let queue = DispatchQueue(label: "io.github.cleanroom.skydive-re.recorder")
     private var plan: RecordingPlan?
-    private var settings: ScreenPilotSettings?
+    private var settings: SkydiveRESettings?
     private var timer: DispatchSourceTimer?
     private var writer: AVAssetWriter?
     private var writerInput: AVAssetWriterInput?
@@ -279,7 +279,7 @@ public final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @
     }
 
     @discardableResult
-    public func start(settings: ScreenPilotSettings) -> URL? {
+    public func start(settings: SkydiveRESettings) -> URL? {
         guard settings.saveTaskRecordings else { return nil }
         return queue.sync {
             guard !isRecording else { return plan?.sessionDirectory }

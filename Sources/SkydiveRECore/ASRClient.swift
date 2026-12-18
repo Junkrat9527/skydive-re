@@ -288,7 +288,7 @@ public final class ASRClient {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = config.timeoutSeconds
-        let boundary = "----ScreenPilotBoundary\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        let boundary = "----SkydiveREBoundary\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let key = config.apiKey, !key.isEmpty {

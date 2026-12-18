@@ -1,6 +1,6 @@
 import Foundation
 import AppKit
-import ScreenPilotCore
+import SkydiveRECore
 
 /// 辅助窗口基类：统一无边框圆角玻璃风格 + 标题栏 + 关闭按钮。
 class AuxPanelController: NSObject {
@@ -173,7 +173,7 @@ final class PermissionGuidePanel: AuxPanelController {
     }
 
     private func buildUI() {
-        let intro = UIHelpers.wrappingLabel("ScreenPilot 使用 macOS 公开权限来查看屏幕、控制 Mac 和使用语音输入。不授予语音权限也可以只使用文字输入。完全磁盘访问权限为可选项，需在系统设置中手动开启。", size: 12)
+        let intro = UIHelpers.wrappingLabel("Skydive RE 使用 macOS 公开权限来查看屏幕、控制 Mac 和使用语音输入。不授予语音权限也可以只使用文字输入。完全磁盘访问权限为可选项，需在系统设置中手动开启。", size: 12)
         contentStack.addArrangedSubview(intro)
         intro.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
 
@@ -371,7 +371,7 @@ final class OnboardingWindowController: AuxPanelController {
         self.modelTester = modelTester
         self.onCompleted = onCompleted
         self.config = (try? AppConfig.load(settings: settingsStore.settings)) ?? AppConfig()
-        super.init(title: "欢迎使用 ScreenPilot", size: NSSize(width: 680, height: 720))
+        super.init(title: "欢迎使用 Skydive RE", size: NSSize(width: 680, height: 720))
         panel.level = .floating
         render()
     }
@@ -1013,15 +1013,15 @@ final class SettingsWindowController: AuxPanelController {
         contentStack.addArrangedSubview(speedRow)
         speedRow.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
 
-        keepFocusBox = makeCheckbox("保持焦点在 ScreenPilot 内")
-        typeToSkydiveBox = makeCheckbox("ScreenPilot 控制应用时仍可向它输入文字")
+        keepFocusBox = makeCheckbox("保持焦点在 Skydive RE 内")
+        typeToSkydiveBox = makeCheckbox("Skydive RE 控制应用时仍可向它输入文字")
         physicalPauseBox = makeCheckbox("检测到物理键盘或鼠标输入时暂停")
         let focusStack = NSStackView(views: [keepFocusBox!, typeToSkydiveBox!, physicalPauseBox!])
         focusStack.orientation = .vertical
         focusStack.alignment = .leading
         focusStack.spacing = 4
         contentStack.addArrangedSubview(focusStack)
-        contentStack.addArrangedSubview(UIHelpers.label("在你点击其他位置之前，输入会留在 ScreenPilot 中。物理输入暂停需要输入监控权限。", size: 10, color: .secondaryLabelColor))
+        contentStack.addArrangedSubview(UIHelpers.label("在你点击其他位置之前，输入会留在 Skydive RE 中。物理输入暂停需要输入监控权限。", size: 10, color: .secondaryLabelColor))
 
         // Shortcuts 录音器 + 冲突检测
         let shortcutRow = NSStackView()
@@ -1192,7 +1192,7 @@ final class SettingsWindowController: AuxPanelController {
         audioPopup.translatesAutoresizingMaskIntoConstraints = false
         audioPopup.addItems(withTitles: RecordingAudioMode.allCases.map { $0.displayName })
         audioPopup.widthAnchor.constraint(greaterThanOrEqualToConstant: 210).isActive = true
-        audioPopup.toolTip = "系统音频录制需要屏幕录制权限；麦克风录制需要麦克风权限。ScreenPilot 不会绕过 TCC。"
+        audioPopup.toolTip = "系统音频录制需要屏幕录制权限；麦克风录制需要麦克风权限。Skydive RE 不会绕过 TCC。"
         audioModePopup = audioPopup
         recAudioRow.addArrangedSubview(audioPopup)
         recAudioRow.addArrangedSubview(UIHelpers.spacer())
@@ -1306,7 +1306,7 @@ final class SettingsWindowController: AuxPanelController {
         axRow.addArrangedSubview(axObserverBox!)
         contentStack.addArrangedSubview(axRow)
         axRow.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
-        contentStack.addArrangedSubview(UIHelpers.label("需要辅助功能权限；ScreenPilot 不会循环弹权限框，也绝不绕过 TCC。AX 动作仍会经过 SafetyGate 和 Guardian 复核。也可用 `screenpilot ax --query ...` 调试（只读）。", size: 10, color: .secondaryLabelColor))
+        contentStack.addArrangedSubview(UIHelpers.label("需要辅助功能权限；Skydive RE 不会循环弹权限框，也绝不绕过 TCC。AX 动作仍会经过 SafetyGate 和 Guardian 复核。也可用 `skydive-re ax --query ...` 调试（只读）。", size: 10, color: .secondaryLabelColor))
 
         // Notes file library & model context injection
         contentStack.addArrangedSubview(section("笔记"))
@@ -1317,7 +1317,7 @@ final class SettingsWindowController: AuxPanelController {
         notesDirRow.addArrangedSubview(UIHelpers.label("笔记文件夹", size: 11, color: .secondaryLabelColor))
         let notesDir = NSTextField()
         notesDir.font = .systemFont(ofSize: 11)
-        notesDir.placeholderString = ScreenPilotSettings.defaultNotesDirectory
+        notesDir.placeholderString = SkydiveRESettings.defaultNotesDirectory
         notesDir.translatesAutoresizingMaskIntoConstraints = false
         notesDirField = notesDir
         notesDirRow.addArrangedSubview(notesDir)
@@ -1433,7 +1433,7 @@ final class SettingsWindowController: AuxPanelController {
         contentStack.addArrangedSubview(onboardingNote)
         onboardingNote.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
 
-        let note = UIHelpers.wrappingLabel("模型配置与 API Key 仅保存在本机设置文件（权限 0600），不会写入日志或仓库。系统音频录制需要屏幕录制权限，麦克风录制需要麦克风权限；失败会写入本地日志。ScreenPilot 不会绕过 macOS TCC。", size: 10)
+        let note = UIHelpers.wrappingLabel("模型配置与 API Key 仅保存在本机设置文件（权限 0600），不会写入日志或仓库。系统音频录制需要屏幕录制权限，麦克风录制需要麦克风权限；失败会写入本地日志。Skydive RE 不会绕过 macOS TCC。", size: 10)
         contentStack.addArrangedSubview(note)
         note.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
 
@@ -1700,7 +1700,7 @@ final class SettingsWindowController: AuxPanelController {
         tuneRow.addArrangedSubview(languageField)
         tuneRow.addArrangedSubview(UIHelpers.label("超时（秒，1–600）", size: 11))
         let timeoutField = makeNumberField(width: 58)
-        timeoutField.toolTip = "ASR 识别超时秒数（1–600，默认 \(Int(ScreenPilotSettings.defaultASRTimeoutSeconds))）。"
+        timeoutField.toolTip = "ASR 识别超时秒数（1–600，默认 \(Int(SkydiveRESettings.defaultASRTimeoutSeconds))）。"
         asrTimeoutField = timeoutField
         tuneRow.addArrangedSubview(timeoutField)
         tuneRow.addArrangedSubview(UIHelpers.spacer())
@@ -1801,7 +1801,7 @@ final class SettingsWindowController: AuxPanelController {
     private func recordShortcut(_ combo: KeyCombo, isLauncher: Bool) {
         let other = isLauncher ? pendingStop : pendingLauncher
         if combo.conflicts(with: other) {
-            shortcutErrorLabel?.stringValue = "ScreenPilot 已使用 \(combo.displayString)，请换一个快捷键。"
+            shortcutErrorLabel?.stringValue = "Skydive RE 已使用 \(combo.displayString)，请换一个快捷键。"
             if isLauncher { launcherRecorder?.combo = pendingLauncher; launcherRecorder?.title = pendingLauncher.displayString }
             else { stopRecorder?.combo = pendingStop; stopRecorder?.title = pendingStop.displayString }
             return
@@ -1903,7 +1903,7 @@ final class SettingsWindowController: AuxPanelController {
         asrClearKeyBox?.isEnabled = storedASRKey
         let asrLanguage = s.asrLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
         asrLanguageField?.stringValue = asrLanguage.isEmpty ? "zh-CN" : asrLanguage
-        let asrTimeout = s.asrTimeoutSeconds.isFinite ? s.asrTimeoutSeconds : ScreenPilotSettings.defaultASRTimeoutSeconds
+        let asrTimeout = s.asrTimeoutSeconds.isFinite ? s.asrTimeoutSeconds : SkydiveRESettings.defaultASRTimeoutSeconds
         asrTimeoutField?.stringValue = asrTimeout == asrTimeout.rounded() ? String(Int(asrTimeout)) : String(format: "%.1f", asrTimeout)
         asrSampleRateField?.stringValue = "\(s.asrSampleRate)"
         asrFormatField?.stringValue = s.asrFormat
@@ -1975,7 +1975,7 @@ final class SettingsWindowController: AuxPanelController {
         savedLabel?.stringValue = ""
     }
 
-    private func voiceEnvironment(for s: ScreenPilotSettings) -> [String: String] {
+    private func voiceEnvironment(for s: SkydiveRESettings) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         let explicit = (env["SKYDIVE_AUDIO_INPUT"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let configured = s.audioInputDevice.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2153,7 +2153,7 @@ final class SettingsWindowController: AuxPanelController {
 
     @objc private func openNotesFolder() {
         let raw = notesDirField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let path = raw.isEmpty ? ScreenPilotSettings.defaultNotesDirectory : (raw as NSString).expandingTildeInPath
+        let path = raw.isEmpty ? SkydiveRESettings.defaultNotesDirectory : (raw as NSString).expandingTildeInPath
         try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
         NSWorkspace.shared.open(URL(fileURLWithPath: path))
     }

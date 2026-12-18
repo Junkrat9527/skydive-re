@@ -27,7 +27,7 @@ config.local.json
 *.log
 *.jsonl
 capture-*.json
-screenpilot-audit.jsonl
+skydive-re-audit.jsonl
 state.json
 checkpoint.json
 
@@ -35,3 +35,6 @@ checkpoint.json
 .DS_Store
 .vscode/
 .idea/
+
+# 本机签名配置（不提交）
+scripts/local_signing.env

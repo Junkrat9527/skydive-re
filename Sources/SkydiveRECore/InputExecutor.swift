@@ -792,7 +792,7 @@ public enum TextInputPlanner {
     }
 }
 
-/// 执行器配置，由 ScreenPilotSettings 映射并做值域约束。
+/// 执行器配置，由 SkydiveRESettings 映射并做值域约束。
 public struct InputExecutionConfig: Equatable, Sendable {
     public var textEventDelayMs: Double
     public var clickQuietPeriodMs: Int
@@ -815,17 +815,17 @@ public struct InputExecutionConfig: Equatable, Sendable {
         safetyReviewStrictness: SafetyReviewStrictness = .standard
     ) {
         let delay = textEventDelayMs.isFinite ? textEventDelayMs : 0.25
-        self.textEventDelayMs = max(ScreenPilotSettings.textEventDelayMsRange.lowerBound, min(ScreenPilotSettings.textEventDelayMsRange.upperBound, delay))
-        self.clickQuietPeriodMs = max(ScreenPilotSettings.quietPeriodMsRange.lowerBound, min(ScreenPilotSettings.quietPeriodMsRange.upperBound, clickQuietPeriodMs))
-        self.pointerQuietPeriodMs = max(ScreenPilotSettings.quietPeriodMsRange.lowerBound, min(ScreenPilotSettings.quietPeriodMsRange.upperBound, pointerQuietPeriodMs))
-        self.keyboardQuietPeriodMs = max(ScreenPilotSettings.quietPeriodMsRange.lowerBound, min(ScreenPilotSettings.quietPeriodMsRange.upperBound, keyboardQuietPeriodMs))
+        self.textEventDelayMs = max(SkydiveRESettings.textEventDelayMsRange.lowerBound, min(SkydiveRESettings.textEventDelayMsRange.upperBound, delay))
+        self.clickQuietPeriodMs = max(SkydiveRESettings.quietPeriodMsRange.lowerBound, min(SkydiveRESettings.quietPeriodMsRange.upperBound, clickQuietPeriodMs))
+        self.pointerQuietPeriodMs = max(SkydiveRESettings.quietPeriodMsRange.lowerBound, min(SkydiveRESettings.quietPeriodMsRange.upperBound, pointerQuietPeriodMs))
+        self.keyboardQuietPeriodMs = max(SkydiveRESettings.quietPeriodMsRange.lowerBound, min(SkydiveRESettings.quietPeriodMsRange.upperBound, keyboardQuietPeriodMs))
         self.postKeyboardToTargetProcess = postKeyboardToTargetProcess
         self.quietPeriodMaxWaitMs = max(0, min(5000, quietPeriodMaxWaitMs))
         self.autoSafetyReviewEnabled = autoSafetyReviewEnabled
         self.safetyReviewStrictness = safetyReviewStrictness
     }
 
-    public init(settings: ScreenPilotSettings) {
+    public init(settings: SkydiveRESettings) {
         self.init(
             textEventDelayMs: settings.textEventDelayMs,
             clickQuietPeriodMs: settings.clickQuietPeriodMs,

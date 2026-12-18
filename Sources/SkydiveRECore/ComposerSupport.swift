@@ -191,10 +191,10 @@ public enum ComposerMetrics {
 }
 
 /// 官方状态文案映射（纯逻辑，供 UI 与离线自测共用）。
-/// 状态文案：Listening / Working / Connecting… / 任务标题 / 提交态 ScreenPilot；不硬编码未确认的 Talk or type / Thinking。
+/// 状态文案：Listening / Working / Connecting… / 任务标题 / 提交态 Skydive RE；不硬编码未确认的 Talk or type / Thinking。
 public enum ComposerStatusPresentation {
-    public static let idlePlaceholder = "对 ScreenPilot 说话"
-    public static let runningPrimary = "ScreenPilot"
+    public static let idlePlaceholder = "对 Skydive RE 说话"
+    public static let runningPrimary = "Skydive RE"
     public static let listening = "正在聆听"
     public static let working = "正在处理"
     public static let connecting = "正在连接…"
@@ -208,8 +208,8 @@ public enum ComposerStatusPresentation {
         case "Waiting": return "等待模型响应"
         case "Dropped": return "已忽略"
         case "Starting voice": return "正在启动语音"
-        case "Speak to ScreenPilot": return listening
-        case "ScreenPilot": return runningPrimary
+        case "Speak to Skydive RE": return listening
+        case "Skydive RE": return runningPrimary
         case "Recording": return "录制中"
         case "Paused": return "已暂停"
         case "Voice unavailable": return "语音不可用"
@@ -249,14 +249,14 @@ public enum ComposerStatusPresentation {
                 return connecting
             case "Starting voice":
                 return connecting
-            case "Speak to ScreenPilot":
+            case "Speak to Skydive RE":
                 return listening
             default:
                 return displayStatus(rawStatus)
             }
         }
         switch rawStatus {
-        case "Speak to ScreenPilot":
+        case "Speak to Skydive RE":
             return listening
         case "Starting voice":
             return connecting

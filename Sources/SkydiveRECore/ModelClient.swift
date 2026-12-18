@@ -14,7 +14,7 @@ public enum ModelError: Error, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .missingAPIKey:
-            return "未配置 API Key：请在 设置 → 模型配置 填写，或设置环境变量 SKYDIVE_API_KEY（或本地 ~/.config/screenpilot/config.json）"
+            return "未配置 API Key：请在 设置 → 模型配置 填写，或设置环境变量 SKYDIVE_API_KEY（或本地 ~/.config/skydive-re/config.json）"
         case .invalidURL:
             return "API URL 无效"
         case .encodeRequestFailed(let detail):

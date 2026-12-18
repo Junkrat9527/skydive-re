@@ -1,13 +1,13 @@
 # macOS API 与兼容性说明
 
-本文档总结 ScreenPilot 使用的公开 macOS API 与兼容性处理。
+本文档总结 Skydive RE 使用的公开 macOS API 与兼容性处理。
 
 ## 1. 平台与构建
 
 - 目标：macOS 14.0+（`Info.plist` 的 `LSMinimumSystemVersion=14.0`、`Package.swift` 的 `.macOS(.v14)`），Swift 5.9+。
 - 架构：当前验证环境为 macOS 15.6.1 / arm64；构建脚本按本机架构产出，未生成 universal binary，Intel 未实测。
 - 构建：`swift build`；打包：`scripts/build_app.sh`。
-- 应用 bundle 使用标准 `Info.plist` 与 `CFBundleIconFile=ScreenPilot.icns`，不自造 Assets.car 图标元数据。
+- 应用 bundle 使用标准 `Info.plist` 与 `CFBundleIconFile=SkydiveRE.icns`，不自造 Assets.car 图标元数据。
 
 ## 2. 采集、录制与感知
 
@@ -35,7 +35,7 @@
 - **流式 ASR**：16k 单声道 s16le PCM，WebSocket JSON 协议（audio/end/reset；ready/partial/final/error），可配置采样率/格式/声道、超时与 VAD 参数；失败可选回退整段 HTTP。
 - **批量 ASR（OpenAI 兼容）**：WAV 文件 multipart 上传到 `{Base URL}/v1/audio/transcriptions`（字段 `file`、`model`、可选 `language`），响应包含 `text` 字段；可带可选 Bearer Key。
 - **TTS**：使用系统 `AVSpeechSynthesizer`（如启用），支持打断与防回声。
-- 设置窗口提供所有 ASR 模式与字段配置；配置保存于 `~/.config/screenpilot/settings.json`（0600，Key 不明文回显）。
+- 设置窗口提供所有 ASR 模式与字段配置；配置保存于 `~/.config/skydive-re/settings.json`（0600，Key 不明文回显）。
 
 ## 5. 安全与权限
 

@@ -2,7 +2,7 @@ import Foundation
 import AppKit
 import AVFoundation
 import CoreGraphics
-import ScreenPilotCore
+import SkydiveRECore
 import Darwin
 
 struct CLIArgs {
@@ -104,38 +104,38 @@ enum CLIError: Error, LocalizedError {
 
 func printUsage() {
     print("""
-    screenpilot — macOS 15 clean-room 屏幕代理（连接用户配置的 OpenAI 兼容模型服务）
+    skydive-re — macOS 15 clean-room 屏幕代理（连接用户配置的 OpenAI 兼容模型服务）
 
     用法:
-      screenpilot permissions [--request]           查看/请求屏幕录制、辅助功能、事件注入、麦克风权限，并显示 Full Disk Access 手动指引
-      screenpilot onboarding [--status] [--reset]   查看/重置首次引导完成标记（仅 settings.json，不重置 macOS TCC 权限）
-      screenpilot ink list|show|save|delete|clear|replay [args]
-                                                    笔迹回放库（默认 ~/.local/share/screenpilot/ink/；SKYDIVE_INK_DIR 可隔离）：
+      skydive-re permissions [--request]           查看/请求屏幕录制、辅助功能、事件注入、麦克风权限，并显示 Full Disk Access 手动指引
+      skydive-re onboarding [--status] [--reset]   查看/重置首次引导完成标记（仅 settings.json，不重置 macOS TCC 权限）
+      skydive-re ink list|show|save|delete|clear|replay [args]
+                                                    笔迹回放库（默认 ~/.local/share/skydive-re/ink/；SKYDIVE_INK_DIR 可隔离）：
                                                     list 列出会话；show <id> 查看摘要；save --file ink.json [--name 名称] 保存；
                                                     delete <id> 删除；clear 清空；replay <id> [--step N] 离线打印逐步回放
-      screenpilot displays                          列出所有在线显示器（id/UUID/全局范围/像素/缩放/主屏）与当前光标所在屏
-      screenpilot capture [--out FILE] [--max-edge 1280] [--quality 0.7] [--request-permission]
+      skydive-re displays                          列出所有在线显示器（id/UUID/全局范围/像素/缩放/主屏）与当前光标所在屏
+      skydive-re capture [--out FILE] [--max-edge 1280] [--quality 0.7] [--request-permission]
                           [--display mouse|main|<displayUUID>|<displayID>] [--no-cursor]
                           [--stream] [--fps 3]
                                                     抓取选中显示器一帧（默认跟随设置：跟随鼠标），缩放并保存 JPEG；
                                                     --stream 一次性验证常驻 SCStream（取一帧后立即停止，不循环），失败回退单帧
-      screenpilot ax [--query TEXT] [--role ROLE] [--title TEXT] [--label TEXT] [--value TEXT]
+      skydive-re ax [--query TEXT] [--role ROLE] [--title TEXT] [--label TEXT] [--value TEXT]
                      [--identifier TEXT] [--exact] [--case-sensitive] [--limit N] [--id ELEMENT_ID]
                      [--max-nodes 200] [--max-depth 10] [--timeout-ms 1200] [--max-chars 3000]
                      [--no-menus] [--json]
                                                     只读查询前台应用 AX 元素树（一次即退，不循环/不注入/不弹权限框；
                                                      查询条件为空时输出紧凑界面快照；--id 查看单个元素与可用动作）
-      screenpilot ask "任务" [--image FILE] [--dry-run]
+      skydive-re ask "任务" [--image FILE] [--dry-run]
                                                     抓屏/读图 -> 请求模型 -> 打印回答与解析的动作（不执行）
-      screenpilot run "任务" [--dry-run] [--max-steps N] [--delay 0.6] [--save-dir DIR]
+      skydive-re run "任务" [--dry-run] [--max-steps N] [--delay 0.6] [--save-dir DIR]
                            [--image FILE] [--max-edge 1280] [--quality 0.7] [--request-permission]
                            [--display mouse|main|<displayUUID>|<displayID>] [--no-cursor]
                            [--change-timeout 2.0] [--poll-interval 0.25] [--change-threshold 6]
                                                     多步闭环（默认 LIVE 5 轮；dry-run 默认 1 轮，可用 --max-steps 覆盖）
                                                     每轮后等待画面变化门控，新画面 + 执行结果再喂模型，直到 done/上限/停止
-      screenpilot watch [--seconds 5] [--interval 0.25] [--change-threshold 6] [--out-dir DIR]
+      skydive-re watch [--seconds 5] [--interval 0.25] [--change-threshold 6] [--out-dir DIR]
                                                     连续屏幕感知/变化门控（默认 4fps 截屏轮询 + 16x16 亮度指纹）
-      screenpilot voice [--check] [--seconds 3] [--file WAV] [--speed 1] [--input DEVICE]
+      skydive-re voice [--check] [--seconds 3] [--file WAV] [--speed 1] [--input DEVICE]
                         [--say TEXT [--policy off|voice_only|always] [--rate 0.5] [--volume 1.0]
                          [--voice ID] [--origin voice|text] [--event final_answer|clarification|blocked|safety_review|error]
                          [--max-chars 400] [--voices] [--json]]
@@ -146,14 +146,14 @@ func printUsage() {
                                                     --file 用构造 WAV 走完整 VAD/流式链路，不占用麦克风；
                                                     --say 仅离线清洗/策略/voice 参数检查，不播放音频、不抓麦；
                                                     --input 或 SKYDIVE_AUDIO_INPUT 指定输入设备，默认跟随系统默认）
-      screenpilot speech [--say TEXT] [--policy off|voice_only|always] [--rate 0.5] [--volume 1.0]
+      skydive-re speech [--say TEXT] [--policy off|voice_only|always] [--rate 0.5] [--volume 1.0]
                          [--voice ID] [--origin voice|text] [--event ...] [--max-chars 400]
                          [--voices] [--json] [--check]
                                                     离线 TTS 检查（清洗/策略/值域/系统 voice 列表），
                                                     绝不调用 AVSpeechSynthesizer 播放、不改系统音量/默认输出
-      screenpilot asr --file audio.wav [--asr-base URL] [--asr-model MODEL]
+      skydive-re asr --file audio.wav [--asr-base URL] [--asr-model MODEL]
                                                     批处理转写 WAV（OpenAI 兼容 /v1/audio/transcriptions）
-      screenpilot record [--seconds 5] [--out-dir DIR] [--fps 15] [--quality 0.75]
+      skydive-re record [--seconds 5] [--out-dir DIR] [--fps 15] [--quality 0.75]
                          [--resolution 720p|1080p|native] [--codec h264|hevc]
                          [--audio none|mic|system|both] [--mic-gain 1.0] [--system-gain 1.0]
                          [--separate-tracks] [--rotation MIN] [--trailing SEC]
@@ -161,17 +161,17 @@ func printUsage() {
                                                     录制屏幕（SCStream 视频 + 可选系统音频/麦克风混音；
                                                     H.264/HEVC .mov，AAC 音轨；--dry-run 只打印配置不采集）
                                                     系统音频采集需要「屏幕录制」权限，麦克风需要「麦克风」权限
-      screenpilot notes list|read|create|update|append|delete|link|unlink|dir [args]
-                                                    本地 Markdown 笔记文件库操作（默认 ~/.local/share/screenpilot/notes/；
+      skydive-re notes list|read|create|update|append|delete|link|unlink|dir [args]
+                                                    本地 Markdown 笔记文件库操作（默认 ~/.local/share/skydive-re/notes/；
                                                     --notes-dir DIR / --workspace-file FILE 可隔离测试）
-      screenpilot resume [<task-id|latest>] [--list] [--extend 5] [--dry-run] [--image FILE]
+      skydive-re resume [<task-id|latest>] [--list] [--extend 5] [--dry-run] [--image FILE]
                                                     从检查点恢复任务：不重复已完成步骤、不重置 maxSteps，
                                                     恢复前重新抓取当前画面；--list 仅列出可恢复/已保存断点
-      screenpilot stream-asr --file audio.wav [--ws WS_URL]
+      skydive-re stream-asr --file audio.wav [--ws WS_URL]
                                                     流式 WS 端点自测（默认 ws://127.0.0.1:18310/v1/streaming-asr）
-      screenpilot ui                                启动悬浮 Composer（圆角玻璃面板）+ 菜单栏 + 设置/历史/笔记/权限引导/反馈/诊断
-      screenpilot selftest                          离线自测（不联网、不抓屏、不注入）
-      screenpilot help / --version
+      skydive-re ui                                启动悬浮 Composer（圆角玻璃面板）+ 菜单栏 + 设置/历史/笔记/权限引导/反馈/诊断
+      skydive-re selftest                          离线自测（不联网、不抓屏、不注入）
+      skydive-re help / --version
 
     配置（环境变量）:
       SKYDIVE_API_BASE   默认 http://127.0.0.1:3000/v1（任意本地/自建 OpenAI 兼容端点）
@@ -360,7 +360,7 @@ struct CLIFrame {
 }
 
 /// 从 CLI 参数构造显示器选择请求：--display mouse|main|<uuid|id>，--no-cursor 关闭光标合成。
-func displaySelectionRequest(from args: CLIArgs, settings: ScreenPilotSettings) -> DisplaySelectionRequest {
+func displaySelectionRequest(from args: CLIArgs, settings: SkydiveRESettings) -> DisplaySelectionRequest {
     var request = DisplaySelectionRequest.fromSettings(settings)
     if let raw = args.options["--display"]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
         let lower = raw.lowercased()
@@ -382,7 +382,7 @@ func displaySelectionRequest(from args: CLIArgs, settings: ScreenPilotSettings) 
 }
 
 /// 把录制 CLI 参数合并到设置副本（不写用户 settings.json）；非法枚举/数字直接报错。
-func recordingSettings(from args: CLIArgs, base: ScreenPilotSettings) throws -> ScreenPilotSettings {
+func recordingSettings(from args: CLIArgs, base: SkydiveRESettings) throws -> SkydiveRESettings {
     var settings = base
     settings.saveTaskRecordings = true
     if let outDir = args.options["--out-dir"], !outDir.isEmpty {
@@ -444,9 +444,11 @@ func recordingSettings(from args: CLIArgs, base: ScreenPilotSettings) throws -> 
 }
 
 @main
-struct ScreenPilotMain {
+struct SkydiveREMain {
     static func main() async {
         do {
+            // 首次启动时把旧版本配置/数据目录复制到新目录（只复制缺失项，不删除旧数据）。
+            LegacyDataMigration.migrateIfNeeded()
             // Finder/LaunchServices 双击启动（无参数）时进入图形界面，而不是打印 CLI 帮助。
             // 注意：UI 必须在主线程直接进入 NSApplication.run，不能包在 MainActor.run 里——
             // 否则 Swift async main 的 MainActor 任务会占住主线程，导致 DispatchQueue.main.async 永远不执行。
@@ -460,7 +462,7 @@ struct ScreenPilotMain {
                 return
             }
             if args.flags.contains("--version") || args.command == "version" {
-                print("screenpilot 0.4.0 (macOS 15.6.1 clean-room Phase 11, swiftc build)")
+                print("skydive-re 0.4.0 (macOS 15.6.1 clean-room Phase 11, swiftc build)")
                 return
             }
             if args.command == "ui" {
@@ -474,7 +476,7 @@ struct ScreenPilotMain {
         } catch let error as CaptureError {
             fputs("错误: \(error.localizedDescription)\n", stderr)
             if case .permissionDenied = error {
-                fputs("提示: 可在 ScreenPilot 应用内经 LaunchServices 运行或运行 `screenpilot permissions --request` 触发授权，然后到 系统设置 → 隐私与安全性 → 屏幕录制 勾选 ScreenPilot.app。\n", stderr)
+                fputs("提示: 可在 Skydive RE 应用内经 LaunchServices 运行或运行 `skydive-re permissions --request` 触发授权，然后到 系统设置 → 隐私与安全性 → 屏幕录制 勾选 SkydiveRE.app。\n", stderr)
                 exit(2)
             }
             exit(1)
@@ -526,7 +528,7 @@ struct ScreenPilotMain {
             let ok = await SelfTest.runAll()
             exit(ok ? 0 : 1)
         default:
-            throw CLIError.message("未知命令: \(args.command)（用 `screenpilot help` 查看用法）")
+            throw CLIError.message("未知命令: \(args.command)（用 `skydive-re help` 查看用法）")
         }
     }
 
@@ -560,11 +562,11 @@ struct ScreenPilotMain {
                 print("  \(session.id.uuidString)  name=\(session.name)  strokes=\(session.strokeCount)  points=\(session.pointCount)  duration=\(String(format: "%.2f", session.duration))s  updated=\(updated)")
             }
         case "show":
-            guard let raw = args.positionals.dropFirst().first else { throw CLIError.message("用法: screenpilot ink show <id>") }
+            guard let raw = args.positionals.dropFirst().first else { throw CLIError.message("用法: skydive-re ink show <id>") }
             let session = try resolveSession(raw)
             print("id=\(session.id.uuidString) name=\(session.name) strokes=\(session.strokeCount) points=\(session.pointCount) timelineSteps=\(session.document.timelineStepCount) duration=\(String(format: "%.2f", session.duration))s")
         case "save":
-            guard let file = args.options["--file"], !file.isEmpty else { throw CLIError.message("用法: screenpilot ink save --file <ink.json> [--name 名称]") }
+            guard let file = args.options["--file"], !file.isEmpty else { throw CLIError.message("用法: skydive-re ink save --file <ink.json> [--name 名称]") }
             let url = URL(fileURLWithPath: (file as NSString).expandingTildeInPath)
             let data = try Data(contentsOf: url)
             let document = try JSONDecoder().decode(InkDocument.self, from: data)
@@ -573,7 +575,7 @@ struct ScreenPilotMain {
             }
             print("已保存笔迹会话: \(session.id.uuidString) name=\(session.name) strokes=\(session.strokeCount) points=\(session.pointCount)")
         case "delete":
-            guard let raw = args.positionals.dropFirst().first else { throw CLIError.message("用法: screenpilot ink delete <id>") }
+            guard let raw = args.positionals.dropFirst().first else { throw CLIError.message("用法: skydive-re ink delete <id>") }
             let session = try resolveSession(raw)
             guard library.delete(id: session.id) else { throw CLIError.message("删除失败: \(session.id.uuidString)") }
             print("已删除笔迹会话: \(session.id.uuidString)")
@@ -581,7 +583,7 @@ struct ScreenPilotMain {
             let removed = library.clear()
             print("已清空笔迹会话库: 删除 \(removed) 个会话（\(library.directory)）")
         case "replay":
-            guard let raw = args.positionals.dropFirst().first else { throw CLIError.message("用法: screenpilot ink replay <id> [--step N]") }
+            guard let raw = args.positionals.dropFirst().first else { throw CLIError.message("用法: skydive-re ink replay <id> [--step N]") }
             let session = try resolveSession(raw)
             let total = session.document.timelineStepCount
             if let rawStep = args.options["--step"] {
@@ -618,7 +620,7 @@ struct ScreenPilotMain {
         print(PermissionGuide.manualFullDiskAccessCLILine())
         print("Input Monitoring（Ctrl + Shift 全局热键 / 物理输入自动暂停监听）: \(PhysicalInputPermission.isListeningAuthorized ? "已授权" : "未授权")")
         if !PhysicalInputPermission.isListeningAuthorized {
-            print("提示: 请在 系统设置 → 隐私与安全性 → 输入监控 勾选 ScreenPilot.app，然后退出并重新打开 app（Ctrl + Shift 的轮询后端仍可工作）。")
+            print("提示: 请在 系统设置 → 隐私与安全性 → 输入监控 勾选 SkydiveRE.app，然后退出并重新打开 app（Ctrl + Shift 的轮询后端仍可工作）。")
         }
         let transport = voiceTransport(from: args, settings: SettingsStore().settings)
         print("")
@@ -651,7 +653,7 @@ struct ScreenPilotMain {
         let maxEdge = args.options["--max-edge"].flatMap { Int($0) } ?? 1280
         let quality = args.options["--quality"].flatMap { Double($0) } ?? 0.7
         let request = args.flags.contains("--request-permission")
-        let out = args.options["--out"] ?? ("/tmp/screenpilot-capture-\(Paths.uniqueTimestamp()).jpg")
+        let out = args.options["--out"] ?? ("/tmp/skydive-re-capture-\(Paths.uniqueTimestamp()).jpg")
         let selection = displaySelectionRequest(from: args, settings: SettingsStore().settings)
         if args.flags.contains("--stream") {
             let fps = args.options["--fps"].flatMap { Int($0) } ?? 3
@@ -740,7 +742,7 @@ struct ScreenPilotMain {
         print("录制完成: \(directory.path)")
     }
 
-    static func cliAXContext(settings: ScreenPilotSettings) -> (payload: AXContextPayload?, error: String?) {
+    static func cliAXContext(settings: SkydiveRESettings) -> (payload: AXContextPayload?, error: String?) {
         guard settings.accessibilityContextEnabled, settings.accessibilityContextMaxChars > 0 else {
             return (nil, nil)
         }
@@ -881,7 +883,7 @@ struct ScreenPilotMain {
     static func commandAsk(_ args: CLIArgs) async throws {
         let task = args.positionals.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !task.isEmpty else {
-            throw CLIError.message("用法: screenpilot ask \"任务\" [--image FILE]")
+            throw CLIError.message("用法: skydive-re ask \"任务\" [--image FILE]")
         }
         let config = try loadConfig(args)
         print("配置: \(config.redactedSummary)")
@@ -954,7 +956,7 @@ struct ScreenPilotMain {
     static func commandRun(_ args: CLIArgs) async throws {
         let task = args.positionals.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !task.isEmpty else {
-            throw CLIError.message("用法: screenpilot run \"任务\" [--dry-run] [--max-steps N]")
+            throw CLIError.message("用法: skydive-re run \"任务\" [--dry-run] [--max-steps N]")
         }
         let config = try loadConfig(args)
         let dryRun = args.flags.contains("--dry-run")
@@ -975,7 +977,7 @@ struct ScreenPilotMain {
         if let n = args.options["--max-wait-ms"].flatMap({ Int($0) }) { gate.maxWaitMs = max(0, n) }
         if let n = args.options["--max-type-length"].flatMap({ Int($0) }) { gate.maxTypeLength = max(0, n) }
 
-        print("ScreenPilot 闭环启动")
+        print("Skydive RE 闭环启动")
         print("配置: \(config.redactedSummary)")
         print("模式: \(dryRun ? "DRY-RUN（只判定/打印，不注入键鼠）" : "LIVE（会通过 CGEventPost 注入；普通动作直接执行，安全闸门保留）")")
         print("任务: \(task)")
@@ -1374,7 +1376,7 @@ struct ScreenPilotMain {
             for note in filtered { printNote(note, fullBody: false) }
         case "read", "show":
             guard let ref = rest.first ?? args.options["--id"] else {
-                throw CLIError.message("用法: screenpilot notes read <id|文件名|标题>")
+                throw CLIError.message("用法: skydive-re notes read <id|文件名|标题>")
             }
             guard let note = workspace.findNote(reference: ref) else { throw CLIError.message("未找到笔记: \(ref)") }
             printNote(note, fullBody: true)
@@ -1389,7 +1391,7 @@ struct ScreenPilotMain {
             print("路径: \(workspace.noteFilePath(id: note.id) ?? "-")")
         case "update", "edit":
             guard let ref = rest.first ?? args.options["--id"], let note = workspace.findNote(reference: ref) else {
-                throw CLIError.message("用法: screenpilot notes update <id|文件名|标题> [--title T] [--body B]")
+                throw CLIError.message("用法: skydive-re notes update <id|文件名|标题> [--title T] [--body B]")
             }
             let title = args.options["--title"]
             let body = args.options["--body"]
@@ -1401,7 +1403,7 @@ struct ScreenPilotMain {
             print("路径: \(workspace.noteFilePath(id: updated.id) ?? "-")")
         case "append":
             guard let ref = rest.first ?? args.options["--id"], let note = workspace.findNote(reference: ref) else {
-                throw CLIError.message("用法: screenpilot notes append <id|文件名|标题> <文本>")
+                throw CLIError.message("用法: skydive-re notes append <id|文件名|标题> <文本>")
             }
             let text = args.options["--text"] ?? rest.dropFirst().joined(separator: " ")
             guard !text.isEmpty else { throw CLIError.message("追加内容不能为空") }
@@ -1411,13 +1413,13 @@ struct ScreenPilotMain {
             print("已追加: \(updated.id.uuidString) \(updated.title) (+\(text.count) 字符)")
         case "delete", "rm":
             guard let ref = rest.first ?? args.options["--id"], let note = workspace.findNote(reference: ref) else {
-                throw CLIError.message("用法: screenpilot notes delete <id|文件名|标题>")
+                throw CLIError.message("用法: skydive-re notes delete <id|文件名|标题>")
             }
             workspace.deleteNote(id: note.id)
             print("已删除: \(note.id.uuidString) \(note.title)")
         case "link":
             guard let ref = rest.first ?? args.options["--id"], let note = workspace.findNote(reference: ref) else {
-                throw CLIError.message("用法: screenpilot notes link <笔记> <task-id>")
+                throw CLIError.message("用法: skydive-re notes link <笔记> <task-id>")
             }
             guard let rawTask = rest.dropFirst().first ?? args.options["--task"], let taskID = UUID(uuidString: rawTask) else {
                 throw CLIError.message("--task 需要合法任务 UUID")
@@ -1428,7 +1430,7 @@ struct ScreenPilotMain {
             print("已关联: \(note.id.uuidString) -> task \(taskID.uuidString)")
         case "unlink":
             guard let ref = rest.first ?? args.options["--id"], let note = workspace.findNote(reference: ref) else {
-                throw CLIError.message("用法: screenpilot notes unlink <笔记>")
+                throw CLIError.message("用法: skydive-re notes unlink <笔记>")
             }
             _ = workspace.unlinkNote(noteID: note.id)
             print("已取消关联: \(note.id.uuidString) \(note.title)")
@@ -1470,7 +1472,7 @@ struct ScreenPilotMain {
             base = nil
         }
         guard let found = base, found.isRecoverable else {
-            throw CLIError.message("未找到可恢复的检查点: \(target)（用 `screenpilot resume --list` 查看）")
+            throw CLIError.message("未找到可恢复的检查点: \(target)（用 `skydive-re resume --list` 查看）")
         }
         let extend = max(1, min(50, args.options["--extend"].flatMap { Int($0) } ?? 5))
         guard var plan = store.prepareResume(id: found.id, extendSteps: extend) else {
@@ -1809,7 +1811,7 @@ struct ScreenPilotMain {
         print("")
         print("恢复执行结束（\(endReason)），状态=\(taskStatus)，耗时 \(String(format: "%.2f", elapsed))s；总历史 \(history.count) 条。")
         if taskStatus != TaskCheckpoint.statusCompleted {
-            print("断点已保留，可再次运行 `screenpilot resume \(plan.id)` 继续。")
+            print("断点已保留，可再次运行 `skydive-re resume \(plan.id)` 继续。")
         }
     }
 
@@ -1872,7 +1874,7 @@ struct ScreenPilotMain {
 
     static func voiceTransport(
         from args: CLIArgs,
-        settings: ScreenPilotSettings? = nil,
+        settings: SkydiveRESettings? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> VoiceTransport {
         let effective = ASRConfigLoader.load(environment: environment, settings: settings)
@@ -2239,8 +2241,8 @@ struct ScreenPilotMain {
 
     static func transportTimeout(_ transport: VoiceTransport) -> Double {
         switch transport {
-        case .off: return ScreenPilotSettings.defaultASRTimeoutSeconds
-        case .systemSpeech: return ScreenPilotSettings.defaultASRTimeoutSeconds
+        case .off: return SkydiveRESettings.defaultASRTimeoutSeconds
+        case .systemSpeech: return SkydiveRESettings.defaultASRTimeoutSeconds
         case .batchASR(let config): return config.timeoutSeconds
         case .streamingWS(let config): return config.timeoutSeconds
         }
@@ -2248,7 +2250,7 @@ struct ScreenPilotMain {
 
     static func commandASR(_ args: CLIArgs) async throws {
         guard let file = args.options["--file"] else {
-            throw CLIError.message("用法: screenpilot asr --file audio.wav [--asr-base URL] [--asr-model MODEL]")
+            throw CLIError.message("用法: skydive-re asr --file audio.wav [--asr-base URL] [--asr-model MODEL]")
         }
         let wav = try Data(contentsOf: URL(fileURLWithPath: file))
         let env = ProcessInfo.processInfo.environment
@@ -2267,7 +2269,7 @@ struct ScreenPilotMain {
 
     static func commandStreamASR(_ args: CLIArgs) async throws {
         guard let file = args.options["--file"] else {
-            throw CLIError.message("用法: screenpilot stream-asr --file audio.wav [--ws WS_URL]（默认 ws://127.0.0.1:18310/v1/streaming-asr，可用 SKYDIVE_ASR_WS 覆盖）")
+            throw CLIError.message("用法: skydive-re stream-asr --file audio.wav [--ws WS_URL]（默认 ws://127.0.0.1:18310/v1/streaming-asr，可用 SKYDIVE_ASR_WS 覆盖）")
         }
         let wav = try Data(contentsOf: URL(fileURLWithPath: file))
         let env = ProcessInfo.processInfo.environment

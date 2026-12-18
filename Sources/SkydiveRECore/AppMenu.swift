@@ -196,7 +196,7 @@ public enum AppMenuCatalog {
         case .openPermissions: return "权限引导…"
         case .openFeedback: return "发送反馈…"
         case .openDiagnostics: return "连接日志…"
-        case .quit: return "退出 ScreenPilot"
+        case .quit: return "退出 Skydive RE"
         }
     }
 

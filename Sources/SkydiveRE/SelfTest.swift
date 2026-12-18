@@ -4,9 +4,9 @@ import CoreGraphics
 import CoreMedia
 import AVFoundation
 import Carbon
-import ScreenPilotCore
+import SkydiveRECore
 
-/// 离线自测（不访问网络、不抓屏、不注入）：`screenpilot selftest`
+/// 离线自测（不访问网络、不抓屏、不注入）：`skydive-re selftest`
 enum SelfTest {
     private static var passed = 0
     private static var failed = 0
@@ -44,6 +44,7 @@ enum SelfTest {
         testStopController()
         testPromptSanity()
         testSettingsStore()
+        testLegacyDataMigration()
         testActionSafetyReview()
         testSafetyReviewExecutorIntegration()
         testSafetyReviewSettingsAndPermissions()
@@ -449,7 +450,7 @@ enum SelfTest {
         checkEqual(parsedLegacyInspect, [.inspect(query: "displays")], "旧 inspect 动作仍兼容")
 
         // 设置默认值与旧 JSON 兼容（不触碰用户真实配置）
-        let defaults = ScreenPilotSettings()
+        let defaults = SkydiveRESettings()
         checkEqual(defaults.displaySelectionMode, .followMouse, "默认跟随鼠标选屏")
         checkEqual(defaults.displayUUID, "", "默认 displayUUID 为空")
         check(defaults.compositeVideoCursor, "默认截图包含光标")
@@ -460,7 +461,7 @@ enum SelfTest {
         mutated.normalize()
         checkEqual(mutated.displayUUID, sideDisplay.uuid, "设置 displayUUID 去空白")
         if let data = try? JSONEncoder().encode(mutated),
-           let decoded = try? JSONDecoder().decode(ScreenPilotSettings.self, from: data) {
+           let decoded = try? JSONDecoder().decode(SkydiveRESettings.self, from: data) {
             checkEqual(decoded.displaySelectionMode, .specific, "设置持久化 displaySelectionMode")
             checkEqual(decoded.displayUUID, sideDisplay.uuid, "设置持久化 displayUUID")
             check(!decoded.compositeVideoCursor, "设置持久化 compositeVideoCursor")
@@ -468,7 +469,7 @@ enum SelfTest {
             check(false, "多屏设置 Codable 往返失败")
         }
         let legacyData = Data(#"{"customInstructions":"legacy"}"#.utf8)
-        if let legacy = try? JSONDecoder().decode(ScreenPilotSettings.self, from: legacyData) {
+        if let legacy = try? JSONDecoder().decode(SkydiveRESettings.self, from: legacyData) {
             checkEqual(legacy.displaySelectionMode, .followMouse, "旧设置 JSON 缺显示策略用默认")
             checkEqual(legacy.displayUUID, "", "旧设置 JSON 缺 displayUUID 用默认")
             check(legacy.compositeVideoCursor, "旧设置 JSON 缺光标合成默认开启")
@@ -1084,13 +1085,13 @@ enum SelfTest {
             "SKYDIVE_TIMEOUT_SECONDS": "22",
             "SKYDIVE_MAX_RETRIES": "4"
         ]
-        let envCfg = try? AppConfig.load(environment: env, configFilePath: missingConfig, settings: ScreenPilotSettings())
+        let envCfg = try? AppConfig.load(environment: env, configFilePath: missingConfig, settings: SkydiveRESettings())
         checkEqual(envCfg?.apiBase, "http://127.0.0.1:3000/v1", "空设置沿用环境变量 Base URL")
         checkEqual(envCfg?.model, "env-model", "空设置沿用环境变量模型")
         checkEqual(envCfg?.apiKey, "env-key", "空设置沿用环境变量 Key")
         checkEqual(envCfg?.timeoutSeconds, 22, "默认超时沿用环境变量")
         checkEqual(envCfg?.maxRetries, 4, "默认重试沿用环境变量")
-        let defaultTimeoutCfg = try? AppConfig.load(environment: env, configFilePath: missingConfig, settings: ScreenPilotSettings(modelName: "only-model"))
+        let defaultTimeoutCfg = try? AppConfig.load(environment: env, configFilePath: missingConfig, settings: SkydiveRESettings(modelName: "only-model"))
         checkEqual(defaultTimeoutCfg?.model, "only-model", "设置模型覆盖环境变量")
         checkEqual(defaultTimeoutCfg?.timeoutSeconds, 22, "未改默认超时仍沿用环境变量")
 
@@ -1114,7 +1115,7 @@ enum SelfTest {
         let jsonPath = dir + "/config.json"
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         try? Data(#"{"api_base":"http://127.0.0.1:3222/v1","model":"json-model","api_key":"json-key"}"#.utf8).write(to: URL(fileURLWithPath: jsonPath))
-        let jsonCfg = try? AppConfig.load(environment: [:], configFilePath: jsonPath, settings: ScreenPilotSettings())
+        let jsonCfg = try? AppConfig.load(environment: [:], configFilePath: jsonPath, settings: SkydiveRESettings())
         checkEqual(jsonCfg?.apiBase, "http://127.0.0.1:3222/v1", "旧 config.json Base URL 兼容")
         checkEqual(jsonCfg?.model, "json-model", "旧 config.json 模型兼容")
         checkEqual(jsonCfg?.apiKey, "json-key", "旧 config.json Key 兼容")
@@ -1971,7 +1972,7 @@ enum SelfTest {
 
     private static func testASRConfigurationAndFallback() async {
         // 1. 默认字段：未配置时关闭，不内置任何个人/内部地址。
-        let defaults = ScreenPilotSettings()
+        let defaults = SkydiveRESettings()
         check(defaults.asrMode == nil, "ASR 默认模式未设置（解析为关闭）")
         checkEqual(defaults.asrBaseURL, "", "ASR 默认 Base URL 为空")
         checkEqual(defaults.asrWSURL, "", "ASR 默认 WS URL 为空")
@@ -2230,7 +2231,7 @@ enum SelfTest {
         checkEqual(envEffective.language, "en-US", "旧环境变量语言兼容")
         checkEqual(envEffective.batch.timeoutSeconds, 7, "旧环境变量超时兼容")
         check(envEffective.fallbackBatch == nil, "SKYDIVE_ASR_FALLBACK=off 关闭环境回退")
-        var settingsOff = ScreenPilotSettings()
+        var settingsOff = SkydiveRESettings()
         settingsOff.asrMode = .off
         checkEqual(ASRConfigLoader.load(environment: legacyEnv, settings: settingsOff).mode, .off, "设置页 ASR 模式优先于环境变量")
 
@@ -2793,7 +2794,7 @@ enum SelfTest {
         check(!defaults.virtualMouseInput, "设置默认 virtualMouseInput 关")
         check(defaults.controlShiftPTTEnabled, "设置默认开启应用内 Ctrl+Shift 按住说话")
         check(defaults.composerTopOffset >= 0, "设置默认顶部偏移合法")
-        check(defaults.recordingsDirectory.contains("ScreenPilot Recordings"), "设置默认录制目录")
+        check(defaults.recordingsDirectory.contains("Skydive RE Recordings"), "设置默认录制目录")
         check(!defaults.hasCompletedOnboarding, "默认尚未完成引导")
         checkEqual(defaults.audioInputDevice, "", "默认语音输入设备为自动")
 
@@ -2814,7 +2815,7 @@ enum SelfTest {
         checkEqual(updated.confirmationTimeoutSeconds, 1, "设置确认超时下限 1s")
         checkEqual(updated.recordingRotationMinutes, 1, "设置分片分钟下限 1")
         checkEqual(updated.clickQuietPeriodMs, 0, "设置安静间隔下限 0")
-        checkEqual(updated.recordingsDirectory, ScreenPilotSettings.defaultRecordingsDirectory, "设置空录制目录回退默认")
+        checkEqual(updated.recordingsDirectory, SkydiveRESettings.defaultRecordingsDirectory, "设置空录制目录回退默认")
         check(updated.hasCompletedOnboarding, "设置完成引导标记")
         checkEqual(updated.audioInputDevice, "BuiltInMic", "设置写入语音输入设备并去空白")
         check(!updated.controlShiftPTTEnabled, "设置写入应用内 Ctrl+Shift 开关")
@@ -2826,7 +2827,7 @@ enum SelfTest {
         checkEqual(reloaded.settings.audioInputDevice, "BuiltInMic", "设置持久化语音输入设备")
         check(!reloaded.settings.controlShiftPTTEnabled, "设置持久化应用内 Ctrl+Shift 开关")
         let reset = reloaded.resetToDefaults()
-        checkEqual(reset, ScreenPilotSettings(), "重置设置回到默认")
+        checkEqual(reset, SkydiveRESettings(), "重置设置回到默认")
         // 缺失字段的旧 JSON 仍可解码
         let legacyPath = dir + "/legacy.json"
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -3017,13 +3018,13 @@ enum SelfTest {
 
 
         // MARK: 官方状态文案映射（离线纯逻辑）
-        checkEqual(ComposerStatusPresentation.idlePlaceholder, "对 ScreenPilot 说话", "输入态占位文案")
-        checkEqual(ComposerStatusPresentation.placeholder(rawStatus: "Ready", running: false, voiceBusy: false, voiceIsListening: false), "对 ScreenPilot 说话", "空闲占位为输入提示")
+        checkEqual(ComposerStatusPresentation.idlePlaceholder, "对 Skydive RE 说话", "输入态占位文案")
+        checkEqual(ComposerStatusPresentation.placeholder(rawStatus: "Ready", running: false, voiceBusy: false, voiceIsListening: false), "对 Skydive RE 说话", "空闲占位为输入提示")
         checkEqual(ComposerStatusPresentation.placeholder(rawStatus: "Ready", running: true, voiceBusy: false, voiceIsListening: false), "正在处理", "运行中显示正在处理")
         checkEqual(ComposerStatusPresentation.placeholder(rawStatus: "Execution", running: true, voiceBusy: false, voiceIsListening: false), "正在处理", "运行执行中显示正在处理")
-        checkEqual(ComposerStatusPresentation.placeholder(rawStatus: "Speak to ScreenPilot", running: false, voiceBusy: true, voiceIsListening: true), "正在聆听", "监听中显示正在聆听")
+        checkEqual(ComposerStatusPresentation.placeholder(rawStatus: "Speak to Skydive RE", running: false, voiceBusy: true, voiceIsListening: true), "正在聆听", "监听中显示正在聆听")
         checkEqual(ComposerStatusPresentation.placeholder(rawStatus: "Starting voice", running: false, voiceBusy: true, voiceIsListening: false), "正在连接…", "连接语音显示正在连接…")
-        checkEqual(ComposerStatusPresentation.placeholder(rawStatus: "ScreenPilot", running: true, voiceBusy: false, voiceIsListening: false), "ScreenPilot", "刚提交显示 ScreenPilot 主胶囊")
+        checkEqual(ComposerStatusPresentation.placeholder(rawStatus: "Skydive RE", running: true, voiceBusy: false, voiceIsListening: false), "Skydive RE", "刚提交显示 Skydive RE 主胶囊")
         checkEqual(ComposerStatusPresentation.primaryText(rawStatus: "Modeling a prop plane", running: true, voiceBusy: false, voiceIsListening: false), "Modeling a prop plane", "运行态可显示任务标题")
         check(!ComposerStatusPresentation.showsStatusStack(rawStatus: "Ready", running: false, voiceBusy: false, voiceIsListening: false), "空闲输入态不显示花朵/停止圆钮")
         check(!ComposerStatusPresentation.showsStatusStack(rawStatus: "Dropped", running: false, voiceBusy: false, voiceIsListening: false), "空闲拖放提示不切换到运行态外观")
@@ -3170,7 +3171,7 @@ enum SelfTest {
         checkEqual(ReasoningEffort.medium.next, .high, "推理档位循环 medium→high")
         checkEqual(ReasoningEffort.high.next, .default, "推理档位循环 high→default")
         checkEqual(ReasoningEffort.default.chineseShortName, "默认", "推理档位中文短名默认")
-        checkEqual(ScreenPilotSettings().reasoningEffort, .default, "设置默认推理档位 default")
+        checkEqual(SkydiveRESettings().reasoningEffort, .default, "设置默认推理档位 default")
         let settingsPath = phaseDir + "/settings.json"
         let tempSettingsStore = SettingsStore(path: settingsPath)
         checkEqual(tempSettingsStore.settings.reasoningEffort, .default, "临时 SettingsStore 默认推理档位")
@@ -3291,7 +3292,7 @@ enum SelfTest {
         checkEqual(AppMenuCatalog.staticTitle(for: .openNotes), "笔记…", "菜单中文文案：笔记")
         checkEqual(AppMenuCatalog.staticTitle(for: .openSettings), "设置…", "菜单中文文案：设置")
         checkEqual(AppMenuCatalog.staticTitle(for: .openPermissions), "权限引导…", "菜单中文文案：权限引导")
-        checkEqual(AppMenuCatalog.staticTitle(for: .quit), "退出 ScreenPilot", "菜单中文文案：退出")
+        checkEqual(AppMenuCatalog.staticTitle(for: .quit), "退出 Skydive RE", "菜单中文文案：退出")
 
         let dockSpecs = AppMenuCatalog.dockItems(state: idleMenuState)
         let dockCommands = dockSpecs.compactMap { $0.command }
@@ -3601,20 +3602,20 @@ enum SelfTest {
         check(prompt.contains("click") && prompt.contains("done"), "prompt 保留旧动作")
 
         // Settings 新增字段兼容与归一
-        let defaults = ScreenPilotSettings()
+        let defaults = SkydiveRESettings()
         check(defaults.notesContextEnabled, "设置默认开启笔记上下文注入")
         checkEqual(defaults.notesContextMaxChars, 4000, "设置默认笔记预算 4000")
         check(defaults.notesContextIncludeRecent, "设置默认包含最近笔记")
         checkEqual(defaults.notesDirectory, "", "设置默认笔记目录为空（使用默认路径）")
-        check(defaults.effectiveNotesDirectory.hasSuffix("/.local/share/screenpilot/notes"), "设置默认笔记目录解析到默认路径")
-        var clampedSettings = ScreenPilotSettings(notesDirectory: "  ~/tmp/notes  ", notesContextMaxChars: 999999)
+        check(defaults.effectiveNotesDirectory.hasSuffix("/.local/share/skydive-re/notes"), "设置默认笔记目录解析到默认路径")
+        var clampedSettings = SkydiveRESettings(notesDirectory: "  ~/tmp/notes  ", notesContextMaxChars: 999999)
         clampedSettings.normalize()
         checkEqual(clampedSettings.notesDirectory, "~/tmp/notes", "设置笔记目录去空白")
         checkEqual(clampedSettings.notesContextMaxChars, 20000, "设置笔记预算上限 20000")
         clampedSettings.notesContextMaxChars = -5
         clampedSettings.normalize()
         checkEqual(clampedSettings.notesContextMaxChars, 0, "设置笔记预算下限 0（禁用）")
-        let legacySettings = try? JSONDecoder().decode(ScreenPilotSettings.self, from: Data(#"{"customInstructions":"旧"}"#.utf8))
+        let legacySettings = try? JSONDecoder().decode(SkydiveRESettings.self, from: Data(#"{"customInstructions":"旧"}"#.utf8))
         check(legacySettings?.notesContextEnabled == true, "旧 settings 缺字段默认开启笔记注入")
         checkEqual(legacySettings?.notesContextMaxChars, 4000, "旧 settings 缺字段默认预算 4000")
 
@@ -3868,7 +3869,7 @@ enum SelfTest {
         let task = ws.addTask(TaskRecord(task: "笔记动作任务", status: "running", maxSteps: 3))
         let handler = WorkspaceNotesActionHandler(workspace: ws, taskID: task.id)
         let mapper = CoordinateMapper(imageWidth: 100, imageHeight: 100, screenBounds: CGRect(x: 0, y: 0, width: 100, height: 100))
-        let config = InputExecutionConfig(settings: ScreenPilotSettings())
+        let config = InputExecutionConfig(settings: SkydiveRESettings())
         let dryExec = InputExecutor(dryRun: true, safetyGate: SafetyGate(), mapper: mapper, confirmationTimeout: 5, config: config, notesHandler: handler)
         let dryRecord = dryExec.execute(.noteWrite(id: nil, title: "预演笔记", body: "内容"), index: 0, total: 1)
         if case .dryRun(let detail) = dryRecord.outcome {
@@ -4432,7 +4433,7 @@ enum SelfTest {
         check(hevcBitrate < h264Bitrate, "HEVC 码率低于 H.264")
 
         // 设置默认值与兼容
-        var settings = ScreenPilotSettings()
+        var settings = SkydiveRESettings()
         checkEqual(settings.recordingResolution, .p720, "设置默认录制分辨率 720p")
         checkEqual(settings.recordingCodec, .h264, "设置默认录制编码 h264")
         checkEqual(settings.recordingAudioMode, .none, "设置默认录制音频 none")
@@ -4509,7 +4510,7 @@ enum SelfTest {
             checkEqual(args.options["--fps"], "30", "CLI record --fps 解析")
             check(args.flags.contains("--separate-tracks"), "CLI record --separate-tracks flag")
             check(args.flags.contains("--dry-run"), "CLI record --dry-run flag")
-            let merged = try recordingSettings(from: args, base: ScreenPilotSettings())
+            let merged = try recordingSettings(from: args, base: SkydiveRESettings())
             check(merged.saveTaskRecordings, "CLI record 强制开启保存")
             checkEqual(merged.recordingResolution, .p1080, "CLI 合并分辨率")
             checkEqual(merged.recordingCodec, .hevc, "CLI 合并编码")
@@ -4527,32 +4528,32 @@ enum SelfTest {
         do {
             let inline = try parseCLI(["record", "--audio=system"])
             checkEqual(inline.options["--audio"], "system", "CLI record inline 选项解析")
-            let merged = try recordingSettings(from: inline, base: ScreenPilotSettings())
+            let merged = try recordingSettings(from: inline, base: SkydiveRESettings())
             checkEqual(merged.recordingAudioMode, .system, "CLI 合并 system 音频模式")
             check(!merged.includeMicrophoneInRecordings, "CLI system 模式旧麦克风开关 false")
         } catch {
             check(false, "CLI record inline 解析失败: \(error.localizedDescription)")
         }
         do {
-            _ = try recordingSettings(from: try parseCLI(["record", "--resolution", "4k"]), base: ScreenPilotSettings())
+            _ = try recordingSettings(from: try parseCLI(["record", "--resolution", "4k"]), base: SkydiveRESettings())
             check(false, "CLI 非法分辨率应抛错")
         } catch {
             check(true, "CLI 非法分辨率抛错")
         }
         do {
-            _ = try recordingSettings(from: try parseCLI(["record", "--codec", "av1"]), base: ScreenPilotSettings())
+            _ = try recordingSettings(from: try parseCLI(["record", "--codec", "av1"]), base: SkydiveRESettings())
             check(false, "CLI 非法编码应抛错")
         } catch {
             check(true, "CLI 非法编码抛错")
         }
         do {
-            _ = try recordingSettings(from: try parseCLI(["record", "--audio", "surround"]), base: ScreenPilotSettings())
+            _ = try recordingSettings(from: try parseCLI(["record", "--audio", "surround"]), base: SkydiveRESettings())
             check(false, "CLI 非法音频模式应抛错")
         } catch {
             check(true, "CLI 非法音频模式抛错")
         }
         do {
-            _ = try recordingSettings(from: try parseCLI(["record", "--mic-gain", "abc"]), base: ScreenPilotSettings())
+            _ = try recordingSettings(from: try parseCLI(["record", "--mic-gain", "abc"]), base: SkydiveRESettings())
             check(false, "CLI 非法增益应抛错")
         } catch {
             check(true, "CLI 非法增益抛错")
@@ -4564,7 +4565,7 @@ enum SelfTest {
             check(true, "CLI 未知选项抛错")
         }
         do {
-            let clamped = try recordingSettings(from: try parseCLI(["record", "--mic-gain", "9", "--system-gain", "-2", "--fps", "999"]), base: ScreenPilotSettings())
+            let clamped = try recordingSettings(from: try parseCLI(["record", "--mic-gain", "9", "--system-gain", "-2", "--fps", "999"]), base: SkydiveRESettings())
             checkEqual(clamped.recordingMicGain, 2.0, "CLI 过大增益钳制到 2")
             checkEqual(clamped.recordingSystemGain, 0.0, "CLI 负增益钳制到 0")
             checkEqual(clamped.recordFPS, 60, "CLI FPS 上限钳制 60")
@@ -4579,11 +4580,11 @@ enum SelfTest {
         recorder.stopNow()
         recorder.stopAfterTask(trailingSeconds: 0)
         check(!recorder.recording, "未录制时 stopNow/stopAfterTask 安全无副作用")
-        var disabled = ScreenPilotSettings()
+        var disabled = SkydiveRESettings()
         disabled.saveTaskRecordings = false
         check(recorder.start(settings: disabled) == nil, "关闭保存任务录制时 start 返回 nil")
         check(!recorder.recording, "start 被拒绝后未进入录制态")
-        var badDir = ScreenPilotSettings()
+        var badDir = SkydiveRESettings()
         badDir.saveTaskRecordings = true
         badDir.recordingsDirectory = "/dev/null/cannot-create-recording-dir"
         var logs: [String] = []
@@ -5231,15 +5232,15 @@ enum SelfTest {
         check(observer.events(since: 0).isEmpty, "AXChangeObserver 未启动时 stop 安全")
 
         // 设置默认/兼容/归一/持久化
-        let defaults = ScreenPilotSettings()
+        let defaults = SkydiveRESettings()
         check(defaults.accessibilityContextEnabled, "设置默认开启 AX 上下文注入")
         checkEqual(defaults.accessibilityContextMaxChars, 3000, "设置默认 AX 预算 3000")
         check(defaults.accessibilityObserverEnabled, "设置默认开启 AX 变化观察器")
-        let legacy = try? JSONDecoder().decode(ScreenPilotSettings.self, from: Data(#"{"customInstructions":"旧"}"#.utf8))
+        let legacy = try? JSONDecoder().decode(SkydiveRESettings.self, from: Data(#"{"customInstructions":"旧"}"#.utf8))
         check(legacy?.accessibilityContextEnabled == true, "旧 settings 缺 AX 字段默认开启上下文")
         checkEqual(legacy?.accessibilityContextMaxChars, 3000, "旧 settings 缺 AX 字段默认预算 3000")
         check(legacy?.accessibilityObserverEnabled == true, "旧 settings 缺 AX 字段默认开启观察器")
-        var clamped = ScreenPilotSettings(accessibilityContextMaxChars: 999999)
+        var clamped = SkydiveRESettings(accessibilityContextMaxChars: 999999)
         clamped.normalize()
         checkEqual(clamped.accessibilityContextMaxChars, 20000, "AX 预算上限 20000")
         clamped.accessibilityContextMaxChars = -5
@@ -5404,7 +5405,7 @@ enum SelfTest {
         if let data = try? JSONEncoder().encode(combo), let decoded = try? JSONDecoder().decode(KeyCombo.self, from: data) {
             checkEqual(decoded, combo, "KeyCombo Codable 往返")
         } else { check(false, "KeyCombo Codable 失败") }
-        var conflictSettings = ScreenPilotSettings(launcherShortcutKeyCode: UInt32(kVK_ANSI_K), launcherShortcutModifiers: UInt32(cmdKey), stopShortcutKeyCode: UInt32(kVK_ANSI_K), stopShortcutModifiers: UInt32(cmdKey))
+        var conflictSettings = SkydiveRESettings(launcherShortcutKeyCode: UInt32(kVK_ANSI_K), launcherShortcutModifiers: UInt32(cmdKey), stopShortcutKeyCode: UInt32(kVK_ANSI_K), stopShortcutModifiers: UInt32(cmdKey))
         conflictSettings.normalize()
         check(!KeyCombo(keyCode: conflictSettings.launcherShortcutKeyCode, modifiers: conflictSettings.launcherShortcutModifiers).conflicts(with: KeyCombo(keyCode: conflictSettings.stopShortcutKeyCode, modifiers: conflictSettings.stopShortcutModifiers)), "设置规范化处理快捷键冲突")
 
@@ -5419,7 +5420,7 @@ enum SelfTest {
         check(PhysicalInputPermission.guidance.contains("Input Monitoring"), "物理输入权限引导文案")
 
         // 检查点/崩溃恢复
-        let tmpDir = NSTemporaryDirectory() + "screenpilot-phase4-\(UUID().uuidString)"
+        let tmpDir = NSTemporaryDirectory() + "skydive-re-phase4-\(UUID().uuidString)"
         let cpPath = tmpDir + "/checkpoint.json"
         let store = TaskCheckpointStore(path: cpPath)
         check(store.load() == nil, "初始无检查点")
@@ -5923,6 +5924,55 @@ enum SelfTest {
             check(!finding.reason.isEmpty, "\(message) 含原因说明")
         default:
             check(false, "\(message) (got \(decision), expected \(severity) rule=\(rule))")
+        }
+    }
+
+    private static func testLegacyDataMigration() {
+        let fm = FileManager.default
+        let home = NSTemporaryDirectory() + "skydive-re-migration-" + UUID().uuidString
+        let oldConfig = home + "/.config/" + LegacyDataMigration.legacyDirectoryName
+        let newConfig = home + "/.config/" + LegacyDataMigration.currentDirectoryName
+        let oldData = home + "/.local/share/" + LegacyDataMigration.legacyDirectoryName
+        let newData = home + "/.local/share/" + LegacyDataMigration.currentDirectoryName
+        defer { try? fm.removeItem(atPath: home) }
+        do {
+            try fm.createDirectory(atPath: oldConfig, withIntermediateDirectories: true)
+            try fm.createDirectory(atPath: oldData + "/notes", withIntermediateDirectories: true)
+            try fm.createDirectory(atPath: oldData + "/ink", withIntermediateDirectories: true)
+            let oldSettings = #"{"customInstructions":"legacy-config","modelName":"legacy-model"}"#
+            try oldSettings.write(toFile: oldConfig + "/settings.json", atomically: true, encoding: .utf8)
+            try #"{"model":"legacy-json"}"#.write(toFile: oldConfig + "/config.json", atomically: true, encoding: .utf8)
+            try #"{"tasks":[],"notes":[]}"#.write(toFile: oldData + "/state.json", atomically: true, encoding: .utf8)
+            try #"{"version":1,"checkpoints":[]}"#.write(toFile: oldData + "/checkpoint.json", atomically: true, encoding: .utf8)
+            try "legacy note".write(toFile: oldData + "/notes/a.md", atomically: true, encoding: .utf8)
+            try "legacy ink".write(toFile: oldData + "/ink/session.json", atomically: true, encoding: .utf8)
+
+            LegacyDataMigration.migrateIfNeeded(home: home)
+
+            check(fm.fileExists(atPath: newConfig + "/settings.json"), "迁移：旧 settings.json 复制到新配置目录")
+            check(fm.fileExists(atPath: newConfig + "/config.json"), "迁移：旧 config.json 复制到新配置目录")
+            check(fm.fileExists(atPath: newData + "/state.json"), "迁移：旧 state.json 复制到新数据目录")
+            check(fm.fileExists(atPath: newData + "/checkpoint.json"), "迁移：旧 checkpoint.json 复制到新数据目录")
+            check(fm.fileExists(atPath: newData + "/notes/a.md"), "迁移：旧 notes 目录复制到新数据目录")
+            check(fm.fileExists(atPath: newData + "/ink/session.json"), "迁移：旧 ink 目录复制到新数据目录")
+            check(fm.fileExists(atPath: oldConfig + "/settings.json"), "迁移：不删除旧配置")
+            check(fm.fileExists(atPath: oldData + "/state.json"), "迁移：不删除旧数据")
+            checkEqual(SettingsStore(path: newConfig + "/settings.json").settings.customInstructions, "legacy-config", "迁移：新路径可读取旧设置内容")
+
+            // 已存在的新文件绝不覆盖；只补充缺失项。
+            try #"{"customInstructions":"new-config"}"#.write(toFile: newConfig + "/settings.json", atomically: true, encoding: .utf8)
+            try fm.createDirectory(atPath: newData + "/notes", withIntermediateDirectories: true)
+            try "new note".write(toFile: newData + "/notes/a.md", atomically: true, encoding: .utf8)
+            LegacyDataMigration.migrateIfNeeded(home: home)
+            checkEqual(SettingsStore(path: newConfig + "/settings.json").settings.customInstructions, "new-config", "迁移：不覆盖已存在的新设置")
+            checkEqual(try? String(contentsOfFile: newData + "/notes/a.md", encoding: .utf8), "new note", "迁移：不覆盖已存在的新笔记")
+
+            // 回退读取：新路径缺失时仍可读旧路径。
+            let fallback = LegacyDataMigration.readablePath(new: newConfig + "/missing.json", legacy: oldConfig + "/settings.json")
+            checkEqual(fallback, oldConfig + "/settings.json", "迁移：新路径缺失时回退读取旧路径")
+            checkEqual(LegacyDataMigration.readablePath(new: newConfig + "/settings.json", legacy: oldConfig + "/settings.json"), newConfig + "/settings.json", "迁移：新路径存在时优先新路径")
+        } catch {
+            check(false, "迁移测试初始化失败: \(error)")
         }
     }
 
@@ -6921,14 +6971,14 @@ enum SelfTest {
             check(voiceSayCLI.flags.contains("--check"), "CLI voice --say 可与 --check 同用")
             var invalidRateThrew = false
             do {
-                _ = try ScreenPilotMain.commandSpeech(try parseCLI(["speech", "--say", "x", "--rate", "9"]))
+                _ = try SkydiveREMain.commandSpeech(try parseCLI(["speech", "--say", "x", "--rate", "9"]))
             } catch {
                 invalidRateThrew = true
             }
             check(invalidRateThrew, "CLI speech 拒绝越界语速")
             var invalidPolicyThrew = false
             do {
-                _ = try ScreenPilotMain.commandSpeech(try parseCLI(["speech", "--say", "x", "--policy", "loud"]))
+                _ = try SkydiveREMain.commandSpeech(try parseCLI(["speech", "--say", "x", "--policy", "loud"]))
             } catch {
                 invalidPolicyThrew = true
             }
@@ -7199,7 +7249,7 @@ enum SelfTest {
         // 默认目录解析（只读常量，不创建目录）。
         let env = ProcessInfo.processInfo.environment["SKYDIVE_INK_DIR"] ?? ""
         if env.isEmpty {
-            check(InkLibrary.defaultDirectory.hasSuffix("/.local/share/screenpilot/ink"), "墨迹库默认目录")
+            check(InkLibrary.defaultDirectory.hasSuffix("/.local/share/skydive-re/ink"), "墨迹库默认目录")
         } else {
             checkEqual(InkLibrary.defaultDirectory, env, "SKYDIVE_INK_DIR 覆盖墨迹库目录")
         }
@@ -7517,8 +7567,8 @@ enum SelfTest {
         }
         checkEqual(veryOldStore.settings.annotationAutoFadeSeconds, 0, "自动淡出负数归一为 0")
         checkEqual(veryOldStore.settings.annotationAutoClearSeconds, 3600, "自动清除上限裁剪 3600")
-        checkEqual(ScreenPilotSettings().annotationAutoFadeSeconds, 0, "自动淡出默认关闭")
-        checkEqual(ScreenPilotSettings().annotationAutoClearSeconds, 0, "自动清除默认关闭")
+        checkEqual(SkydiveRESettings().annotationAutoFadeSeconds, 0, "自动淡出默认关闭")
+        checkEqual(SkydiveRESettings().annotationAutoClearSeconds, 0, "自动清除默认关闭")
 
         // 权限项构造复用 PermissionGuide（不调用任何预检/TCC API）。
         let synthetic = PermissionStatus(screenRecording: false, accessibility: true, postEvents: false, microphone: "未请求")

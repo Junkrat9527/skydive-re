@@ -1,6 +1,6 @@
 # 权限说明
 
-ScreenPilot 仅使用 macOS 公开 API 与标准 TCC 授权流程，不绕过、不伪造、不修改系统权限数据库。
+Skydive RE 仅使用 macOS 公开 API 与标准 TCC 授权流程，不绕过、不伪造、不修改系统权限数据库。
 
 ## 1. 权限一览
 
@@ -18,18 +18,18 @@ ScreenPilot 仅使用 macOS 公开 API 与标准 TCC 授权流程，不绕过、
 
 ### A. 运行 `.app`
 
-1. 构建或安装 `ScreenPilot.app`（例如放到 `/Applications`）。
-2. 首次使用相关功能时，按系统弹窗同意对应权限；或在 **系统设置 → 隐私与安全性** 中手动勾选 ScreenPilot。
+1. 构建或安装 `SkydiveRE.app`（例如放到 `/Applications`）。
+2. 首次使用相关功能时，按系统弹窗同意对应权限；或在 **系统设置 → 隐私与安全性** 中手动勾选 Skydive RE。
 3. 修改授权后建议重启应用。
 
 ### B. 从终端运行 CLI
 
-终端运行会继承终端进程的权限归属；若从终端直接运行 `screenpilot`，需要在系统设置中为终端授予对应权限，或优先使用 `.app`。
+终端运行会继承终端进程的权限归属；若从终端直接运行 `skydive-re`，需要在系统设置中为终端授予对应权限，或优先使用 `.app`。
 
 ### C. 只读预检
 
 ```bash
-screenpilot permissions
+skydive-re permissions
 ```
 
 该命令只检查当前状态并给出中文引导，不弹窗、不修改系统设置。

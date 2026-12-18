@@ -56,7 +56,7 @@ public enum PhysicalInputPermission {
     public static var guidance: String {
         isListeningAuthorized
             ? "Input Monitoring 已授权，可监听物理键鼠输入并自动暂停任务。"
-            : "未授权 Input Monitoring：请在 系统设置 → 隐私与安全性 → 输入监控 勾选 ScreenPilot 后重开，才能启用物理输入自动暂停。"
+            : "未授权 Input Monitoring：请在 系统设置 → 隐私与安全性 → 输入监控 勾选 Skydive RE 后重开，才能启用物理输入自动暂停。"
     }
 }
 
@@ -103,7 +103,7 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
     public var onPhysicalInput: ((String) -> Void)?
     public var onStateChange: ((String) -> Void)?
 
-    private let queue = DispatchQueue(label: "io.github.cleanroom.screenpilot.physical-input")
+    private let queue = DispatchQueue(label: "io.github.cleanroom.skydive-re.physical-input")
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var policy = PhysicalInputPausePolicy()

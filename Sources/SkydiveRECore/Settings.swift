@@ -206,9 +206,9 @@ public enum RecordingAudioMode: String, Codable, CaseIterable, Sendable {
 }
 
 /// 本地 UI 偏好设置（含设置窗口保存的模型配置；`modelAPIKey` 仅存本机 settings.json，权限收紧为 0600，绝不写入日志/仓库）。
-public struct ScreenPilotSettings: Codable, Equatable, Sendable {
+public struct SkydiveRESettings: Codable, Equatable, Sendable {
     public var customInstructions: String
-    /// 模型配置：空字符串表示沿用环境变量 / ~/.config/screenpilot/config.json / 默认值。
+    /// 模型配置：空字符串表示沿用环境变量 / ~/.config/skydive-re/config.json / 默认值。
     public var modelBaseURL: String
     public var modelName: String
     /// 设置窗口保存的 API Key（明文仅在本机设置文件中；界面不明文回显；空=沿用环境变量/config）。
@@ -328,7 +328,7 @@ public struct ScreenPilotSettings: Codable, Equatable, Sendable {
     public var autoSafetyReviewEnabled: Bool
     /// 安全复核严格程度：standard=高风险弹允许一次，strict=高风险也直接阻断；兼容旧配置缺字段默认 standard。
     public var safetyReviewStrictness: SafetyReviewStrictness
-    /// 笔记文件库目录；空字符串表示默认 `~/.local/share/screenpilot/notes/`。
+    /// 笔记文件库目录；空字符串表示默认 `~/.local/share/skydive-re/notes/`。
     public var notesDirectory: String
     /// 是否向模型注入笔记上下文（任务关联/全局选中/最近笔记）。
     public var notesContextEnabled: Bool
@@ -356,7 +356,7 @@ public struct ScreenPilotSettings: Codable, Equatable, Sendable {
         asrModel: String = "",
         asrAPIKey: String = "",
         asrLanguage: String = "zh-CN",
-        asrTimeoutSeconds: Double = ScreenPilotSettings.defaultASRTimeoutSeconds,
+        asrTimeoutSeconds: Double = SkydiveRESettings.defaultASRTimeoutSeconds,
         asrFallbackEnabled: Bool = true,
         asrSampleRate: Int = StreamingASRConfig.defaultSampleRate,
         asrFormat: String = StreamingASRConfig.defaultFormat,
@@ -375,7 +375,7 @@ public struct ScreenPilotSettings: Codable, Equatable, Sendable {
         notesAlwaysOnTop: Bool = false,
         saveTaskRecordings: Bool = false,
         includeMicrophoneInRecordings: Bool = false,
-        recordingsDirectory: String = ScreenPilotSettings.defaultRecordingsDirectory,
+        recordingsDirectory: String = SkydiveRESettings.defaultRecordingsDirectory,
         recordingRotationMinutes: Int = 10,
         recordingTrailingSeconds: Int = 2,
         useTouchID: Bool = false,
@@ -535,7 +535,7 @@ public struct ScreenPilotSettings: Codable, Equatable, Sendable {
     public static let supportsVirtualMouseInput = false
 
     public static var defaultRecordingsDirectory: String {
-        NSHomeDirectory() + "/Movies/ScreenPilot Recordings"
+        AppPaths.homeDirectory + "/Movies/Skydive RE Recordings"
     }
 
     public static let defaultASRTimeoutSeconds: Double = 15
@@ -547,14 +547,14 @@ public struct ScreenPilotSettings: Codable, Equatable, Sendable {
     /// 实际使用的笔记目录（空配置回退默认目录，支持 ~ 展开）。
     public var effectiveNotesDirectory: String {
         let trimmed = notesDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return ScreenPilotSettings.defaultNotesDirectory }
+        if trimmed.isEmpty { return SkydiveRESettings.defaultNotesDirectory }
         return (trimmed as NSString).expandingTildeInPath
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let legacyC = try decoder.container(keyedBy: LegacyCodingKeys.self)
-        let d = ScreenPilotSettings()
+        let d = SkydiveRESettings()
         customInstructions = try c.decodeIfPresent(String.self, forKey: .customInstructions) ?? d.customInstructions
         modelBaseURL = try c.decodeIfPresent(String.self, forKey: .modelBaseURL) ?? d.modelBaseURL
         modelName = try c.decodeIfPresent(String.self, forKey: .modelName) ?? d.modelName
@@ -696,9 +696,9 @@ public struct ScreenPilotSettings: Codable, Equatable, Sendable {
         modelMaxRetries = max(ModelConfigDraft.maxRetriesRange.lowerBound, min(ModelConfigDraft.maxRetriesRange.upperBound, modelMaxRetries))
         confirmationTimeoutSeconds = max(1, min(120, confirmationTimeoutSeconds))
         composerTopOffset = max(0, min(200, composerTopOffset))
-        clickQuietPeriodMs = max(ScreenPilotSettings.quietPeriodMsRange.lowerBound, min(ScreenPilotSettings.quietPeriodMsRange.upperBound, clickQuietPeriodMs))
-        pointerQuietPeriodMs = max(ScreenPilotSettings.quietPeriodMsRange.lowerBound, min(ScreenPilotSettings.quietPeriodMsRange.upperBound, pointerQuietPeriodMs))
-        keyboardQuietPeriodMs = max(ScreenPilotSettings.quietPeriodMsRange.lowerBound, min(ScreenPilotSettings.quietPeriodMsRange.upperBound, keyboardQuietPeriodMs))
+        clickQuietPeriodMs = max(SkydiveRESettings.quietPeriodMsRange.lowerBound, min(SkydiveRESettings.quietPeriodMsRange.upperBound, clickQuietPeriodMs))
+        pointerQuietPeriodMs = max(SkydiveRESettings.quietPeriodMsRange.lowerBound, min(SkydiveRESettings.quietPeriodMsRange.upperBound, pointerQuietPeriodMs))
+        keyboardQuietPeriodMs = max(SkydiveRESettings.quietPeriodMsRange.lowerBound, min(SkydiveRESettings.quietPeriodMsRange.upperBound, keyboardQuietPeriodMs))
         recordingRotationMinutes = max(1, min(240, recordingRotationMinutes))
         recordingTrailingSeconds = max(0, min(30, recordingTrailingSeconds))
         recordFPS = max(1, min(60, recordFPS))
@@ -710,7 +710,7 @@ public struct ScreenPilotSettings: Codable, Equatable, Sendable {
         // 旧字段与新 audioMode 保持同步（兼容旧读取方与旧 JSON 迁移）。
         includeMicrophoneInRecordings = recordingAudioMode.includesMicrophone
         if !textEventDelayMs.isFinite { textEventDelayMs = 0.25 }
-        textEventDelayMs = max(ScreenPilotSettings.textEventDelayMsRange.lowerBound, min(ScreenPilotSettings.textEventDelayMsRange.upperBound, textEventDelayMs))
+        textEventDelayMs = max(SkydiveRESettings.textEventDelayMsRange.lowerBound, min(SkydiveRESettings.textEventDelayMsRange.upperBound, textEventDelayMs))
         // 旧实验字段已不再有 UI/行为；旧配置里的 true 归一为 false。
         virtualMouseInput = false
         remoteQuality = max(0.1, min(1.0, remoteQuality))
@@ -732,7 +732,7 @@ public struct ScreenPilotSettings: Codable, Equatable, Sendable {
             stopShortcutModifiers = KeyCombo.defaultStop.modifiers
         }
         if recordingsDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            recordingsDirectory = ScreenPilotSettings.defaultRecordingsDirectory
+            recordingsDirectory = SkydiveRESettings.defaultRecordingsDirectory
         }
         notesDirectory = notesDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
         notesContextMaxChars = max(0, min(20000, notesContextMaxChars))
@@ -750,7 +750,7 @@ public struct ScreenPilotSettings: Codable, Equatable, Sendable {
         asrAPIKey = asrAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
         asrLanguage = asrLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
         if asrLanguage.isEmpty { asrLanguage = "zh-CN" }
-        if !asrTimeoutSeconds.isFinite { asrTimeoutSeconds = ScreenPilotSettings.defaultASRTimeoutSeconds }
+        if !asrTimeoutSeconds.isFinite { asrTimeoutSeconds = SkydiveRESettings.defaultASRTimeoutSeconds }
         asrTimeoutSeconds = max(ASRConfigDraft.timeoutRange.lowerBound, min(ASRConfigDraft.timeoutRange.upperBound, asrTimeoutSeconds))
         asrSampleRate = max(8000, min(48000, asrSampleRate))
         asrFormat = asrFormat.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -761,33 +761,44 @@ public struct ScreenPilotSettings: Codable, Equatable, Sendable {
 
 public final class SettingsStore {
     public let path: String
-    private let queue = DispatchQueue(label: "io.github.cleanroom.screenpilot.settings")
-    private var cached: ScreenPilotSettings
+    private let queue = DispatchQueue(label: "io.github.cleanroom.skydive-re.settings")
+    private var cached: SkydiveRESettings
 
     public init(path: String? = nil) {
-        let resolved = path
-            ?? ProcessInfo.processInfo.environment["SKYDIVE_SETTINGS"]
-            ?? (NSHomeDirectory() + "/.config/screenpilot/settings.json")
+        let env = ProcessInfo.processInfo.environment
+        let usingDefaultPath = path == nil && env["SKYDIVE_SETTINGS"] == nil
+        if usingDefaultPath {
+            LegacyDataMigration.migrateIfNeeded()
+        }
+        var resolved = path
+            ?? env["SKYDIVE_SETTINGS"]
+            ?? (AppPaths.homeDirectory + "/.config/skydive-re/settings.json")
+        if usingDefaultPath {
+            resolved = LegacyDataMigration.readablePath(
+                new: resolved,
+                legacy: LegacyDataMigration.legacyConfigPath("settings.json")
+            )
+        }
         self.path = resolved
         self.cached = SettingsStore.read(from: resolved)
     }
 
-    public static func read(from path: String) -> ScreenPilotSettings {
+    public static func read(from path: String) -> SkydiveRESettings {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-              let decoded = try? JSONDecoder().decode(ScreenPilotSettings.self, from: data) else {
-            return ScreenPilotSettings()
+              let decoded = try? JSONDecoder().decode(SkydiveRESettings.self, from: data) else {
+            return SkydiveRESettings()
         }
         var settings = decoded
         settings.normalize()
         return settings
     }
 
-    public var settings: ScreenPilotSettings {
+    public var settings: SkydiveRESettings {
         queue.sync { cached }
     }
 
     @discardableResult
-    public func update(_ mutate: (inout ScreenPilotSettings) -> Void) -> ScreenPilotSettings {
+    public func update(_ mutate: (inout SkydiveRESettings) -> Void) -> SkydiveRESettings {
         queue.sync {
             var next = cached
             mutate(&next)
@@ -798,7 +809,7 @@ public final class SettingsStore {
         }
     }
 
-    public func save(_ settings: ScreenPilotSettings) {
+    public func save(_ settings: SkydiveRESettings) {
         queue.sync {
             var next = settings
             next.normalize()
@@ -807,13 +818,13 @@ public final class SettingsStore {
         }
     }
 
-    public func resetToDefaults() -> ScreenPilotSettings {
-        let defaults = ScreenPilotSettings()
+    public func resetToDefaults() -> SkydiveRESettings {
+        let defaults = SkydiveRESettings()
         save(defaults)
         return defaults
     }
 
-    private func persist(_ settings: ScreenPilotSettings) {
+    private func persist(_ settings: SkydiveRESettings) {
         let url = URL(fileURLWithPath: path)
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)

@@ -33,14 +33,14 @@ public final class AnnotationOverlayController: @unchecked Sendable, AnnotationA
     private var autoClearTimer: Timer?
     private var autoFadeTimer: Timer?
     private var fadeTimer: Timer?
-    private let stateQueue = DispatchQueue(label: "io.github.cleanroom.screenpilot.annotation")
+    private let stateQueue = DispatchQueue(label: "io.github.cleanroom.skydive-re.annotation")
 
     /// 可注入：显示器列表、选中显示器与设置读取（默认走公开 CG 枚举/设置文件）。
     public var displayProvider: () -> [DisplayInfo] = { ScreenCaptureService.onlineDisplays() }
     public var selectedDisplayIDProvider: () -> CGDirectDisplayID? = {
         ScreenCaptureService.resolveDisplay()?.displayID ?? ScreenCaptureService.mainDisplayID()
     }
-    public var settingsProvider: () -> ScreenPilotSettings = { SettingsStore().settings }
+    public var settingsProvider: () -> SkydiveRESettings = { SettingsStore().settings }
 
     private init() {}
 

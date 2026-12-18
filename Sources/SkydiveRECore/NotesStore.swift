@@ -19,12 +19,12 @@ public enum NotesStoreError: Error, LocalizedError, Equatable {
 }
 
 /// 笔记文件库（Notes VFS）：每个笔记一个可读 Markdown 文件（YAML 风格 front matter + 正文）。
-/// - 默认目录 `~/.local/share/screenpilot/notes/`，可配置；
+/// - 默认目录 `~/.local/share/skydive-re/notes/`，可配置；
 /// - 文件名清洗 + 路径越界防护 + 重名去重 + 原子写；
 /// - 元数据：id/title/created/updated/task/context，正文保持纯 Markdown。
 public final class NotesFileStore {
     public let directory: String
-    private let queue = DispatchQueue(label: "io.github.cleanroom.screenpilot.notes")
+    private let queue = DispatchQueue(label: "io.github.cleanroom.skydive-re.notes")
 
     public init(directory: String) {
         let expanded = (directory as NSString).expandingTildeInPath
@@ -32,7 +32,7 @@ public final class NotesFileStore {
     }
 
     public static func defaultDirectory() -> String {
-        NSHomeDirectory() + "/.local/share/screenpilot/notes"
+        AppPaths.homeDirectory + "/.local/share/skydive-re/notes"
     }
 
     public func ensureDirectory() throws {

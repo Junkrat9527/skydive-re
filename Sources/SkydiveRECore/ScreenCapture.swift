@@ -74,7 +74,7 @@ public struct DisplaySelectionRequest: Equatable, Sendable {
     }
 
     /// 从本地设置构造（不改写用户配置；缺字段用默认值）。
-    public static func fromSettings(_ settings: ScreenPilotSettings = SettingsStore().settings) -> DisplaySelectionRequest {
+    public static func fromSettings(_ settings: SkydiveRESettings = SettingsStore().settings) -> DisplaySelectionRequest {
         DisplaySelectionRequest(
             mode: settings.displaySelectionMode,
             displayUUID: settings.displayUUID,
@@ -402,7 +402,7 @@ public enum CaptureError: Error, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .permissionDenied:
-            return "未获得屏幕录制权限。请在 系统设置 → 隐私与安全性 → 屏幕录制 中勾选本应用/ScreenPilot.app（或终端），然后重新运行。"
+            return "未获得屏幕录制权限。请在 系统设置 → 隐私与安全性 → 屏幕录制 中勾选本应用/SkydiveRE.app（或终端），然后重新运行。"
         case .noDisplay:
             return "没有找到可采集的显示器"
         case .shareableContentFailed(let detail):

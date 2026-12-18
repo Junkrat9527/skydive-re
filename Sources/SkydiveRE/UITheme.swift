@@ -3,7 +3,7 @@ import AppKit
 import QuartzCore
 
 enum UITheme {
-    /// ScreenPilot 紧凑输入胶囊尺寸（顶部居中、圆角全胶囊）。
+    /// Skydive RE 紧凑输入胶囊尺寸（顶部居中、圆角全胶囊）。
     static let composerSize = NSSize(width: 292, height: 56)
 
     /// 底栏语音标签：用户语言，不在 UI 上铺采样率/端口等技术细节（完整信息放 tooltip/设置/日志）。

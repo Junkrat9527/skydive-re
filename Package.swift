@@ -2,13 +2,13 @@
 import PackageDescription
 
 let package = Package(
-    name: "ScreenPilot",
+    name: "SkydiveRE",
     platforms: [
         .macOS(.v14)
     ],
     products: [
-        .library(name: "ScreenPilotCore", targets: ["ScreenPilotCore"]),
-        .executable(name: "screenpilot", targets: ["screenpilot"])
+        .library(name: "SkydiveRECore", targets: ["SkydiveRECore"]),
+        .executable(name: "skydive-re", targets: ["SkydiveRE"])
     ],
     targets: [
         .target(
@@ -20,9 +20,9 @@ let package = Package(
             ]
         ),
         .target(
-            name: "ScreenPilotCore",
+            name: "SkydiveRECore",
             dependencies: ["VoiceExceptionGuard"],
-            path: "Sources/ScreenPilotCore",
+            path: "Sources/SkydiveRECore",
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("ApplicationServices"),
@@ -37,9 +37,9 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "screenpilot",
-            dependencies: ["ScreenPilotCore"],
-            path: "Sources/screenpilot"
+            name: "SkydiveRE",
+            dependencies: ["SkydiveRECore"],
+            path: "Sources/SkydiveRE"
         )
     ]
 )

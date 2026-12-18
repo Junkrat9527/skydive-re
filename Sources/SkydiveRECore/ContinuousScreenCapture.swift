@@ -488,7 +488,7 @@ public actor ContinuousScreenCapture: ScreenFrameSource {
 
         generation &+= 1
         let gen = generation
-        let queue = DispatchQueue(label: "io.github.cleanroom.screenpilot.continuous.\(gen)")
+        let queue = DispatchQueue(label: "io.github.cleanroom.skydive-re.continuous.\(gen)")
         let proxy = StreamOutputProxy(queue: queue)
         proxy.onSample = { [weak self] sampleBuffer in
             guard let self else { return }

@@ -16,7 +16,7 @@ public enum VoiceTransport: Equatable, Sendable {
 
     public static func defaultTransport(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        settings: ScreenPilotSettings? = nil
+        settings: SkydiveRESettings? = nil
     ) -> VoiceTransport {
         let effective = ASRConfigLoader.load(environment: environment, settings: settings)
         switch effective.mode {
@@ -34,7 +34,7 @@ public enum VoiceTransport: Equatable, Sendable {
     /// 流式模式下的不可达回退配置（整段 HTTP ASR）；SKYDIVE_ASR_FALLBACK=off 或在设置中关闭回退时为 nil。
     public static func fallbackBatchConfig(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        settings: ScreenPilotSettings? = nil
+        settings: SkydiveRESettings? = nil
     ) -> ASRConfig? {
         ASRConfigLoader.load(environment: environment, settings: settings).fallbackBatch
     }
@@ -97,7 +97,7 @@ public enum VoiceReadiness: Equatable, Sendable {
         case .needsMicPermission:
             return "点击语音按钮后将请求麦克风权限"
         case .micDenied:
-            return "麦克风未授权，已降级为文字输入。请到 系统设置 → 隐私与安全性 → 麦克风 授权 ScreenPilot/终端。"
+            return "麦克风未授权，已降级为文字输入。请到 系统设置 → 隐私与安全性 → 麦克风 授权 Skydive RE/终端。"
         case .configInvalid(let detail):
             return "ASR 配置无效（\(detail)），已降级为文字输入。请在 设置 → 语音识别（ASR） 检查地址与模型名称。"
         case .unavailable(let detail):
@@ -534,7 +534,7 @@ public final class VoiceInputController: @unchecked Sendable {
     public let transport: VoiceTransport
     private let fallbackConfig: ASRConfig?
     private let environment: [String: String]
-    private let queue = DispatchQueue(label: "io.github.cleanroom.screenpilot.voice")
+    private let queue = DispatchQueue(label: "io.github.cleanroom.skydive-re.voice")
     private var captureSession: AVCaptureSession?
     private var captureOutput: AVCaptureAudioDataOutput?
     private var captureDelegate: AudioCaptureDelegate?
@@ -591,7 +591,7 @@ public final class VoiceInputController: @unchecked Sendable {
         transport: VoiceTransport? = nil,
         fallback: ASRConfig? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        settings: ScreenPilotSettings? = nil,
+        settings: SkydiveRESettings? = nil,
         systemSpeechTranscriber: (@Sendable (Data, String) async throws -> String)? = nil
     ) {
         let resolved = transport ?? VoiceTransport.defaultTransport(environment: environment, settings: settings)
@@ -647,7 +647,7 @@ public final class VoiceInputController: @unchecked Sendable {
                         if granted {
                             self.beginCapture(maxDuration: maxDuration)
                         } else {
-                            self.emitError("麦克风未授权，已降级为文字输入。请到 系统设置 → 隐私与安全性 → 麦克风 授权 ScreenPilot/终端。")
+                            self.emitError("麦克风未授权，已降级为文字输入。请到 系统设置 → 隐私与安全性 → 麦克风 授权 Skydive RE/终端。")
                             self.emitState(.unavailable)
                         }
                     }
@@ -655,7 +655,7 @@ public final class VoiceInputController: @unchecked Sendable {
             case .authorized:
                 self.beginCapture(maxDuration: maxDuration)
             case .denied, .restricted:
-                self.emitError("麦克风未授权，已降级为文字输入。请到 系统设置 → 隐私与安全性 → 麦克风 授权 ScreenPilot/终端。")
+                self.emitError("麦克风未授权，已降级为文字输入。请到 系统设置 → 隐私与安全性 → 麦克风 授权 Skydive RE/终端。")
                 self.emitState(.unavailable)
             @unknown default:
                 self.emitError("麦克风权限状态未知，已降级为文字输入。")
@@ -683,7 +683,7 @@ public final class VoiceInputController: @unchecked Sendable {
         let proceed: (Bool) -> Void = { [weak self] speechGranted in
             guard let self else { return }
             if !speechGranted {
-                self.emitError("macOS 系统语音识别未授权：请到 系统设置 → 隐私与安全性 → 语音识别 勾选 ScreenPilot/终端后重试，或在 设置 → 语音识别（ASR） 改用其他模式。")
+                self.emitError("macOS 系统语音识别未授权：请到 系统设置 → 隐私与安全性 → 语音识别 勾选 Skydive RE/终端后重试，或在 设置 → 语音识别（ASR） 改用其他模式。")
                 self.emitState(.unavailable)
                 return
             }
@@ -705,13 +705,13 @@ public final class VoiceInputController: @unchecked Sendable {
                         if granted {
                             self.beginSystemSpeech(language: language, maxDuration: maxDuration)
                         } else {
-                            self.emitError("麦克风未授权，已降级为文字输入。请到 系统设置 → 隐私与安全性 → 麦克风 授权 ScreenPilot/终端。")
+                            self.emitError("麦克风未授权，已降级为文字输入。请到 系统设置 → 隐私与安全性 → 麦克风 授权 Skydive RE/终端。")
                             self.emitState(.unavailable)
                         }
                     }
                 }
             case .denied, .restricted:
-                self.emitError("麦克风未授权，已降级为文字输入。请到 系统设置 → 隐私与安全性 → 麦克风 授权 ScreenPilot/终端。")
+                self.emitError("麦克风未授权，已降级为文字输入。请到 系统设置 → 隐私与安全性 → 麦克风 授权 Skydive RE/终端。")
                 self.emitState(.unavailable)
             @unknown default:
                 self.emitError("麦克风权限状态未知，已降级为文字输入。")
@@ -852,7 +852,7 @@ public final class VoiceInputController: @unchecked Sendable {
             guard let self else { return }
             self.queue.async { self.receivePCM(pcm) }
         }
-        output.setSampleBufferDelegate(delegate, queue: DispatchQueue(label: "io.github.cleanroom.screenpilot.voice.capture"))
+        output.setSampleBufferDelegate(delegate, queue: DispatchQueue(label: "io.github.cleanroom.skydive-re.voice.capture"))
         guard newSession.canAddOutput(output) else {
             newSession.commitConfiguration()
             emitError("音频输入设备不可用（无法添加采集输出），已降级为文字输入。")

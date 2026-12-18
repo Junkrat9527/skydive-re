@@ -281,7 +281,7 @@ public struct TaskCheckpoint: Codable, Equatable, Sendable {
 /// 断点存储：所有任务检查点保存在一个 JSON 文件（原子写）；兼容旧版单 checkpoint JSON 与损坏文件回退。
 public final class TaskCheckpointStore {
     public let path: String
-    private let queue = DispatchQueue(label: "io.github.cleanroom.screenpilot.checkpoint")
+    private let queue = DispatchQueue(label: "io.github.cleanroom.skydive-re.checkpoint")
     private static let maxCheckpoints = 200
 
     private struct CheckpointFile: Codable {
@@ -290,14 +290,20 @@ public final class TaskCheckpointStore {
     }
 
     public init(path: String? = nil) {
+        let env = ProcessInfo.processInfo.environment
         if let path {
             self.path = path
-        } else if let envPath = ProcessInfo.processInfo.environment["SKYDIVE_CHECKPOINT"], !envPath.isEmpty {
+        } else if let envPath = env["SKYDIVE_CHECKPOINT"], !envPath.isEmpty {
             self.path = envPath
-        } else if let workspace = ProcessInfo.processInfo.environment["SKYDIVE_WORKSPACE"], !workspace.isEmpty {
+        } else if let workspace = env["SKYDIVE_WORKSPACE"], !workspace.isEmpty {
             self.path = (workspace as NSString).deletingLastPathComponent + "/checkpoint.json"
         } else {
-            self.path = NSHomeDirectory() + "/.local/share/screenpilot/checkpoint.json"
+            LegacyDataMigration.migrateIfNeeded()
+            let defaultPath = AppPaths.homeDirectory + "/.local/share/skydive-re/checkpoint.json"
+            self.path = LegacyDataMigration.readablePath(
+                new: defaultPath,
+                legacy: LegacyDataMigration.legacyDataPath("checkpoint.json")
+            )
         }
     }
 

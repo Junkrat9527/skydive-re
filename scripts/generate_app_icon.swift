@@ -212,7 +212,7 @@ func writePNG(_ image: CGImage, to url: URL) {
     }
 }
 
-let iconsetURL = fm.temporaryDirectory.appendingPathComponent("ScreenPilot-\(UUID().uuidString).iconset")
+let iconsetURL = fm.temporaryDirectory.appendingPathComponent("Skydive RE-\(UUID().uuidString).iconset")
 try fm.createDirectory(at: iconsetURL, withIntermediateDirectories: true)
 defer { try? fm.removeItem(at: iconsetURL) }
 

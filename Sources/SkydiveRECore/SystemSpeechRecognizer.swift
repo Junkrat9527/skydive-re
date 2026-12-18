@@ -12,7 +12,7 @@ public enum SystemSpeechError: Error, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .unauthorized:
-            return "macOS 系统语音识别未授权：请到 系统设置 → 隐私与安全性 → 语音识别 勾选 ScreenPilot/终端后重试，或在 设置 → 语音识别（ASR） 改用其他模式。"
+            return "macOS 系统语音识别未授权：请到 系统设置 → 隐私与安全性 → 语音识别 勾选 Skydive RE/终端后重试，或在 设置 → 语音识别（ASR） 改用其他模式。"
         case .unavailable(let detail):
             return "macOS 系统语音识别不可用：\(detail)。请检查系统语言/地区设置，或在 设置 → 语音识别（ASR） 改用 OpenAI 兼容或流式 ASR。"
         case .emptyAudio:
@@ -74,7 +74,7 @@ public enum SystemSpeechRecognizer {
         }
         let wav = WAVBuilder.wav(pcm16kMono: pcm16kMono)
         let tempURL = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("screenpilot-speech-\(UUID().uuidString).wav")
+            .appendingPathComponent("skydive-re-speech-\(UUID().uuidString).wav")
         do {
             try wav.write(to: tempURL, options: .atomic)
         } catch {

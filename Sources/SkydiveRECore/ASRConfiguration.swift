@@ -65,7 +65,7 @@ public enum ASRConfigValidationError: Error, LocalizedError, Equatable {
     }
 }
 
-/// 设置窗口“语音识别（ASR）”表单草稿：负责校验与写入 ScreenPilotSettings。
+/// 设置窗口“语音识别（ASR）”表单草稿：负责校验与写入 SkydiveRESettings。
 public struct ASRConfigDraft: Equatable, Sendable {
     public static let timeoutRange: ClosedRange<Double> = 1...600
 
@@ -214,7 +214,7 @@ public struct ASRConfigDraft: Equatable, Sendable {
     public var apiKeyWarning: String? { nil }
 }
 
-public extension ScreenPilotSettings {
+public extension SkydiveRESettings {
     mutating func applyASRConfig(_ draft: ASRConfigDraft) {
         let cleaned = (try? draft.validated()) ?? draft
         asrMode = cleaned.mode
@@ -264,7 +264,7 @@ public struct EffectiveASRConfiguration: Equatable, Sendable {
 public enum ASRConfigLoader {
     public static func load(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        settings: ScreenPilotSettings? = nil
+        settings: SkydiveRESettings? = nil
     ) -> EffectiveASRConfiguration {
         let envBase = clean(environment["SKYDIVE_ASR_BASE"])
         let envWS = clean(environment["SKYDIVE_ASR_WS"])
@@ -285,10 +285,10 @@ public enum ASRConfigLoader {
         let key = clean(settings?.asrAPIKey) ?? envKey
         let language = clean(settings?.asrLanguage) ?? envLanguage ?? "zh-CN"
         let timeout: Double = {
-            if let settings, settings.asrTimeoutSeconds != ScreenPilotSettings.defaultASRTimeoutSeconds, settings.asrTimeoutSeconds.isFinite {
+            if let settings, settings.asrTimeoutSeconds != SkydiveRESettings.defaultASRTimeoutSeconds, settings.asrTimeoutSeconds.isFinite {
                 return settings.asrTimeoutSeconds
             }
-            return envTimeout ?? ScreenPilotSettings.defaultASRTimeoutSeconds
+            return envTimeout ?? SkydiveRESettings.defaultASRTimeoutSeconds
         }()
         let fallbackEnabled: Bool = {
             let raw = clean(environment["SKYDIVE_ASR_FALLBACK"])?.lowercased()
@@ -333,7 +333,7 @@ public enum ASRConfigLoader {
 
     private static func resolveMode(
         environment: [String: String],
-        settings: ScreenPilotSettings?,
+        settings: SkydiveRESettings?,
         envBase: String?,
         envWS: String?
     ) -> ASRMode {

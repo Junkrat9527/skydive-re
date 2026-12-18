@@ -72,9 +72,9 @@ public enum PermissionGuide {
     public static let microphoneURLString = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
     public static let inputMonitoringURLString = "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
 
-    public static let fullDiskAccessNote = "完全磁盘访问权限（Full Disk Access）为可选项，仅当任务需要读取桌面、文稿、下载、邮件或其他应用数据时才需要。macOS 没有公开 API 查询或请求完全磁盘访问权限，因此 ScreenPilot 无法检测该权限，也不会伪造状态——请在系统设置中手动为 ScreenPilot.app 开启。"
+    public static let fullDiskAccessNote = "完全磁盘访问权限（Full Disk Access）为可选项，仅当任务需要读取桌面、文稿、下载、邮件或其他应用数据时才需要。macOS 没有公开 API 查询或请求完全磁盘访问权限，因此 Skydive RE 无法检测该权限，也不会伪造状态——请在系统设置中手动为 SkydiveRE.app 开启。"
 
-    public static let cliFullDiskAccessNote = "完全磁盘访问权限（Full Disk Access，可选）：仅任务需要读取桌面/文稿/下载/邮件等受保护文件夹时需要。macOS 没有公开查询/请求 API，本程序不伪造状态，请在 系统设置 → 隐私与安全性 → 完全磁盘访问权限 手动开启 ScreenPilot.app。"
+    public static let cliFullDiskAccessNote = "完全磁盘访问权限（Full Disk Access，可选）：仅任务需要读取桌面/文稿/下载/邮件等受保护文件夹时需要。macOS 没有公开查询/请求 API，本程序不伪造状态，请在 系统设置 → 隐私与安全性 → 完全磁盘访问权限 手动开启 SkydiveRE.app。"
 
     public static let shortcutGuideText = "按住 Ctrl + Shift 说话，松开后发送任务\n停止快捷键：停止当前任务\n连按两次 Escape：紧急停止\nTTS 语音回复可选（默认仅关键回复 / 总是 / 关闭）\n实时动作在本地 SafetyGate 检查后直接执行。本地 Guardian 安全复核（不调用 OpenAI 服务）会阻断明显破坏性动作，或对高风险动作仅确认一次；普通动作不逐次确认。"
 
@@ -108,7 +108,7 @@ public enum PermissionGuide {
             PermissionGuideItem(
                 kind: .screenRecording,
                 title: "允许屏幕录制以查看屏幕",
-                detail: "ScreenPilot 需要查看你的屏幕来帮助你使用 Mac。",
+                detail: "Skydive RE 需要查看你的屏幕来帮助你使用 Mac。",
                 statusText: status.screenRecording ? "已允许" : "未允许",
                 granted: status.screenRecording,
                 actionTitle: "打开系统设置",
@@ -118,7 +118,7 @@ public enum PermissionGuide {
             PermissionGuideItem(
                 kind: .accessibility,
                 title: "允许辅助功能以控制 Mac",
-                detail: "同意后允许 ScreenPilot 使用公开的辅助功能 API 进行控件树查询、AX 操作、点击、输入和窗口聚焦。密码/安全输入框内容会被脱敏，绝不返回。",
+                detail: "同意后允许 Skydive RE 使用公开的辅助功能 API 进行控件树查询、AX 操作、点击、输入和窗口聚焦。密码/安全输入框内容会被脱敏，绝不返回。",
                 statusText: status.accessibility ? "已允许" : "未允许",
                 granted: status.accessibility,
                 actionTitle: "打开系统设置",
@@ -128,7 +128,7 @@ public enum PermissionGuide {
             PermissionGuideItem(
                 kind: .microphone,
                 title: "麦克风访问",
-                detail: "ScreenPilot 使用麦克风，让你可以通过语音控制 Mac。",
+                detail: "Skydive RE 使用麦克风，让你可以通过语音控制 Mac。",
                 statusText: micStatus,
                 granted: micGranted,
                 actionTitle: "允许麦克风访问",
@@ -138,7 +138,7 @@ public enum PermissionGuide {
             PermissionGuideItem(
                 kind: .inputMonitoring,
                 title: "允许输入监控以使用 Ctrl + Shift 和物理输入暂停",
-                detail: "让 ScreenPilot 在后台接收 Ctrl + Shift 按键事件，并在检测到物理键盘、鼠标和滚轮输入时暂停运行中的任务。",
+                detail: "让 Skydive RE 在后台接收 Ctrl + Shift 按键事件，并在检测到物理键盘、鼠标和滚轮输入时暂停运行中的任务。",
                 statusText: inputMonitoringAuthorized ? "已允许" : "未允许",
                 granted: inputMonitoringAuthorized,
                 actionTitle: "请求输入监控",
@@ -243,7 +243,7 @@ public enum PermissionService {
           - 辅助功能/事件注入只在真实执行（非 --dry-run）动作时需要；--dry-run 不需要。
           - 麦克风仅语音输入需要；语音识别可在 设置 → 语音识别（ASR） 选择关闭/系统语音/整段 HTTP/流式 WS。仅选择“macOS 系统语音识别”并使用语音时才会请求语音识别权限；未配置或不可用会自动降级为手输文字。
           - 语音不可用时自动降级为手输文字，不影响其他功能。
-          - 完全磁盘访问权限（可选）：如任务需读取桌面/文稿/下载/邮件等受保护目录，请在 系统设置 → 隐私与安全性 → 完全磁盘访问权限 手动勾选 ScreenPilot.app；深链 \(PermissionGuide.fullDiskAccessURLString)。本程序不尝试绕过 TCC。
+          - 完全磁盘访问权限（可选）：如任务需读取桌面/文稿/下载/邮件等受保护目录，请在 系统设置 → 隐私与安全性 → 完全磁盘访问权限 手动勾选 SkydiveRE.app；深链 \(PermissionGuide.fullDiskAccessURLString)。本程序不尝试绕过 TCC。
         """
     }
 }

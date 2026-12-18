@@ -241,23 +241,30 @@ public struct InkSession: Codable, Equatable, Identifiable, Sendable {
     public var duration: Double { document.totalDuration }
 }
 
-/// 笔迹会话文件库：默认 `~/.local/share/screenpilot/ink/`，可用 `SKYDIVE_INK_DIR` 或显式目录隔离测试。
+/// 笔迹会话文件库：默认 `~/.local/share/skydive-re/ink/`，可用 `SKYDIVE_INK_DIR` 或显式目录隔离测试。
 public final class InkLibrary {
     public let directory: String
     private let fileManager: FileManager
-    private let queue = DispatchQueue(label: "io.github.cleanroom.screenpilot.ink-library")
+    private let queue = DispatchQueue(label: "io.github.cleanroom.skydive-re.ink-library")
 
     public init(directory: String? = nil, fileManager: FileManager = .default) {
         let env = ProcessInfo.processInfo.environment["SKYDIVE_INK_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let resolved = directory
-            ?? (env.isEmpty ? (NSHomeDirectory() + "/.local/share/screenpilot/ink") : env)
+        var resolved = directory
+            ?? (env.isEmpty ? (AppPaths.homeDirectory + "/.local/share/skydive-re/ink") : env)
+        if directory == nil && env.isEmpty {
+            LegacyDataMigration.migrateIfNeeded()
+            resolved = LegacyDataMigration.readablePath(
+                new: resolved,
+                legacy: LegacyDataMigration.legacyDataPath("ink")
+            )
+        }
         self.directory = (resolved as NSString).expandingTildeInPath
         self.fileManager = fileManager
     }
 
     public static var defaultDirectory: String {
         let env = ProcessInfo.processInfo.environment["SKYDIVE_INK_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return env.isEmpty ? (NSHomeDirectory() + "/.local/share/screenpilot/ink") : env
+        return env.isEmpty ? (AppPaths.homeDirectory + "/.local/share/skydive-re/ink") : env
     }
 
     private func fileURL(for id: UUID) -> URL {

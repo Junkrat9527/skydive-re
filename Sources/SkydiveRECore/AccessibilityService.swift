@@ -7,7 +7,7 @@ import CoreGraphics
 // MARK: - 公开权限提示与基础结果类型
 
 public enum AXPermission {
-    public static let deniedMessage = "需要辅助功能（Accessibility）权限：请打开 系统设置 → 隐私与安全性 → 辅助功能 勾选 ScreenPilot.app（或通过应用内 Permission Guide 授权），然后重试。ScreenPilot 不会循环弹权限框，也不绕过 TCC。"
+    public static let deniedMessage = "需要辅助功能（Accessibility）权限：请打开 系统设置 → 隐私与安全性 → 辅助功能 勾选 SkydiveRE.app（或通过应用内 Permission Guide 授权），然后重试。Skydive RE 不会循环弹权限框，也不绕过 TCC。"
     public static let settingsURLString = PermissionGuide.accessibilityURLString
 }
 
@@ -2134,7 +2134,7 @@ public final class AXChangeObserver: @unchecked Sendable {
             CFRunLoopRemoveSource(loop, source, .commonModes)
             finished.signal()
         }
-        observerThread.name = "ScreenPilot.AXObserver"
+        observerThread.name = "Skydive RE.AXObserver"
         observerThread.qualityOfService = .utility
         lock.lock()
         observerRef = observer

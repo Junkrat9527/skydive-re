@@ -49,7 +49,7 @@ public enum ModelConfigValidationError: Error, LocalizedError, Equatable {
     }
 }
 
-/// 设置窗口“模型配置”表单草稿：负责清洗、校验与写入 ScreenPilotSettings。
+/// 设置窗口“模型配置”表单草稿：负责清洗、校验与写入 SkydiveRESettings。
 /// apiKey 为空表示“不修改已保存的 Key”；不会出现在日志或错误文案中。
 public struct ModelConfigDraft: Equatable, Sendable {
     public static let timeoutRange: ClosedRange<Double> = 1...600
@@ -212,17 +212,27 @@ public struct AppConfig: Equatable, Sendable {
     }
 
     /// 从设置窗口、环境变量和本地配置加载：
-    /// 优先级（字段非空时）：设置窗口模型配置 > 环境变量 > ~/.config/screenpilot/config.json（或 SKYDIVE_CONFIG）
+    /// 优先级（字段非空时）：设置窗口模型配置 > 环境变量 > ~/.config/skydive-re/config.json（或 SKYDIVE_CONFIG）
     ///        > 默认值。
     /// 超时/重试仅在设置窗口改为非默认值时覆盖环境变量；保持默认时仍尊重环境变量。
     /// 环境变量：SKYDIVE_API_BASE、SKYDIVE_MODEL、SKYDIVE_API_KEY。
     public static func load(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         configFilePath: String? = nil,
-        settings: ScreenPilotSettings? = nil
+        settings: SkydiveRESettings? = nil
     ) throws -> AppConfig {
         let env = environment
-        let configPath = configFilePath ?? env["SKYDIVE_CONFIG"] ?? (NSHomeDirectory() + "/.config/screenpilot/config.json")
+        let usingDefaultPath = configFilePath == nil && env["SKYDIVE_CONFIG"] == nil
+        if usingDefaultPath {
+            LegacyDataMigration.migrateIfNeeded()
+        }
+        var configPath = configFilePath ?? env["SKYDIVE_CONFIG"] ?? (AppPaths.homeDirectory + "/.config/skydive-re/config.json")
+        if usingDefaultPath {
+            configPath = LegacyDataMigration.readablePath(
+                new: configPath,
+                legacy: LegacyDataMigration.legacyConfigPath("config.json")
+            )
+        }
         let json = loadJSONConfig(path: configPath)
 
         let base = nonEmpty(settings?.modelBaseURL)

@@ -12,7 +12,7 @@
 | 模型请求 | `ModelClient.swift` | Foundation | 是（纯逻辑） | 保留 OpenAI 兼容 `/v1/chat/completions`、SSE 解析与重试逻辑 |
 | 动作与安全策略 | `Actions.swift`、`ActionSafetyReviewer.swift`、`TaskLoopPolicy.swift`、`SteeringQueue.swift` | Foundation + 少量 CoreGraphics 几何类型 | 大部分是 | 去掉 `CGPoint/CGRect` 平台类型或做自有几何结构；风险分级、确认、dry-run、检查点逻辑复用 |
 | 配置校验与 ASR 配置 | `ASRConfiguration.swift`、`ASRClient.swift`、`StreamingASRClient.swift` | Foundation | 是（纯逻辑） | 同样的模式选择、校验、multipart 请求、WebSocket 事件解析、回退逻辑 |
-| 界面与覆盖层 | `Sources/screenpilot/*` | AppKit | 否 | WinUI 3 / WPF / Win32 透明置顶窗口；或 Tauri/Electron 的 WebView 方案 |
+| 界面与覆盖层 | `Sources/SkydiveRE/*` | AppKit | 否 | WinUI 3 / WPF / Win32 透明置顶窗口；或 Tauri/Electron 的 WebView 方案 |
 | 屏幕截图/连续采集/录制 | `ScreenCapture.swift`、`ContinuousScreenCapture.swift`、`ScreenRecorder.swift` | ScreenCaptureKit、CoreGraphics、CoreImage、CoreVideo | 否 | Windows.Graphics.Capture（WGC）或 DXGI Desktop Duplication；图像编码用 Windows Imaging Component / Media Foundation |
 | 屏幕理解/帧分析 | `FrameAnalysis.swift` | CoreGraphics、ImageIO | 部分 | 缩放、分块、指纹等算法可移植；解码换 WIC/Media Foundation |
 | 辅助功能（元素树/焦点） | `AccessibilityService.swift`、`FocusService.swift` | ApplicationServices / AX、AppKit | 否 | UI Automation（COM `IUIAutomation`）为主，MSAA 作为回退；需要处理 COM 线程模型与性能 |
@@ -24,7 +24,7 @@
 | 剪贴板 | `ClipboardService.swift` | AppKit | 否 | Win32 剪贴板 API 或 WinRT `Clipboard` |
 | 权限与引导 | `Permissions.swift`、`Onboarding.swift` | AppKit、ApplicationServices、AVFoundation | 否 | 麦克风/屏幕/辅助功能/输入在 Windows 上不是同一套 TCC；改查隐私设置与 UAC/安全桌面限制，给出相应引导 |
 | 生物识别确认 | `TouchIDAuthorizer.swift` | LocalAuthentication | 否 | 可选用 Windows Hello（`UserConsentVerifier`），或先不提供 |
-| 离线测试 | `SelfTest.swift`（3156 项通过、0 失败） | Foundation | 用例与断言可复用 | 建议抽成语言无关 JSON 协议/动作/配置测试夹具，供 Windows 端回归 |
+| 离线测试 | `SelfTest.swift`（3169 项通过、0 失败） | Foundation | 用例与断言可复用 | 建议抽成语言无关 JSON 协议/动作/配置测试夹具，供 Windows 端回归 |
 
 ## 2. 技术路线对比
 
@@ -47,7 +47,7 @@
 - **配置语义**：模型/ASR 的优先级（设置页 > 环境变量 > 旧配置 > 默认值）、校验规则、Key 脱敏/留空保留/显式清除、流式失败回退整段 HTTP 的判定。
 - **ASR 网络通道**：multipart 表单字段（`file`/`model`/可选 `language`）、WS 协议消息格式、VAD 阈值与文本合并策略。
 - **测试用例**：离线 `SelfTest.swift` 的输入输出可转成共享夹具（假传输、假识别结果、假时间），在 macOS 与 Windows 两端跑同一套。
-- **文档与图标**：隐私边界、权限说明、API 兼容说明；`Resources/ScreenPilot.icns` 可由 `scripts/generate_app_icon.swift` 重新导出多尺寸 PNG 再生成 `.ico`（图标生成步骤本身也需要在 macOS 上跑或移植绘图逻辑）。
+- **文档与图标**：隐私边界、权限说明、API 兼容说明；`Resources/SkydiveRE.icns` 可由 `scripts/generate_app_icon.swift` 重新导出多尺寸 PNG 再生成 `.ico`（图标生成步骤本身也需要在 macOS 上跑或移植绘图逻辑）。
 
 ### 必须重写或适配
 
@@ -64,10 +64,10 @@
 建议在 macOS 工程中**逐步**抽出平台无关核心与平台适配层，避免一次性大重构；每一步都用现有 `selftest` 守住行为。概念分层：
 
 ```text
-ScreenPilotCore (纯逻辑：配置/协议/动作/安全/状态机/ASR 解析)
+SkydiveRECore (纯逻辑：配置/协议/动作/安全/状态机/ASR 解析)
         │ 依赖抽象协议
         ▼
-ScreenPilotPlatform (平台接口)
+SkydiveREPlatform (平台接口)
         ├── macOSDarwin 实现（现有 AppKit/SCStream/AX/CGEvent/AVFoundation/Speech）
         └── WindowsWinUI 实现（后续独立项目，不在本仓库强行编译）
 ```
@@ -85,7 +85,7 @@ ScreenPilotPlatform (平台接口)
 - `SecretStore`：保存/读取/清除模型与 ASR Key；macOS 用现有 0600 设置文件或 Keychain，Windows 用 Credential Manager/DPAPI + 受限 ACL。
 - `ClipboardService`、`OverlayHost`、`SystemAppearance`：剪贴板、悬浮层承载与主题/DPI 适配。
 
-落地顺序建议：先把 `Actions.swift` 里的 `CGPoint/CGRect` 等几何类型与 `ASRConfiguration`、客户端逻辑解耦出平台无关目标（例如新增 `ScreenPilotProtocol` 目标，先只被现有代码调用），确认 macOS 侧构建与 3156 项自测不退化；再为 Windows 端按同一规格实现。**不要在本仓库里为了 Windows 引入无法在 macOS 构建的条件编译分支。**
+落地顺序建议：先把 `Actions.swift` 里的 `CGPoint/CGRect` 等几何类型与 `ASRConfiguration`、客户端逻辑解耦出平台无关目标（例如新增 `SkydiveREProtocol` 目标，先只被现有代码调用），确认 macOS 侧构建与 3169 项自测不退化；再为 Windows 端按同一规格实现。**不要在本仓库里为了 Windows 引入无法在 macOS 构建的条件编译分支。**
 
 ## 5. 分阶段实施步骤（Windows 端，均未开始/未验证）
 

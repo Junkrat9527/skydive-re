@@ -1,9 +1,15 @@
 # Skydive RE
 
-> 开源、可自托管的 macOS 桌面 AI 操作助手。用屏幕理解、辅助功能树和语音输入，驱动你自行配置的 OpenAI 兼容模型，在安全边界内完成桌面任务。
+> 开源、可自托管的桌面 AI 操作助手（macOS 原生 + Windows x64 安装包）。用屏幕理解、辅助功能树和语音输入，驱动你自行配置的 OpenAI 兼容模型，在安全边界内完成桌面任务。
 
 [![GitHub Release](https://img.shields.io/github/v/release/Junkrat9527/skydive-re)](https://github.com/Junkrat9527/skydive-re/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+![Skydive RE 界面演示：顶部输入任务、自动写入并批注文档、配置模型与语音识别、展开更多面板](docs/assets/demo.gif)
+
+> **合成界面演示动画（示例数据，非实机录屏）**：按应用真实界面布局与文案复刻渲染，实际界面与行为以当前版本为准。也可[下载高清 MP4](docs/assets/demo.mp4)。
+
+当前提供 macOS 14+（arm64 / x86_64 / universal）与 Windows 10 2004+ / 11 x64 两个平台；Windows 版为同仓库 clean-room 独立实现，安装包已发布但尚未在真实 Windows 实机验证。Linux 未支持。
 
 **立即下载：** [最新版本（GitHub Releases）](https://github.com/Junkrat9527/skydive-re/releases/latest) — macOS 安装包（.dmg，支持 Apple Silicon 与 Intel）与 Windows x64 安装包（.exe，未签名），当前版本 `v0.4.0`
 
@@ -11,7 +17,7 @@
 
 ## 这是什么
 
-Skydive RE 是一个原生 macOS 桌面应用（另有 clean-room 独立实现的 Windows x64 版），能“看着屏幕、听懂人话、直接帮你操作电脑”。它把屏幕截图、辅助功能元素树和可选的语音输入交给你自己配置的 OpenAI 兼容模型，由模型以流式命令驱动点击、输入、窗口聚焦、剪贴板、打开 URL 等桌面操作，并在本机保存任务上下文与笔记。
+Skydive RE 是一个原生桌面 AI 操作助手：macOS 版基于 Swift/AppKit，Windows x64 版基于 clean-room 独立实现的 C#/.NET 8 (WPF)。它能“看着屏幕、听懂人话、直接帮你操作电脑”。它把屏幕截图、辅助功能元素树和可选的语音输入交给你自己配置的 OpenAI 兼容模型，由模型以流式命令驱动点击、输入、窗口聚焦、剪贴板、打开 URL 等桌面操作，并在本机保存任务上下文与笔记。
 
 应用不内置账号体系、模型或 API Key，也不使用任何官方端点；你提供模型服务（以及可选的语音识别服务），Skydive RE 负责把任务循环、权限与安全边界跑起来。
 
@@ -22,7 +28,7 @@ Skydive RE 是一个原生 macOS 桌面应用（另有 clean-room 独立实现�
 - **本地上下文**：任务历史、检查点恢复、Markdown 笔记库和工作区状态保存在本机，并支持把笔记注入模型上下文。
 - **连续画面理解**：按需截图、连续采集、多显示器选择、画面变化指纹与门控。
 - **桌面操作**：点击、拖拽、滚轮、键盘输入、快捷键、窗口聚焦、剪贴板、辅助功能元素查询与操作、打开 URL。
-- **原生 macOS 界面**：AppKit 悬浮 Composer、菜单栏、设置窗口、首次引导、历史/笔记/诊断窗口。
+- **原生桌面界面**：macOS 为 AppKit 悬浮 Composer、菜单栏、设置窗口、首次引导、历史/笔记/诊断窗口；Windows 为 WPF 中文界面（尚未在真实 Windows 实机验证）。
 - **模型配置**：在设置里填写 OpenAI 兼容接口的 Base URL、模型名称、API Key、请求超时与重试次数，并支持「测试连接」。
 - **语音识别（ASR）**：支持关闭、macOS 系统语音识别、OpenAI 兼容整段转写、流式 WebSocket 四种模式，可按住快捷键说话。
 - **桌面手绘**：批注覆盖层与笔迹回放库，支持边看边画、边画边讲。
@@ -31,7 +37,9 @@ Skydive RE 是一个原生 macOS 桌面应用（另有 clean-room 独立实现�
 
 ## 下载与安装
 
-前往 **[GitHub Releases](https://github.com/Junkrat9527/skydive-re/releases/latest)** 下载对应架构的 `.dmg` 安装包（当前版本 `v0.4.0`）：
+前往 **[GitHub Releases](https://github.com/Junkrat9527/skydive-re/releases/latest)** 下载对应平台的安装包（当前版本 `v0.4.0`）。
+
+### macOS 安装包（arm64 / x86_64 / universal）
 
 | 你的 Mac | 下载文件 | 大小 | SHA-256 |
 |---|---|---|---|
@@ -41,7 +49,7 @@ Skydive RE 是一个原生 macOS 桌面应用（另有 clean-room 独立实现�
 
 每个 `.dmg` 都有同名的 `.sha256` 校验文件，可在 Release 资产中一并下载。不知道自己的 Mac 是什么芯片：点屏幕左上角苹果菜单 →「关于本机」，看到「芯片 Apple M…」选 arm64；看到「处理器 Intel」选 x86_64。
 
-### 安装步骤
+### macOS 安装步骤
 
 1. 下载对应架构的 `.dmg`，双击打开磁盘映像。
 2. 将 `SkydiveRE.app` 拖入「应用程序（Applications）」文件夹，然后推出磁盘映像。
@@ -52,7 +60,7 @@ Skydive RE 是一个原生 macOS 桌面应用（另有 clean-room 独立实现�
 
 ### Windows 安装包（x64）
 
-Windows 版与 macOS 版同仓库、同版本号（当前 `v0.4.0`），是 clean-room 独立实现的 C#/.NET 8 (WPF) 桌面应用：
+Windows 版与 macOS 版同仓库、同版本号（当前 `v0.4.0`），是 clean-room 独立实现的 C#/.NET 8 (WPF) 桌面应用。下载入口：[GitHub Releases 最新版本](https://github.com/Junkrat9527/skydive-re/releases/latest)。
 
 | 你的 Windows | 下载文件 | 大小 | SHA-256 |
 |---|---|---|---|
@@ -79,7 +87,7 @@ Windows 版与 macOS 版同仓库、同版本号（当前 `v0.4.0`），是 clea
 - **实际验证环境**：macOS 15.6.1、arm64（Apple Silicon）原生运行；x86_64 二进制及 universal 包的 x86_64 切片已在本机通过 Rosetta 2 运行离线自测（3169 项通过 / 0 失败），**但未在真实 Intel 硬件上运行验证**；macOS 14.x 未实测
 - 本表的 macOS 发布版不支持 Windows / Linux。Windows x64 使用仓库 `main` 分支中的 clean-room C#/.NET 8 实现，提供独立安装包（见上文「Windows 安装包」），尚未做真实 Windows 实机验证，详见 [docs/WINDOWS_PORT.md](docs/WINDOWS_PORT.md)。
 
-### Windows 版（已合并到 main）
+### Windows 版实现说明（已合并到 main）
 
 `windows-port` 分支已合并进 `main`，Windows 代码、CI 工作流与文档都在主分支中：
 

@@ -5,7 +5,7 @@
 [![GitHub Release](https://img.shields.io/github/v/release/Junkrat9527/skydive-re)](https://github.com/Junkrat9527/skydive-re/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**立即下载：** [最新版本（GitHub Releases）](https://github.com/Junkrat9527/skydive-re/releases/latest) — macOS arm64，当前版本 `v0.4.0`
+**立即下载：** [最新版本（GitHub Releases）](https://github.com/Junkrat9527/skydive-re/releases/latest) — macOS 安装包（.dmg，支持 Apple Silicon 与 Intel），当前版本 `v0.4.0`
 
 > Skydive RE 是一个 **clean-room、独立实现、非官方** 的桌面代理应用。与 Skydive 官方、OpenAI 及任何模型/ASR 服务商均无关联、无合作、无背书；不包含、不复制任何第三方应用的二进制、界面素材或私有协议。
 
@@ -31,36 +31,41 @@ Skydive RE 是一个原生 macOS 桌面应用，能“看着屏幕、听懂人�
 
 ## 下载与安装
 
-前往 **[GitHub Releases](https://github.com/Junkrat9527/skydive-re/releases/latest)** 下载最新 macOS 版本：
+前往 **[GitHub Releases](https://github.com/Junkrat9527/skydive-re/releases/latest)** 下载对应架构的 `.dmg` 安装包（当前版本 `v0.4.0`）：
 
-- `SkydiveRE-0.4.0-macOS-arm64.zip` — 应用压缩包
-- `SkydiveRE-0.4.0-macOS-arm64.zip.sha256` — SHA-256 校验文件
+| 你的 Mac | 下载文件 | 大小 | SHA-256 |
+|---|---|---|---|
+| Apple Silicon（M1 / M2 / M3 / M4 等） | `SkydiveRE-0.4.0-macOS-arm64.dmg` | 4,169,676 字节 | `5b5a43f7eab0592551494d249fc8f35c115543390f0f22506e41c53ac709386c` |
+| Intel（x86_64） | `SkydiveRE-0.4.0-macOS-x86_64.dmg` | 4,396,795 字节 | `e2893633ac57c9d8ed6a47e2084dea1c729c95ed773bd40b08dd7ae15ed2d792` |
+| 不确定架构，或希望一个包通用 | `SkydiveRE-0.4.0-macOS-universal.dmg` | 7,101,219 字节 | `ba57683f3bab7bcade45f6dc062f735ec47e7f32b94a771dd387e1c87c3a14f4` |
+
+每个 `.dmg` 都有同名的 `.sha256` 校验文件，可在 Release 资产中一并下载。不知道自己的 Mac 是什么芯片：点屏幕左上角苹果菜单 →「关于本机」，看到「芯片 Apple M…」选 arm64；看到「处理器 Intel」选 x86_64。
 
 ### 安装步骤
 
-1. 下载 `.zip` 文件并解压，得到 `SkydiveRE.app`。
-2. 将 `SkydiveRE.app` 拖入「应用程序（Applications）」文件夹。
+1. 下载对应架构的 `.dmg`，双击打开磁盘映像。
+2. 将 `SkydiveRE.app` 拖入「应用程序（Applications）」文件夹，然后推出磁盘映像。
 3. **首次打开**：本发布包使用 ad-hoc 签名，**未经 Apple 公证**。请在 Finder 中右键（或按住 Control 点击）`SkydiveRE.app`，选择「打开」，再在弹窗中确认「打开」。若仍被系统阻止，可到 **系统设置 → 隐私与安全性** 点击「仍要打开」。
 4. 首次使用相关功能时，按系统提示授予所需权限。
 
-> 也可以把 `.app` 放在其他目录直接运行；放到「应用程序」只是更方便管理。
+> 也可以把 `SkydiveRE.app` 放在其他目录直接运行；放到「应用程序」只是更方便管理。
 
 ### 系统要求
 
 - **最低系统版本：macOS 14.0**（`LSMinimumSystemVersion = 14.0`）
-- **实际验证环境：macOS 15.6.1、arm64（Apple Silicon）**
-- 当前发布包为 **arm64** 单架构，未提供 universal binary；**Intel Mac 与 macOS 14.x 未实测**
+- **架构**：Apple Silicon（arm64）与 Intel（x86_64）均提供独立安装包，另提供 universal 通用包
+- **实际验证环境**：macOS 15.6.1、arm64（Apple Silicon）原生运行；x86_64 二进制及 universal 包的 x86_64 切片已在本机通过 Rosetta 2 运行离线自测（3169 项通过 / 0 失败），**但未在真实 Intel 硬件上运行验证**；macOS 14.x 未实测
 - 不支持 Windows / Linux
 
 ### 校验下载文件（可选）
 
-将 `.zip` 与 `.sha256` 放在同一目录，执行：
+将 `.dmg` 与同名 `.sha256` 放在同一目录，执行（以 arm64 为例）：
 
 ```bash
-shasum -a 256 -c SkydiveRE-0.4.0-macOS-arm64.zip.sha256
+shasum -a 256 -c SkydiveRE-0.4.0-macOS-arm64.dmg.sha256
 ```
 
-输出 `OK` 即表示文件完整。也可以直接运行 `shasum -a 256 SkydiveRE-0.4.0-macOS-arm64.zip` 与 Release 页面公布的校验值比对。
+输出 `OK` 即表示文件完整。也可以直接运行 `shasum -a 256 SkydiveRE-0.4.0-macOS-arm64.dmg`，与上表或 Release 页面公布的校验值比对。
 
 ## 首次配置
 
@@ -124,7 +129,7 @@ Skydive RE 仅通过 macOS 公开 API 与标准授权流程申请权限，不绕
 - 真实桌面交互依赖 macOS 权限授权；未授权时应用会给出引导，不会自动绕过。
 - 真实录制、系统音频、语音播报、真实键鼠注入、系统语音识别与真实 ASR 服务受系统版本、权限与设备影响，离线自测未触发真实 TCC 与硬件流程。
 - 模型对推理档位、流式事件、工具调用等扩展字段的支持取决于你配置的服务实现；不支持时回退为基础兼容行为。
-- 仅验证 macOS 15.6.1 / arm64；Intel 与 macOS 14.x 未实测；Windows / Linux 未支持。
+- 仅实测 macOS 15.6.1 / arm64；x86_64 切片通过 Rosetta 2 自测但未在真实 Intel 硬件运行；macOS 14.x 未实测；Windows / Linux 未支持。
 
 ## 从源码构建（可选）
 

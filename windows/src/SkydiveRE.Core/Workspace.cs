@@ -227,10 +227,11 @@ public sealed class NotesFileStore
 
     public string SafePath(string fileName)
     {
-        var name = Path.GetFileName(fileName);
-        if (string.IsNullOrWhiteSpace(name) || name.Contains("..", StringComparison.Ordinal) ||
-            Path.IsPathRooted(fileName))
+        if (string.IsNullOrWhiteSpace(fileName) || fileName.Contains("..", StringComparison.Ordinal) ||
+            Path.IsPathRooted(fileName) || fileName.IndexOfAny(new[] { '/', '\\' }) >= 0 ||
+            fileName != Path.GetFileName(fileName))
             throw new InvalidOperationException("笔记路径非法");
+        var name = Path.GetFileName(fileName);
         var full = Path.GetFullPath(Path.Combine(_directory, name));
         var root = Path.GetFullPath(_directory) + Path.DirectorySeparatorChar;
         if (!full.StartsWith(root, StringComparison.Ordinal) && full != Path.GetFullPath(_directory))

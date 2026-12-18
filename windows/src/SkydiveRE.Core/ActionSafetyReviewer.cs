@@ -231,7 +231,12 @@ public sealed class ActionSafetyReviewer
             return Resolve(shortcut);
         foreach (var text in textCandidates)
             if (TextFinding(text) is { } finding)
-                return Resolve(finding);
+            {
+                var decision = Resolve(finding);
+                // 命中后该段输入按规则会被阻断/要求确认，不清空会导致后续正常输入持续误报旧命令。
+                AccumulatedTypedText = "";
+                return decision;
+            }
         return SafetyReviewDecision.Allow();
     }
 
@@ -380,7 +385,8 @@ public sealed class ActionSafetyReviewer
 
     private static string CanonicalModifier(string token) => token switch
     {
-        "cmd" or "command" or "meta" or "win" or "windows" => "cmd",
+        "cmd" or "command" or "meta" => "cmd",
+        "win" or "windows" => "win",
         "opt" or "option" or "alt" => "opt",
         "ctrl" or "control" => "ctrl",
         "shift" => "shift",
@@ -397,7 +403,7 @@ public sealed class ActionSafetyReviewer
             if (IsModifierToken(token)) modifiers.Add(CanonicalModifier(token));
             else if (token.Length > 0) key = NormalizeKeyAlias(token);
         }
-        var modOrder = new[] { "cmd", "opt", "ctrl", "shift" }.Where(modifiers.Contains);
+        var modOrder = new[] { "cmd", "win", "opt", "ctrl", "shift" }.Where(modifiers.Contains);
         return string.Join("+", key.Length == 0 ? modOrder : modOrder.Append(key));
     }
 

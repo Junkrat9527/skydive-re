@@ -30,6 +30,9 @@ public readonly record struct SafetyGate
     public int MaxTypeLength { get; init; }
     public HashSet<string> ProtectedExecutables { get; init; }
 
+    /// <summary>结构体默认构造会清零字段，这里显式调用带默认值的构造函数，避免 new SafetyGate() 得到 0 上限。</summary>
+    public SafetyGate() : this(12, DefaultMaxWaitMs, 2000, null) { }
+
     public SafetyGate(int maxActionsPerStep = 12, int maxWaitMs = DefaultMaxWaitMs,
         int maxTypeLength = 2000, HashSet<string>? protectedExecutables = null)
     {
@@ -70,13 +73,13 @@ public readonly record struct SafetyGate
     public SafetyDecision Evaluate(Action action, int index, int total, SafetyContext context)
     {
         if (action.Kind == ActionKind.Done) return SafetyDecision.Allow();
-        if (index >= MaxActionsPerStep)
-            return SafetyDecision.Block($"单轮动作数超过上限（{MaxActionsPerStep}）");
         if (action.Kind is ActionKind.Release or ActionKind.ReleaseMouse or ActionKind.Inspect or
             ActionKind.ClearAnnotations or ActionKind.AxQuery or ActionKind.AxActions or
             ActionKind.NoteList or ActionKind.NoteRead or ActionKind.NoteWrite or
             ActionKind.NoteAppend or ActionKind.NoteLink)
             return SafetyDecision.Allow();
+        if (index >= MaxActionsPerStep)
+            return SafetyDecision.Block($"单轮动作数超过上限（{MaxActionsPerStep}）");
 
         if (action.Kind == ActionKind.Wait)
         {

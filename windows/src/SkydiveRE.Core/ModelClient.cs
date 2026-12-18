@@ -378,10 +378,11 @@ public sealed class ModelClient
                 {
                     var read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cts.Token).ConfigureAwait(false);
                     if (read <= 0) break;
-                    raw.Write(buffer, 0, read);
+                    var chunk = new byte[read];
+                    Buffer.BlockCopy(buffer, 0, chunk, 0, read);
+                    raw.Write(chunk, 0, read);
                     if (raw.Length > 4 * 1024 * 1024) raw.SetLength(0);
-                    var slice = buffer.AsSpan(0, read);
-                    var events = sse.Feed(slice);
+                    var events = sse.Feed(chunk);
                     foreach (var ev in events)
                     {
                         if (ev.Kind == SSEEventKind.Done) { done = true; break; }

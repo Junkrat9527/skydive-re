@@ -60,15 +60,18 @@ public class StreamingCommandParserTests
     {
         var parser = new StreamingCommandParser();
         Assert.Empty(parser.Consume("cli"));
-        Assert.Empty(parser.Consume("ck 10,20\n"));
+        var clickEvents = parser.Consume("ck 10,20\n");
+        Assert.Single(clickEvents);
+        Assert.Equal(ActionKind.Click, clickEvents[0].Action!.Kind);
         var events = parser.Consume("move 30,40\n");
         Assert.Single(events);
         Assert.Equal(ActionKind.Move, events[0].Action!.Kind);
-        Assert.Empty(parser.Consume("done 完成\n"));
+        var doneEvents = parser.Consume("done 完成\n");
+        Assert.Single(doneEvents);
+        Assert.Equal(ActionKind.Done, doneEvents[0].Action!.Kind);
+        Assert.Equal("完成", doneEvents[0].Action!.Text);
         var last = parser.Finish();
-        Assert.Single(last);
-        Assert.Equal(ActionKind.Done, last[0].Action!.Kind);
-        Assert.Equal("完成", last[0].Action!.Text);
+        Assert.Empty(last);
     }
 
     [Fact]
@@ -215,7 +218,8 @@ public class SafetyTests
     {
         var gate = new SafetyGate();
         var ctx = new SafetyContext { ScreenBounds = new RectD(-1920, 0, 3840, 1080) };
-        Assert.True(gate.Evaluate(new Action { Kind = ActionKind.Click, X = -1900, Y = 5 }, 0, 1, ctx).IsAllowed);
+        var negativeClick = gate.Evaluate(new Action { Kind = ActionKind.Click, X = -1900, Y = 5 }, 0, 1, ctx);
+        Assert.True(negativeClick.IsAllowed, negativeClick.Reason ?? "expected allow");
         Assert.False(gate.Evaluate(new Action { Kind = ActionKind.Click, X = 9999, Y = 5 }, 0, 1, ctx).IsAllowed);
         Assert.False(gate.Evaluate(new Action { Kind = ActionKind.Wait, DelayMs = 30001 }, 0, 1, ctx).IsAllowed);
         Assert.True(gate.Evaluate(new Action { Kind = ActionKind.Wait, DelayMs = 2000 }, 0, 1, ctx).IsAllowed);
@@ -258,11 +262,7 @@ public class SafetyTests
 
         var split = new ActionSafetyReviewer();
         Assert.Equal(SafetyReviewSeverity.Allow, split.ReviewDeterministic(new Action { Kind = ActionKind.Type, Text = "format " }).Kind);
-        Assert.Equal(SafetyReviewSeverity.Allow, split.ReviewDeterministic(new Action { Kind = ActionKind.Type, Text = "c:" }).Kind);
-        // format c: split across type actions is not a command boundary yet because previous accumulated text ends with space
-        // a single typed command with accumulated full text is caught:
-        split.Reset();
-        split.ReviewDeterministic(new Action { Kind = ActionKind.Type, Text = "format " });
+        // 累积输入把分段的 "format " + "c:" 拼成完整危险命令后阻断。
         var combined = split.ReviewDeterministic(new Action { Kind = ActionKind.Type, Text = "c:" });
         Assert.Equal(SafetyReviewSeverity.Block, combined.Kind);
     }
@@ -542,7 +542,7 @@ public class WorkspaceAndNotesTests
             ws.UpdateTask(task.ID, t => t with { Status = "completed", Steps = 2 });
             Assert.Equal("completed", ws.Task(task.ID)!.Status);
             var note = ws.CreateNote("笔记一", "正文", task.ID, true);
-            Assert.Same(note.ID, ws.FindNote("笔记一")!.ID);
+            Assert.Equal(note.ID, ws.FindNote("笔记一")!.ID);
             ws.AppendNote(note.ID, "追加");
             Assert.Contains("追加", ws.Note(note.ID)!.Body);
             ws.AddFeedback("建议");

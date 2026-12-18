@@ -38,3 +38,15 @@ checkpoint.json
 
 # 本机签名配置（不提交）
 scripts/local_signing.env
+
+# Windows (.NET) 构建产物与本机状态
+windows/**/bin/
+windows/**/obj/
+windows/bin/
+windows/obj/
+windows/publish/
+windows/TestResults/
+**/TestResults/
+*.user
+*.suo
+.vs/

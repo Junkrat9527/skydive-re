@@ -426,7 +426,7 @@ public static class LineCommandParser
 
     private static string Normalize(string raw) => raw.Trim().ToLowerInvariant().Replace('-', '_');
 
-    private static (string Command, string Rest) SplitFirst(string text)
+    private static (string Command, string Tail) SplitFirst(string text)
     {
         var idx = -1;
         for (var i = 0; i < text.Length; i++)

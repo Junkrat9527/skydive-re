@@ -355,7 +355,7 @@ public sealed class WorkspaceStore
     private readonly object _lock = new();
     private WorkspaceState _state = new();
 
-    public event Action? Changed;
+    public event System.Action? Changed;
 
     public WorkspaceStore(string? workspaceDir = null, string? notesDir = null)
     {

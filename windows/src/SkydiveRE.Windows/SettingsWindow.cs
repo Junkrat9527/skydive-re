@@ -14,6 +14,7 @@ public sealed class SettingsWindow : Window
     private readonly AppServices _services;
     private readonly SkydiveRESettings _original;
     private readonly Dictionary<string, TextBox> _text = new();
+    private readonly Dictionary<string, PasswordBox> _password = new();
     private readonly Dictionary<string, CheckBox> _check = new();
     private readonly Dictionary<string, ComboBox> _combo = new();
     private readonly Label _modelTestResult = new() { Foreground = Ui.B(Ui.Sub), FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
@@ -111,10 +112,19 @@ public sealed class SettingsWindow : Window
 
     private TextBox TextBox(string key, string initial, bool password = false, bool multiline = false, double height = 0)
     {
-        var box = Ui.Input(initial, password, multiline, height);
+        var box = Ui.Input(initial, false, multiline, height);
         _text[key] = box;
         return box;
     }
+
+    private PasswordBox PasswordInput(string key, string initial = "")
+    {
+        var box = Ui.Password(initial);
+        _password[key] = box;
+        return box;
+    }
+
+    private string SecretValue(string key) => _password.TryGetValue(key, out var box) ? box.Password : (_text.TryGetValue(key, out var text) ? text.Text : "");
 
     private CheckBox CheckBox(string key, string label, bool value)
     {
@@ -143,7 +153,7 @@ public sealed class SettingsWindow : Window
         var panel = new StackPanel();
         panel.Children.Add(Ui.Field("接口地址 Base URL", TextBox("ModelBaseURL", _original.ModelBaseURL), "OpenAI 兼容地址，例如 http://127.0.0.1:3000/v1；留空则读取本机 config.json / 环境变量 / 默认值。"));
         panel.Children.Add(Ui.Field("模型名称", TextBox("ModelName", _original.ModelName), "填写你的兼容服务提供的模型名称；留空使用本机配置默认值。"));
-        panel.Children.Add(Ui.Field($"API Key（当前：{keyState}）", TextBox("ModelAPIKey", "", password: true), "留空保持已保存的 Key 不变；输入新 Key 会覆盖旧值；勾选下方可明确清除。"));
+        panel.Children.Add(Ui.Field($"API Key（当前：{keyState}）", PasswordInput("ModelAPIKey"), "留空保持已保存的 Key 不变；输入新 Key 会覆盖旧值；勾选下方可明确清除。"));
         panel.Children.Add(CheckBox("ModelClearKey", "清除已保存的模型 API Key", false));
         var grid = Grid(
             Ui.Field("请求超时（秒）", TextBox("ModelTimeout", _original.ModelTimeoutSeconds.ToString(CultureInfo.InvariantCulture))),
@@ -165,7 +175,7 @@ public sealed class SettingsWindow : Window
         {
             var baseUrl = _text["ModelBaseURL"].Text.Trim();
             var model = _text["ModelName"].Text.Trim();
-            var key = _text["ModelAPIKey"].Text.Trim();
+            var key = SecretValue("ModelAPIKey").Trim();
             var clear = _check["ModelClearKey"].IsChecked == true;
             var timeoutText = _text["ModelTimeout"].Text.Trim();
             var retriesText = _text["ModelRetries"].Text.Trim();
@@ -185,7 +195,7 @@ public sealed class SettingsWindow : Window
         catch (Exception ex)
         {
             _modelTestResult.Foreground = Ui.B(Ui.Red);
-            _modelTestResult.Content = "配置或连接错误：" + AppConfig.SanitizeForLog(ex.Message, _text["ModelAPIKey"].Text);
+            _modelTestResult.Content = "配置或连接错误：" + AppConfig.SanitizeForLog(ex.Message, SecretValue("ModelAPIKey"));
         }
     }
 
@@ -201,7 +211,7 @@ public sealed class SettingsWindow : Window
         panel.Children.Add(Ui.Field("整段转写 Base URL", TextBox("ASRBaseURL", _original.ASRBaseURL), "兼容 POST /v1/audio/transcriptions 的服务地址；流式模式失败时可回退到这里。"));
         panel.Children.Add(Ui.Field("流式 WebSocket 地址", TextBox("ASRWSURL", _original.ASRWSURL), "例如 ws://127.0.0.1:18310/v1/streaming-asr；不指向任何官方端点。"));
         panel.Children.Add(Ui.Field("ASR 模型名称", TextBox("ASRModel", _original.ASRModel), "本地无模型要求的服务可填占位名称 your-asr-model。"));
-        panel.Children.Add(Ui.Field($"ASR API Key（当前：{keyState}）", TextBox("ASRAPIKey", "", password: true), "留空保持不变；输入新 Key 覆盖；勾选下方明确清除。"));
+        panel.Children.Add(Ui.Field($"ASR API Key（当前：{keyState}）", PasswordInput("ASRAPIKey"), "留空保持不变；输入新 Key 覆盖；勾选下方明确清除。"));
         var clear = CheckBox("ASRClearKey", "清除已保存的 ASR API Key", false);
         panel.Children.Add(clear);
         panel.Children.Add(Grid(
@@ -235,20 +245,23 @@ public sealed class SettingsWindow : Window
 
     private Border BuildCaptureSection()
     {
-        var displays = new List<(string UUID, string Label)>();
+        var displays = new List<string> { "" };
+        var displayLabels = new Dictionary<string, string> { [""] = "跟随模式自动选择" };
         try
         {
-            displays.Add(("", "跟随模式自动选择"));
             foreach (var d in _services.Capture.GetDisplays())
-                displays.Add((d.UUID, (d.IsMain ? "主屏 · " : "") + d.DisplayID + $" ({d.PixelWidth}×{d.PixelHeight})"));
+            {
+                displays.Add(d.UUID);
+                displayLabels[d.UUID] = (d.IsMain ? "主屏 · " : "") + d.DisplayID + $" ({d.PixelWidth}×{d.PixelHeight})";
+            }
         }
-        catch { displays.Add(("", "跟随模式自动选择")); }
-        var currentUuid = displays.Any(d => d.UUID == _original.DisplayUUID) ? _original.DisplayUUID : "";
+        catch { }
+        var currentUuid = displays.Contains(_original.DisplayUUID) ? _original.DisplayUUID : "";
         var displayMode = Enum.GetValues<DisplaySelectionMode>();
         var panel = new StackPanel();
         panel.Children.Add(Grid(
             Ui.Field("截图显示器选择", Combo("DisplayMode", displayMode, _original.DisplaySelectionMode, m => m.DisplayName())),
-            Ui.Field("指定显示器", Combo("DisplayUUID", displays, currentUuid, d => d.Label), "仅在“指定显示器”模式下生效。")));
+            Ui.Field("指定显示器", Combo("DisplayUUID", displays, currentUuid, d => displayLabels.TryGetValue(d, out var label) ? label : d), "仅在“指定显示器”模式下生效。")));
         panel.Children.Add(CheckBox("CompositeCursor", "截图时合成鼠标指针", _original.CompositeVideoCursor));
         panel.Children.Add(CheckBox("ContinuousCapture", "启用连续最新帧缓存（避免每次临时抓屏闪烁）", _original.ContinuousCaptureEnabled));
         panel.Children.Add(Grid(
@@ -457,11 +470,11 @@ public sealed class SettingsWindow : Window
             var modelDraft = ModelConfigDraft.FromForm(
                 baseUrl.Length == 0 ? (string.IsNullOrWhiteSpace(_original.ModelBaseURL) ? AppConfig.DefaultBase : _original.ModelBaseURL) : baseUrl,
                 model.Length == 0 ? (string.IsNullOrWhiteSpace(_original.ModelName) ? AppConfig.DefaultModel : _original.ModelName) : model,
-                _text["ModelAPIKey"].Text,
+                SecretValue("ModelAPIKey"),
                 timeout.Length == 0 ? _original.ModelTimeoutSeconds.ToString(CultureInfo.InvariantCulture) : timeout,
                 retries.Length == 0 ? _original.ModelMaxRetries.ToString() : retries,
                 _check["ModelClearKey"].IsChecked == true);
-            if (baseUrl.Length > 0) ModelConfigDraft.Apply(s, modelDraft);
+            if (baseUrl.Length > 0) SettingsStore.ApplyModelDraft(s, modelDraft);
             else
             {
                 s.ModelTimeoutSeconds = modelDraft.TimeoutSeconds;
@@ -476,7 +489,7 @@ public sealed class SettingsWindow : Window
                 BaseURL = _text["ASRBaseURL"].Text,
                 WSURL = _text["ASRWSURL"].Text,
                 Model = _text["ASRModel"].Text,
-                APIKey = _text["ASRAPIKey"].Text,
+                APIKey = SecretValue("ASRAPIKey"),
                 Language = _text["ASRLanguage"].Text,
                 TimeoutSeconds = D(_text["ASRTimeout"].Text),
                 FallbackEnabled = _check["ASRFallback"].IsChecked == true,
@@ -568,7 +581,7 @@ public sealed class SettingsWindow : Window
         catch (Exception ex)
         {
             _status.Foreground = Ui.B(Ui.Red);
-            _status.Content = "无法保存：" + AppConfig.SanitizeForLog(ex.Message, _text.TryGetValue("ModelAPIKey", out var k) ? k.Text : "");
+            _status.Content = "无法保存：" + AppConfig.SanitizeForLog(ex.Message, SecretValue("ModelAPIKey"));
         }
     }
 }

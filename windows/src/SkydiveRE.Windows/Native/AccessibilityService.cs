@@ -13,8 +13,9 @@ public sealed class AccessibilityService : IDisposable
     private readonly object _lock = new();
     private readonly Dictionary<int, AutomationElement> _elements = new();
     private AutomationElement? _snapshotRoot;
-    private AutomationEventHandler? _structureHandler;
+    private StructureChangedEventHandler? _structureHandler;
     private AutomationPropertyChangedEventHandler? _propertyHandler;
+    private AutomationElement? _observerRoot;
     private DateTimeOffset _lastUiEvent = DateTimeOffset.MinValue;
     public event Action? UiChanged;
 
@@ -48,8 +49,8 @@ public sealed class AccessibilityService : IDisposable
 
     private AXNodeSnapshot? BuildTree(AutomationElement root, int maxChars, out int total, out int maxDepth, int maxNodes)
     {
-        total = 0;
-        maxDepth = 0;
+        var totalCount = 0;
+        var depthMax = 0;
         var id = 0;
         var map = new Dictionary<int, AutomationElement>();
         var steps = 0;
@@ -57,8 +58,8 @@ public sealed class AccessibilityService : IDisposable
         AXNodeSnapshot? Walk(AutomationElement el, int depth)
         {
             if (steps++ > maxNodes * 3) return null;
-            total++;
-            maxDepth = Math.Max(maxDepth, depth);
+            totalCount++;
+            depthMax = Math.Max(depthMax, depth);
             var current = el.Current;
             int nodeId;
             lock (_lock)
@@ -80,13 +81,13 @@ public sealed class AccessibilityService : IDisposable
                 IsSecure = current.IsPassword,
                 Frame = RectFrom(current.BoundingRectangle)
             };
-            if (depth < 8 && total < maxNodes)
+            if (depth < 8 && totalCount < maxNodes)
             {
                 var walker = TreeWalker.ControlViewWalker;
                 AutomationElement? child;
                 try { child = walker.GetFirstChild(el); }
                 catch { child = null; }
-                while (child is not null && total < maxNodes)
+                while (child is not null && totalCount < maxNodes)
                 {
                     AXNodeSnapshot? childNode;
                     try { childNode = Walk(child, depth + 1); }
@@ -100,6 +101,8 @@ public sealed class AccessibilityService : IDisposable
         }
 
         var tree = Walk(root, 0);
+        total = totalCount;
+        maxDepth = depthMax;
         if (tree is null || total == 0) return null;
         lock (_lock)
         {
@@ -407,6 +410,7 @@ public sealed class AccessibilityService : IDisposable
             var hwnd = Win32.GetForegroundWindow();
             if (hwnd == IntPtr.Zero) return;
             var root = AutomationElement.FromHandle(hwnd);
+            _observerRoot = root;
             _structureHandler = (s, e) => NotifyUiChanged();
             _propertyHandler = (s, e) => NotifyUiChanged();
             Automation.AddStructureChangedEventHandler(root, TreeScope.Subtree, _structureHandler);
@@ -420,12 +424,14 @@ public sealed class AccessibilityService : IDisposable
     {
         try
         {
-            if (_structureHandler is not null) Automation.RemoveStructureChangedEventHandler(AutomationElement.RootElement, _structureHandler);
-            if (_propertyHandler is not null) Automation.RemoveAutomationPropertyChangedEventHandler(AutomationElement.RootElement, _propertyHandler);
+            var root = _observerRoot ?? AutomationElement.RootElement;
+            if (_structureHandler is not null) Automation.RemoveStructureChangedEventHandler(root, _structureHandler);
+            if (_propertyHandler is not null) Automation.RemoveAutomationPropertyChangedEventHandler(root, _propertyHandler);
         }
         catch { }
         _structureHandler = null;
         _propertyHandler = null;
+        _observerRoot = null;
     }
 
     private void NotifyUiChanged()

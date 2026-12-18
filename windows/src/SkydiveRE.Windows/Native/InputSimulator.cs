@@ -19,7 +19,7 @@ public sealed class InputSimulator
     {
         lock (_lock)
         {
-            foreach (var mod in _heldModifiers.ToList()) SendKeyName(mod, up: true);
+            foreach (var mod in _heldModifiers.ToList()) { if (!DryRunOnly) SendKeyTokenUp(mod); }
             _heldModifiers.Clear();
             foreach (var b in _heldMouse.ToList()) SendMouseButton(b, down: false);
             _heldMouse.Clear();

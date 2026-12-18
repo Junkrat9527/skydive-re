@@ -11,7 +11,7 @@ public static class Program
     [STAThread]
     public static void Main()
     {
-        try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+        try { Win32.SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         AppServices? services = null;
         TrayService? tray = null;

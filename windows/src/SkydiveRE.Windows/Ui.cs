@@ -94,8 +94,25 @@ public static class Ui
             Height = height > 0 ? height : double.NaN,
             MinHeight = multiline ? (height > 0 ? height : 80) : 32
         };
-        if (password) t.SetCurrentValue(TextBox.PasswordCharProperty, '•');
         return t;
+    }
+
+    public static PasswordBox Password(string initial = "")
+    {
+        return new PasswordBox
+        {
+            Password = initial,
+            FontFamily = Font,
+            FontSize = 13,
+            Foreground = B(Text),
+            Background = B(C),
+            BorderBrush = B(LineColor),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(8, 6, 8, 6),
+            CaretBrush = B(Text),
+            MinHeight = 32,
+            VerticalContentAlignment = VerticalAlignment.Center
+        };
     }
 
     public static CheckBox Check(string text, bool value, System.Action<bool>? changed = null)

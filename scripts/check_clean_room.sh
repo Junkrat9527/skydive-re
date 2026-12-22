@@ -5,7 +5,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-PATTERN='0x100e|内部 REA|1002552|Ghidra|/Users/iroam|26\.1214'
+PATTERN='0x100e|内部 REA|1002552|Ghidra|/Users/[A-Za-z0-9._-]+|26\.1214'
 MATCHES=$(grep -RInE "$PATTERN" . \
   --exclude-dir=.git \
   --exclude-dir=.build \

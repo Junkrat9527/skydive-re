@@ -299,8 +299,8 @@ public final class ActionSafetyReviewer {
                 heldModifiers.removeAll()
             }
             return .allow
-        case .click, .doubleClick, .rightClick, .middleClick, .clickCount, .confirmAction,
-             .drag, .dragPath, .focus, .scroll, .move, .moveRelative,
+        case .click, .doubleClick, .rightClick, .middleClick, .clickCount, .clickAtCursor, .confirmAction,
+             .drag, .dragPath, .dragFromCursor, .focus, .scroll, .move, .moveRelative,
              .axPress, .axFocus, .axSelect, .axShowMenu, .axConfirm, .axRaiseWindow:
             // 切换到界面其他位置/操作后，旧的输入累积不再视为同一条命令。
             accumulatedTypedText = ""

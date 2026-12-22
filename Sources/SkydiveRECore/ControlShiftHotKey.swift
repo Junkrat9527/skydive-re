@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import ApplicationServices
 import CoreGraphics
 
 /// Ctrl + Shift 按住说话（PTT）状态机（纯逻辑，可离线自测）。
@@ -189,6 +190,9 @@ public final class ControlShiftHotKey {
     private let ownPID = Int64(getpid())
     private let debugEnabled: Bool
     private let debugLogURL: URL?
+    private let systemAccessProvider: () -> Bool
+    /// 启动审计/自测用：是否因为输入监控与辅助功能均未授权而跳过全局监听与事件 tap。
+    public private(set) var didSkipGlobalBackendsForAuthorization = false
 
     public init?(
         pressDebounce: TimeInterval = ControlShiftHotKey.defaultPressDebounce,
@@ -196,6 +200,7 @@ public final class ControlShiftHotKey {
         pollInterval: TimeInterval? = ControlShiftHotKey.defaultPollInterval,
         installSystemBackends: Bool = true,
         flagsProvider: (() -> CGEventFlags)? = nil,
+        systemAccessProvider: (() -> Bool)? = nil,
         onPress: @escaping () -> Void,
         onRelease: @escaping () -> Void
     ) {
@@ -204,6 +209,10 @@ public final class ControlShiftHotKey {
         self.state = ControlShiftPTTState(pressDebounce: pressDebounce, releaseDebounce: releaseDebounce)
         self.flagsProvider = flagsProvider ?? {
             CGEventSource.flagsState(.combinedSessionState)
+        }
+        // 默认只用无弹窗预检；未授权时不注册全局 monitor / CGEventTap，避免启动或重建热键触发 TCC。
+        self.systemAccessProvider = systemAccessProvider ?? {
+            SystemInputAuthorization.isAuthorizedForGlobalInput
         }
         self.pollInterval = pollInterval
         self.hasInjectedFlagsProvider = flagsProvider != nil
@@ -262,6 +271,9 @@ public final class ControlShiftHotKey {
         if hasInjectedFlagsProvider && pollInterval == nil && eventTap == nil && globalMonitor == nil && localMonitor == nil {
             parts.append("注入flags测试")
         }
+        if didSkipGlobalBackendsForAuthorization {
+            parts.append("全局后端跳过(输入监控/辅助功能未授权)")
+        }
         return parts.isEmpty ? "无可用输入源" : parts.joined(separator: " + ")
     }
 
@@ -270,6 +282,8 @@ public final class ControlShiftHotKey {
         timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(5))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
+            // 本 App 注入窗口内跳过 flags 轮询，避免合成 Ctrl/Shift 触发语音热键。
+            guard !SyntheticInputActivity.shared.isActiveOrRecent() else { return }
             let flags = self.flagsProvider()
             self.modifiers.cgFlags = flags
             self.applyLocked(comboDown: self.computeComboDownLocked(), source: "poll")
@@ -279,13 +293,21 @@ public final class ControlShiftHotKey {
     }
 
     private func registerSystemBackends() {
-        // NSEvent 全局/本地 flagsChanged：CGEventTap 不可用时的最后兜底。
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged]) { [weak self] event in
-            self?.process(event)
-        }
+        // 本地 monitor 只接收本应用事件，不需要输入监控/辅助功能权限，也不会触发 TCC；
+        // 始终保留它 + 20ms flags 轮询作为无权限时的降级后端。
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged]) { [weak self] event in
             self?.process(event)
             return event
+        }
+        // 全局 monitor 与 listen-only CGEventTap 在未授权时调用可能触发系统 TCC 弹窗；
+        // 这里先用无弹窗预检，未授权直接跳过，等待用户从权限引导主动授权或轮询后端继续工作。
+        guard systemAccessProvider() else {
+            didSkipGlobalBackendsForAuthorization = true
+            return
+        }
+        // NSEvent 全局/本地 flagsChanged：CGEventTap 不可用时的最后兜底。
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged]) { [weak self] event in
+            self?.process(event)
         }
         registerEventTap()
     }
@@ -331,8 +353,14 @@ public final class ControlShiftHotKey {
             return
         }
         guard type == .flagsChanged || type == .keyDown || type == .keyUp else { return }
-        // 忽略本进程通过 CGEventPost 注入的合成事件。
-        if event.getIntegerValueField(.eventSourceUnixProcessID) == ownPID { return }
+        // 忽略本 App / 其它进程 / 非 HID 来源的合成事件（含带 userData 标记的 CGEventPost 注入）。
+        guard !shouldIgnoreTapEvent(event) else {
+            if debugEnabled {
+                let origin = SyntheticEventMarker.classify(event: event, ownPID: ownPID)
+                debugLog("tap ignored synthetic origin=\(origin)")
+            }
+            return
+        }
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         let flags = event.flags
         let autorepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
@@ -351,6 +379,16 @@ public final class ControlShiftHotKey {
             }
             self.applyKeyEventLocked(type: capturedType, keyCode: keyCode, cgFlags: flags, autorepeat: autorepeat)
         }
+    }
+
+    /// 供自测/审计：CGEventTap 是否应忽略该事件（合成来源一律忽略）。
+    public func shouldIgnoreTapEvent(_ event: CGEvent) -> Bool {
+        !SyntheticEventMarker.isPhysicalEvent(event, ownPID: ownPID)
+    }
+
+    /// 供自测/审计：NSEvent 兜底后端是否应忽略该事件（合成来源一律忽略）。
+    public func shouldIgnoreNSEvent(_ event: NSEvent?) -> Bool {
+        !SyntheticEventMarker.isPhysicalNSEvent(event, ownPID: ownPID)
     }
 
     private func applyKeyEventLocked(type: CGEventType, keyCode: Int64, cgFlags: CGEventFlags, autorepeat: Bool) {
@@ -484,6 +522,11 @@ public final class ControlShiftHotKey {
 
     private func process(_ event: NSEvent) {
         guard event.type == .flagsChanged else { return }
+        // 过滤本 App 注入的合成 flagsChanged（NSEvent 兜底后端）。
+        guard !shouldIgnoreNSEvent(event) else {
+            if debugEnabled { debugLog("nsevent ignored synthetic flagsChanged") }
+            return
+        }
         let keyCode = Int64(event.keyCode)
         let nsFlags = event.modifierFlags
         let hasTap = eventTap != nil

@@ -7,6 +7,58 @@ public enum InkTool: String, Codable, CaseIterable, Sendable {
     case pen
     case highlighter
     case eraser
+
+    /// 兼容公开线索中的 pen2..pen7 / bg / selection / text1 等工具名（本地映射到现有三类）。
+    public static func normalized(_ raw: String?) -> InkTool {
+        let value = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if value.hasPrefix("pen") { return .pen }
+        if value == "highlighter" || value == "bg" || value == "marker" { return .highlighter }
+        if value == "eraser" { return .eraser }
+        return .pen
+    }
+}
+
+/// 公开墨迹手势线索：stroke/hold/lift/move/down/on/off/copy/cut/paste；
+/// 本地补充 clear/undo/redo/erase/select 作为 clean-room 编辑语义。
+public enum InkGesture: String, Codable, CaseIterable, Sendable {
+    case stroke
+    case hold
+    case lift
+    case move
+    case down
+    case on
+    case off
+    case copy
+    case cut
+    case paste
+    case clear
+    case undo
+    case redo
+    case erase
+    case select
+
+    public init?(raw: String?) {
+        let value = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !value.isEmpty else { return nil }
+        switch value {
+        case "stroke", "draw", "paint": self = .stroke
+        case "hold": self = .hold
+        case "lift", "up": self = .lift
+        case "move": self = .move
+        case "down": self = .down
+        case "on": self = .on
+        case "off": self = .off
+        case "copy": self = .copy
+        case "cut": self = .cut
+        case "paste": self = .paste
+        case "clear", "clearall": self = .clear
+        case "undo": self = .undo
+        case "redo": self = .redo
+        case "erase", "erasearea", "selection": self = .erase
+        case "select": self = .select
+        default: return nil
+        }
+    }
 }
 
 public struct InkPoint: Codable, Equatable, Sendable {
@@ -62,6 +114,105 @@ public struct InkStroke: Codable, Equatable, Sendable {
     }
 
     public var isEraser: Bool { tool == .eraser }
+}
+
+/// 公共平滑工具：墨迹与 line/path/polyline 共用中点二次贝塞尔（C1 连续），支持按进度生长。
+public enum StrokeSmoothing {
+    /// 按折线长度裁剪到 progress（0...1），保留首点与插值终点。
+    public static func trimmed(_ points: [CGPoint], progress: Double) -> [CGPoint] {
+        guard !points.isEmpty else { return [] }
+        let t = max(0, min(1, progress.isFinite ? progress : 1))
+        if t >= 0.999 { return points }
+        guard points.count >= 2 else { return t > 0 ? points : [] }
+        guard t > 0.0001 else { return [points[0]] }
+        var lengths: [CGFloat] = []
+        var total: CGFloat = 0
+        for i in 1..<points.count {
+            let d = hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y)
+            lengths.append(d)
+            total += d
+        }
+        guard total > 0.0001 else { return [points[0]] }
+        let target = total * CGFloat(t)
+        var result: [CGPoint] = [points[0]]
+        var acc: CGFloat = 0
+        for i in 1..<points.count {
+            let seg = lengths[i - 1]
+            if acc + seg <= target {
+                result.append(points[i])
+                acc += seg
+                if acc >= target - 0.0001 { break }
+            } else {
+                let remain = max(0, target - acc)
+                let ratio = seg > 0 ? remain / seg : 0
+                let p = CGPoint(x: points[i - 1].x + (points[i].x - points[i - 1].x) * ratio,
+                                y: points[i - 1].y + (points[i].y - points[i - 1].y) * ratio)
+                result.append(p)
+                break
+            }
+        }
+        return result
+    }
+
+    /// 生成平滑 CGPath（中点二次贝塞尔；1 点返回 nil 由调用方画圆点）。
+    public static func path(for points: [CGPoint], progress: Double = 1) -> CGPath? {
+        let pts = trimmed(points, progress: progress)
+        guard pts.count >= 2 else { return nil }
+        func mid(_ a: CGPoint, _ b: CGPoint) -> CGPoint {
+            CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
+        }
+        let path = CGMutablePath()
+        path.move(to: pts[0])
+        if pts.count == 2 {
+            path.addLine(to: pts[1])
+            return path
+        }
+        path.addLine(to: mid(pts[0], pts[1]))
+        for i in 1..<(pts.count - 1) {
+            path.addQuadCurve(to: mid(pts[i], pts[i + 1]), control: pts[i])
+        }
+        path.addLine(to: pts[pts.count - 1])
+        return path
+    }
+}
+
+/// 模型墨迹点压力/时间推导：无显式压力时按相邻采样间距估计速度（越慢越粗），
+/// 输出确定性且平滑的 pressure/time，不再全部硬编码 0.5。
+public enum InkPressureSynthesizer {
+    public static func synthesize(points: [CGPoint], baseWidth: Double = 4, baseSpeed: Double? = nil) -> [InkPoint] {
+        guard !points.isEmpty else { return [] }
+        if points.count == 1 {
+            return [InkPoint(x: Double(points[0].x), y: Double(points[0].y), pressure: 0.62, time: 0)]
+        }
+        let safeWidth = max(0.5, min(64, baseWidth.isFinite ? baseWidth : 4))
+        let referenceStep = max(6.0, safeWidth * 4.5)
+        let speed = (baseSpeed ?? 720).isFinite ? max(60, baseSpeed ?? 720) : 720
+        var rawPressures: [Double] = []
+        var times: [Double] = [0]
+        var cumulative = 0.0
+        rawPressures.append(0.62)
+        for i in 1..<points.count {
+            let prev = points[i - 1], cur = points[i]
+            let step = Double(hypot(cur.x - prev.x, cur.y - prev.y))
+            cumulative += step
+            // 采样间距大通常代表移动快 → 压力轻；间距小 → 压力重。首尾略收锋。
+            let normalized = min(1.2, step / referenceStep)
+            var pressure = 0.84 - normalized * 0.46
+            if i == points.count - 1 { pressure *= 0.92 }
+            rawPressures.append(max(0.22, min(0.92, pressure)))
+            times.append(cumulative / speed)
+        }
+        // 3 点滑动平均，避免单点抖动。
+        var pressures = rawPressures
+        if rawPressures.count >= 3 {
+            for i in 1..<(rawPressures.count - 1) {
+                pressures[i] = rawPressures[i - 1] * 0.25 + rawPressures[i] * 0.5 + rawPressures[i + 1] * 0.25
+            }
+        }
+        return (0..<points.count).map { i in
+            InkPoint(x: Double(points[i].x), y: Double(points[i].y), pressure: pressures[i], time: times[i])
+        }
+    }
 }
 
 /// 记录、序列化与回放的墨迹文档；与视图解耦便于离线自测。
@@ -125,6 +276,88 @@ public struct InkDocument: Codable, Equatable, Sendable {
         return strokes.count != before
     }
 
+    /// 按点附近命中删除（橡皮手势/编辑）。
+    @discardableResult
+    public mutating func erase(near point: CGPoint, radius: Double) -> Int {
+        let r2 = radius * radius
+        let before = strokes.count
+        strokes.removeAll { stroke in
+            stroke.points.contains { p in
+                let dx = p.x - point.x, dy = p.y - point.y
+                return dx * dx + dy * dy <= r2
+            }
+        }
+        return before - strokes.count
+    }
+
+    /// 按点附近选中笔触（copy/cut 目标）；返回命中的笔触 ID。
+    public func strokeIDs(near point: CGPoint, radius: Double) -> [UUID] {
+        let r2 = radius * radius
+        return strokes.compactMap { stroke in
+            let hit = stroke.points.contains { p in
+                let dx = p.x - point.x, dy = p.y - point.y
+                return dx * dx + dy * dy <= r2
+            }
+            return hit ? stroke.id : nil
+        }
+    }
+
+    /// 取出并删除指定笔触（cut）；返回被剪切的副本供剪贴板保存。
+    public mutating func cut(ids: Set<UUID>) -> [InkStroke] {
+        let removed = strokes.filter { ids.contains($0.id) }
+        guard !removed.isEmpty else { return [] }
+        strokes.removeAll { ids.contains($0.id) }
+        return removed
+    }
+
+    /// 粘贴笔触（重新分配 id，避免与现有冲突）。
+    @discardableResult
+    public mutating func paste(_ pasted: [InkStroke], offset: CGPoint = .zero) -> [InkStroke] {
+        let newStrokes = pasted.map { stroke -> InkStroke in
+            var copy = stroke
+            copy.id = UUID()
+            copy.points = copy.points.map { p in
+                InkPoint(x: p.x + Double(offset.x), y: p.y + Double(offset.y), pressure: p.pressure, time: p.time)
+            }
+            return copy
+        }
+        strokes.append(contentsOf: newStrokes)
+        return newStrokes
+    }
+
+    /// 平移指定笔触（selection 后 move）。
+    @discardableResult
+    public mutating func move(ids: Set<UUID>, dx: Double, dy: Double) -> Int {
+        guard dx.isFinite, dy.isFinite else { return 0 }
+        var moved = 0
+        for index in strokes.indices where ids.contains(strokes[index].id) {
+            strokes[index].points = strokes[index].points.map { p in
+                InkPoint(x: p.x + dx, y: p.y + dy, pressure: p.pressure, time: p.time)
+            }
+            moved += 1
+        }
+        return moved
+    }
+
+    /// 修改指定笔触颜色。
+    @discardableResult
+    public mutating func setColor(ids: Set<UUID>, color: String) -> Int {
+        var changed = 0
+        for index in strokes.indices where ids.contains(strokes[index].id) {
+            strokes[index].color = color
+            changed += 1
+        }
+        return changed
+    }
+
+    /// 按矩形区域选中/删除（公开 selection 工具语义的本地等价）。
+    public func strokeIDs(in rect: CGRect) -> [UUID] {
+        strokes.compactMap { stroke in
+            let hit = stroke.points.contains { rect.contains(CGPoint(x: $0.x, y: $0.y)) }
+            return hit ? stroke.id : nil
+        }
+    }
+
     public func encoded() -> Data? {
         try? JSONEncoder().encode(self)
     }
@@ -176,27 +409,105 @@ public struct InkDocument: Codable, Equatable, Sendable {
 
     private static func renderRaw(_ strokes: [InkStroke], in ctx: CGContext, origin: CGPoint) {
         for stroke in strokes where stroke.points.count >= 1 {
-            let color = Self.color(stroke.color, alpha: stroke.tool == .highlighter ? 0.28 : 0.95)
+            let isHighlighter = stroke.tool == .highlighter
+            let isEraser = stroke.tool == .eraser
+            let alpha: CGFloat = isEraser ? 0.34 : (isHighlighter ? 0.24 : 0.95)
+            let color = Self.color(stroke.color, alpha: alpha)
+            let baseWidth = CGFloat(stroke.width) * (isHighlighter ? 2.4 : (isEraser ? 1.25 : 1.0))
+            func pressureWidth(_ pressure: Double, taper: CGFloat = 1) -> CGFloat {
+                let p = CGFloat(max(0, min(1, pressure)))
+                return max(0.75, baseWidth * (0.38 + p * 1.02) * taper)
+            }
+            let pts = stroke.points.map { CGPoint(x: $0.x - origin.x, y: $0.y - origin.y) }
+
+            if isEraser {
+                // 橡皮轨迹视觉：柔和半透明白色擦除带（实际数据结构仍由 InkDocument.add 擦除笔触）。
+                ctx.saveGState()
+                ctx.setStrokeColor(NSColor.white.withAlphaComponent(alpha).cgColor)
+                ctx.setFillColor(NSColor.white.withAlphaComponent(alpha).cgColor)
+                ctx.setLineCap(.round)
+                ctx.setLineJoin(.round)
+                ctx.setLineWidth(baseWidth)
+                if pts.count == 1 {
+                    let r = baseWidth / 2
+                    ctx.fillEllipse(in: CGRect(x: pts[0].x - r, y: pts[0].y - r, width: r * 2, height: r * 2))
+                } else if let path = StrokeSmoothing.path(for: pts) {
+                    ctx.addPath(path)
+                    ctx.strokePath()
+                }
+                ctx.restoreGState()
+                continue
+            }
+
             ctx.saveGState()
             ctx.setStrokeColor(color.cgColor)
             ctx.setFillColor(color.cgColor)
             ctx.setLineCap(.round)
             ctx.setLineJoin(.round)
-            let baseWidth = CGFloat(stroke.width) * (stroke.tool == .highlighter ? 2.2 : 1.0)
-            let pts = stroke.points.map { CGPoint(x: $0.x - origin.x, y: $0.y - origin.y) }
+            if isHighlighter {
+                // 荧光笔：更宽、低透明度、柔和叠加（不使用私有混合/材质）。
+                ctx.setBlendMode(.normal)
+            }
             if pts.count == 1 {
                 let r = baseWidth / 2
                 ctx.fillEllipse(in: CGRect(x: pts[0].x - r, y: pts[0].y - r, width: r * 2, height: r * 2))
+            } else if pts.count == 2 {
+                let pressure = (stroke.points[0].pressure + stroke.points[1].pressure) / 2
+                let width = pressureWidth(pressure)
+                // 钢笔双层轻量笔锋：宽而淡的晕边 + 实色核心（纯代码，不搬素材）。
+                if !isHighlighter && !isEraser {
+                    ctx.setLineWidth(width * 1.32)
+                    ctx.setStrokeColor(color.withAlphaComponent(color.alphaComponent * 0.22).cgColor)
+                    ctx.move(to: pts[0])
+                    ctx.addLine(to: pts[1])
+                    ctx.strokePath()
+                    ctx.setStrokeColor(color.cgColor)
+                }
+                ctx.setLineWidth(width)
+                ctx.move(to: pts[0])
+                ctx.addLine(to: pts[1])
+                ctx.strokePath()
             } else {
-                // 逐段按压力调粗细（公开 CoreGraphics 路径）。
-                for i in 1..<pts.count {
-                    let p0 = pts[i - 1], p1 = pts[i]
-                    let pressure = CGFloat((stroke.points[i - 1].pressure + stroke.points[i].pressure) / 2)
-                    ctx.setLineWidth(max(0.75, baseWidth * (0.45 + pressure * 0.9)))
-                    ctx.move(to: p0)
-                    ctx.addLine(to: p1)
+                // 中点二次贝塞尔平滑：每段以上一/下一点的中点为端点、当前点为控制点，
+                // 形成连续 C1 曲线，避免逐段折线的折角；宽度按各点压力插值（公开 CoreGraphics 路径）。
+                func midpoint(_ a: InkPoint, _ b: InkPoint) -> CGPoint {
+                    CGPoint(x: CGFloat((a.x + b.x) / 2) - origin.x, y: CGFloat((a.y + b.y) / 2) - origin.y)
+                }
+                let firstWidth = pressureWidth(stroke.points[0].pressure, taper: isHighlighter ? 1 : 0.82)
+                let lastIndex = pts.count - 1
+                let lastWidth = pressureWidth(stroke.points[lastIndex].pressure, taper: isHighlighter ? 1 : 0.78)
+                // 先画整条柔和晕边（仅钢笔，轻微笔锋/墨韵；低透明度不影响主色）。
+                if !isHighlighter {
+                    ctx.setLineWidth(baseWidth * 1.22)
+                    ctx.setStrokeColor(color.withAlphaComponent(color.alphaComponent * 0.18).cgColor)
+                    ctx.move(to: pts[0])
+                    ctx.addLine(to: midpoint(stroke.points[0], stroke.points[1]))
+                    for i in 1..<(pts.count - 1) {
+                        ctx.move(to: midpoint(stroke.points[i - 1], stroke.points[i]))
+                        ctx.addQuadCurve(to: midpoint(stroke.points[i], stroke.points[i + 1]), control: pts[i])
+                        ctx.strokePath()
+                    }
+                    ctx.move(to: midpoint(stroke.points[lastIndex - 1], stroke.points[lastIndex]))
+                    ctx.addLine(to: pts[lastIndex])
+                    ctx.strokePath()
+                    ctx.setStrokeColor(color.cgColor)
+                }
+                ctx.setLineWidth(firstWidth)
+                ctx.move(to: pts[0])
+                ctx.addLine(to: midpoint(stroke.points[0], stroke.points[1]))
+                ctx.strokePath()
+                for i in 1..<(pts.count - 1) {
+                    let pressure = stroke.points[i].pressure
+                    let taper: CGFloat = isHighlighter ? 1 : (i == 1 || i == pts.count - 2 ? 0.94 : 1)
+                    ctx.setLineWidth(pressureWidth(pressure, taper: taper))
+                    ctx.move(to: midpoint(stroke.points[i - 1], stroke.points[i]))
+                    ctx.addQuadCurve(to: midpoint(stroke.points[i], stroke.points[i + 1]), control: pts[i])
                     ctx.strokePath()
                 }
+                ctx.setLineWidth(lastWidth)
+                ctx.move(to: midpoint(stroke.points[lastIndex - 1], stroke.points[lastIndex]))
+                ctx.addLine(to: pts[lastIndex])
+                ctx.strokePath()
             }
             ctx.restoreGState()
         }

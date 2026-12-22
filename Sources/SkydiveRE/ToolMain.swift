@@ -255,6 +255,7 @@ func outcomeText(_ outcome: ExecutionOutcome) -> String {
     case .dryRun(let detail): return "[DRY-RUN] \(detail)"
     case .executed(let detail): return "[EXECUTED] \(detail)"
     case .blocked(let reason): return "[BLOCKED] \(reason)"
+    case .stopped(let reason): return "[STOPPED] \(reason)"
     case .done(let message): return "[DONE] \(message)"
     case .failed(let reason): return "[FAILED] \(reason)"
     }
@@ -357,6 +358,7 @@ struct CLIFrame {
     let bounds: CGRect
     let fingerprint: FrameFingerprint?
     var displayContext: ScreenshotContext? = nil
+    var capturedAt: Date? = nil
 }
 
 /// 从 CLI 参数构造显示器选择请求：--display mouse|main|<uuid|id>，--no-cursor 关闭光标合成。
@@ -462,7 +464,7 @@ struct SkydiveREMain {
                 return
             }
             if args.flags.contains("--version") || args.command == "version" {
-                print("skydive-re 0.4.0 (macOS 15.6.1 clean-room Phase 11, swiftc build)")
+                print("skydive-re 0.5.0 (macOS 15.6.1 clean-room, swiftc build)")
                 return
             }
             if args.command == "ui" {
@@ -892,6 +894,7 @@ struct SkydiveREMain {
         var width: Int
         var height: Int
         var displayContext: ScreenshotContext?
+        var capturedAt: Date?
         if let imagePath = args.options["--image"] {
             let loaded = try loadImageFile(imagePath)
             imageJPEG = loaded.data
@@ -913,6 +916,7 @@ struct SkydiveREMain {
             width = captured.pixelWidth
             height = captured.pixelHeight
             displayContext = ScreenshotContext(captured: captured, displays: ScreenCaptureService.onlineDisplays())
+            capturedAt = captured.capturedAt
             if let out = args.options["--out"] {
                 try writeJPEG(captured.jpegData, to: out)
                 print("截图已保存: \(out)")
@@ -928,6 +932,11 @@ struct SkydiveREMain {
         } else if let payload = axContext.payload {
             print("AX 上下文已注入: \(payload.includedNodes)/\(payload.totalNodes) 元素，\(payload.charCount) 字符，truncated=\(payload.truncated)")
         }
+        let askFrameContext = OfficialFrameContext.live(
+            frameCapturedAt: capturedAt,
+            heldModifiers: HeldModifierSnapshot.currentSystemModifiers(),
+            customInstructions: preferences.customInstructions
+        )
         let reply = try await client.send(
             task: task,
             imageJPEG: imageJPEG,
@@ -939,7 +948,8 @@ struct SkydiveREMain {
             customInstructions: preferences.customInstructions,
             modelSpeed: preferences.modelSpeed,
             displayContext: displayContext,
-            accessibilityContext: axContext.payload
+            accessibilityContext: axContext.payload,
+            frameContext: askFrameContext
         )
         print("模型返回 HTTP \(reply.httpStatus)，耗时 \(String(format: "%.2f", reply.elapsed))s")
         print("模型原始输出:")
@@ -1045,10 +1055,14 @@ struct SkydiveREMain {
 
         let sessionStarted = Date()
         var pendingFrame: CLIFrame?
+        var consecutiveUnchangedRounds = 0
+        var consecutiveProgressWaitRounds = 0
+        var progressWaitActive = false
         var endReason = "达到最大轮数"
 
         do {
         for step in 1...maxSteps {
+            progressWaitActive = false
             if stop.shouldStop {
                 print("已停止（连续两次 Esc 或停止请求）")
                 endReason = "用户停止"
@@ -1077,7 +1091,8 @@ struct SkydiveREMain {
                     height: captured.pixelHeight,
                     bounds: captured.displayBounds,
                     fingerprint: captured.fingerprint,
-                    displayContext: ScreenshotContext(captured: captured, displays: ScreenCaptureService.onlineDisplays())
+                    displayContext: ScreenshotContext(captured: captured, displays: ScreenCaptureService.onlineDisplays()),
+                    capturedAt: captured.capturedAt
                 )
                 print("抓屏: 原始 \(captured.originalWidth)x\(captured.originalHeight) -> \(frame.width)x\(frame.height)，\(frame.data.count) 字节 · \(captured.displayLabel) cursorOnSelected=\(captured.cursorOnSelectedDisplay)")
             }
@@ -1110,6 +1125,11 @@ struct SkydiveREMain {
             }
             let reply: ModelReply
             do {
+                let cliFrameContext = OfficialFrameContext.live(
+                    frameCapturedAt: frame.capturedAt,
+                    heldModifiers: HeldModifierSnapshot.currentSystemModifiers(),
+                    customInstructions: preferences.customInstructions
+                )
                 reply = try await client.send(
                     task: task,
                     imageJPEG: frame.data,
@@ -1122,7 +1142,8 @@ struct SkydiveREMain {
                     modelSpeed: preferences.modelSpeed,
                     displayContext: frame.displayContext,
                     notesContext: notesPayload,
-                    accessibilityContext: axContext.payload
+                    accessibilityContext: axContext.payload,
+                    frameContext: cliFrameContext
                 )
             } catch let error as ModelError {
                 fputs("模型请求失败: \(error.localizedDescription)\n", stderr)
@@ -1153,7 +1174,12 @@ struct SkydiveREMain {
                 environment: InputExecutorEnvironment(
                     lastPhysicalInputProvider: { physicalMonitor.lastPhysicalInputTimestamp() },
                     cancelProvider: { stop.shouldStop },
-                    auditLog: { line in print(line) }
+                    auditLog: { line in print(line) },
+                    lastExternalTargetPIDProvider: { ExternalApplicationTracker.shared.lastPID() },
+                    targetPIDAtPointProvider: { point in
+                        WindowTargetResolver.ownerPID(at: point, excluding: Int32(getpid()))
+                    },
+                    externalTargetObserver: { pid in ExternalApplicationTracker.shared.record(pid) }
                 ),
                 safetyReviewer: cliSafetyReviewer,
                 notesHandler: WorkspaceNotesActionHandler(workspace: workspace, taskID: workspaceRecord.id)
@@ -1161,6 +1187,7 @@ struct SkydiveREMain {
 
             var stopRound = false
             var roundEndReason: String?
+            var roundExecutedActions: [Action] = []
             for (index, action) in reply.actions.enumerated() {
                 if stop.shouldStop {
                     print("已停止（连续两次 Esc 或停止请求）")
@@ -1180,9 +1207,45 @@ struct SkydiveREMain {
                 checkpoint.updatedAt = Date()
                 workspace.checkpointStore.save(checkpoint)
                 switch record.outcome {
-                case .done:
+                case .stopped(let reason):
                     stopRound = true
-                    roundEndReason = "模型 done"
+                    roundEndReason = "安全停止：\(reason)"
+                case .done(let message):
+                    let previousProgressRounds = TaskLoopPolicy.isProgressMessage(message, task: task)
+                        ? consecutiveProgressWaitRounds : 0
+                    let decision = TaskLoopPolicy.doneDecision(
+                        priorActions: roundExecutedActions,
+                        message: message,
+                        task: task,
+                        consecutiveProgressRounds: previousProgressRounds
+                    )
+                    switch decision {
+                    case .deferUntilVerified(let progress):
+                        let progressText = (progress ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let isProgress = TaskLoopPolicy.isProgressMessage(message, task: task)
+                        if isProgress { consecutiveProgressWaitRounds += 1 } else { consecutiveProgressWaitRounds = 0 }
+                        let prefix = TaskLoopPolicy.hasInterfaceAction(roundExecutedActions) ? "界面动作后输出 done" : "输出加载/等待进度 done"
+                        let line = "第\(step)轮\(prefix)「\(progressText.isEmpty ? "(无文本)" : progressText)」：仅作为进度提示，不结束任务；继续下一轮抓新截图确认"
+                        print(line)
+                        history.append(line)
+                        checkpoint.lastActionSummary = line
+                        progressWaitActive = isProgress
+                    case .waitForUser(let reason):
+                        let waitMessage = TaskLoopPolicy.waitForUserDisplayMessage(for: reason)
+                        let line = "第\(step)轮模型请求用户处理「\(reason)」：暂停并保存原任务「\(task)」断点，不标记完成"
+                        print(line)
+                        print(waitMessage)
+                        history.append(line)
+                        checkpoint.waitingForUserReason = reason
+                        checkpoint.lastActionSummary = line
+                        stopRound = true
+                        roundEndReason = "等待用户处理"
+                        progressWaitActive = false
+                    case .complete:
+                        stopRound = true
+                        roundEndReason = "模型 done"
+                        progressWaitActive = false
+                    }
                 case .blocked(let reason):
                     print("安全闸门/权限阻断，停止后续动作: \(reason)")
                     stopRound = true
@@ -1194,6 +1257,7 @@ struct SkydiveREMain {
                 default:
                     break
                 }
+                roundExecutedActions.append(action)
                 if stopRound { break }
             }
 
@@ -1209,6 +1273,7 @@ struct SkydiveREMain {
                     endReason = roundEndReason
                     switch roundEndReason {
                     case "模型 done": taskStatus = "completed"
+                    case "等待用户处理": taskStatus = TaskCheckpoint.statusPaused
                     case "安全阻断": taskStatus = TaskCheckpoint.statusBlocked
                     case "动作失败": taskStatus = TaskCheckpoint.statusFailed
                     default: taskStatus = TaskCheckpoint.statusStopped
@@ -1245,7 +1310,8 @@ struct SkydiveREMain {
                         height: captured.pixelHeight,
                         bounds: captured.displayBounds,
                         fingerprint: captured.fingerprint,
-                        displayContext: ScreenshotContext(captured: captured, displays: ScreenCaptureService.onlineDisplays())
+                        displayContext: ScreenshotContext(captured: captured, displays: ScreenCaptureService.onlineDisplays()),
+                        capturedAt: captured.capturedAt
                     )
                 }
                 continue
@@ -1286,7 +1352,8 @@ struct SkydiveREMain {
                         height: captured.pixelHeight,
                         bounds: captured.displayBounds,
                         fingerprint: captured.fingerprint,
-                        displayContext: ScreenshotContext(captured: captured, displays: ScreenCaptureService.onlineDisplays())
+                        displayContext: ScreenshotContext(captured: captured, displays: ScreenCaptureService.onlineDisplays()),
+                        capturedAt: captured.capturedAt
                     )
                 }
                 continue
@@ -1302,6 +1369,7 @@ struct SkydiveREMain {
                 threshold: changeThreshold,
                 request: selectionRequest
             ) {
+                consecutiveUnchangedRounds = 0
                 print("画面变化: 指纹差异 \(String(format: "%.2f", change.diff)) > 阈值 \(changeThreshold)，采用新画面")
                 pendingFrame = CLIFrame(
                     data: change.image.jpegData,
@@ -1309,13 +1377,23 @@ struct SkydiveREMain {
                     height: change.image.pixelHeight,
                     bounds: change.image.displayBounds,
                     fingerprint: change.image.fingerprint,
-                    displayContext: ScreenshotContext(captured: change.image, displays: ScreenCaptureService.onlineDisplays())
+                    displayContext: ScreenshotContext(captured: change.image, displays: ScreenCaptureService.onlineDisplays()),
+                    capturedAt: change.image.capturedAt
                 )
             } else {
-                print("画面在 \(changeTimeout)s 内未检测到变化（阈值 \(changeThreshold)），结束循环。")
-                endReason = "画面无变化"
-                taskStatus = TaskCheckpoint.statusPaused
-                break
+                consecutiveUnchangedRounds += 1
+                let required = TaskLoopPolicy.unchangedRoundsBeforePause(maxSteps: maxSteps)
+                if TaskLoopPolicy.shouldPauseAfterUnchanged(consecutiveUnchangedRounds: consecutiveUnchangedRounds, maxSteps: maxSteps, progressWaitActive: progressWaitActive) {
+                    print("画面在 \(changeTimeout)s 内连续 \(consecutiveUnchangedRounds)/\(required) 轮未检测到变化（阈值 \(changeThreshold)），结束循环。")
+                    endReason = "画面无变化"
+                    taskStatus = TaskCheckpoint.statusPaused
+                    break
+                } else {
+                    let reason = progressWaitActive ? "加载/等待进度中，画面暂未变化" : "画面暂时无变化"
+                    print("画面在 \(changeTimeout)s 内\(reason)（连续 \(consecutiveUnchangedRounds)/\(required) 轮，阈值 \(changeThreshold)），继续下一轮观察。")
+                    if progressWaitActive { consecutiveUnchangedRounds = 0 }
+                    continue
+                }
             }
         }
         } catch {
@@ -1478,6 +1556,15 @@ struct SkydiveREMain {
         guard var plan = store.prepareResume(id: found.id, extendSteps: extend) else {
             throw CLIError.message("检查点不可恢复: \(found.id)")
         }
+        if found.isWaitingForUser {
+            plan = TaskUserWaitRecovery.attachResumeContext(
+                to: plan,
+                userText: nil,
+                screenChanged: false,
+                waitingReason: found.waitingForUserReason
+            )
+            store.save(plan)
+        }
         var maxSteps = max(plan.step + 1, plan.totalSteps)
         if let raw = args.options["--max-steps"], let n = Int(raw) {
             maxSteps = max(plan.step + 1, min(50, n))
@@ -1572,6 +1659,9 @@ struct SkydiveREMain {
             print("首轮使用显式 --image: \(imagePath) (\(loaded.width)x\(loaded.height))")
         }
         var pendingFrame: CLIFrame?
+        var consecutiveUnchangedRounds = 0
+        var consecutiveProgressWaitRounds = 0
+        var progressWaitActive = false
         var endReason = "达到最大轮数"
         var taskStatus = "completed"
         var stepsDone = plan.step
@@ -1579,6 +1669,7 @@ struct SkydiveREMain {
 
         do {
         for step in startStep...maxSteps {
+            progressWaitActive = false
             if stop.shouldStop {
                 endReason = "用户停止"
                 taskStatus = TaskCheckpoint.statusStopped
@@ -1607,7 +1698,8 @@ struct SkydiveREMain {
                     height: captured.pixelHeight,
                     bounds: captured.displayBounds,
                     fingerprint: captured.fingerprint,
-                    displayContext: ScreenshotContext(captured: captured, displays: ScreenCaptureService.onlineDisplays())
+                    displayContext: ScreenshotContext(captured: captured, displays: ScreenCaptureService.onlineDisplays()),
+                    capturedAt: captured.capturedAt
                 )
                 print("抓屏: \(frame.width)x\(frame.height)，\(frame.data.count) 字节 · \(captured.displayLabel)")
             }
@@ -1637,6 +1729,11 @@ struct SkydiveREMain {
             } else if let payload = axContext.payload {
                 print("AX 上下文: \(payload.includedNodes)/\(payload.totalNodes) 元素，\(payload.charCount) 字符，truncated=\(payload.truncated)")
             }
+            let resumeFrameContext = OfficialFrameContext.live(
+                frameCapturedAt: frame.capturedAt,
+                heldModifiers: HeldModifierSnapshot.currentSystemModifiers(),
+                customInstructions: runSettings.customInstructions
+            )
             let reply = try await client.send(
                 task: effectivePrompt,
                 imageJPEG: frame.data,
@@ -1649,7 +1746,8 @@ struct SkydiveREMain {
                 modelSpeed: runSettings.modelSpeed,
                 displayContext: frame.displayContext,
                 notesContext: notesPayload,
-                accessibilityContext: axContext.payload
+                accessibilityContext: axContext.payload,
+                frameContext: resumeFrameContext
             )
             print("模型: HTTP \(reply.httpStatus)，\(String(format: "%.2f", reply.elapsed))s，返回 \(reply.actions.count) 个动作")
 
@@ -1675,7 +1773,12 @@ struct SkydiveREMain {
                 environment: InputExecutorEnvironment(
                     lastPhysicalInputProvider: { physicalMonitor.lastPhysicalInputTimestamp() },
                     cancelProvider: { stop.shouldStop },
-                    auditLog: { line in print(line) }
+                    auditLog: { line in print(line) },
+                    lastExternalTargetPIDProvider: { ExternalApplicationTracker.shared.lastPID() },
+                    targetPIDAtPointProvider: { point in
+                        WindowTargetResolver.ownerPID(at: point, excluding: Int32(getpid()))
+                    },
+                    externalTargetObserver: { pid in ExternalApplicationTracker.shared.record(pid) }
                 ),
                 safetyReviewer: safetyReviewer,
                 notesHandler: WorkspaceNotesActionHandler(workspace: workspace, taskID: taskID)
@@ -1683,6 +1786,7 @@ struct SkydiveREMain {
 
             var stopRound = false
             var roundEndReason: String?
+            var roundExecutedActions: [Action] = []
             for (index, action) in reply.actions.enumerated() {
                 if stop.shouldStop {
                     stopRound = true
@@ -1701,9 +1805,45 @@ struct SkydiveREMain {
                 cp.updatedAt = Date()
                 store.save(cp)
                 switch record.outcome {
-                case .done:
+                case .stopped(let reason):
                     stopRound = true
-                    roundEndReason = "模型完成"
+                    roundEndReason = "安全停止：\(reason)"
+                case .done(let message):
+                    let previousProgressRounds = TaskLoopPolicy.isProgressMessage(message, task: plan.prompt)
+                        ? consecutiveProgressWaitRounds : 0
+                    let decision = TaskLoopPolicy.doneDecision(
+                        priorActions: roundExecutedActions,
+                        message: message,
+                        task: plan.prompt,
+                        consecutiveProgressRounds: previousProgressRounds
+                    )
+                    switch decision {
+                    case .deferUntilVerified(let progress):
+                        let progressText = (progress ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let isProgress = TaskLoopPolicy.isProgressMessage(message, task: plan.prompt)
+                        if isProgress { consecutiveProgressWaitRounds += 1 } else { consecutiveProgressWaitRounds = 0 }
+                        progressWaitActive = isProgress
+                        let prefix = TaskLoopPolicy.hasInterfaceAction(roundExecutedActions) ? "界面动作后输出 done" : "输出加载/等待进度 done"
+                        let line = "第\(step)轮\(prefix)「\(progressText.isEmpty ? "(无文本)" : progressText)」：仅作为进度提示，不结束任务；继续下一轮抓新截图确认"
+                        print(line)
+                        history.append(line)
+                        cp.lastActionSummary = line
+                    case .waitForUser(let reason):
+                        let waitMessage = TaskLoopPolicy.waitForUserDisplayMessage(for: reason)
+                        let line = "第\(step)轮模型请求用户处理「\(reason)」：暂停并保存原任务「\(plan.prompt)」断点，不标记完成"
+                        print(line)
+                        print(waitMessage)
+                        history.append(line)
+                        cp.waitingForUserReason = reason
+                        cp.lastActionSummary = line
+                        stopRound = true
+                        roundEndReason = "等待用户处理"
+                        progressWaitActive = false
+                    case .complete:
+                        stopRound = true
+                        roundEndReason = "模型完成"
+                        progressWaitActive = false
+                    }
                 case .blocked(let reason):
                     print("安全闸门/权限阻断，停止后续动作: \(reason)")
                     stopRound = true
@@ -1715,6 +1855,7 @@ struct SkydiveREMain {
                 default:
                     break
                 }
+                roundExecutedActions.append(action)
                 if stopRound { break }
             }
             stepsDone = step
@@ -1729,6 +1870,7 @@ struct SkydiveREMain {
                 endReason = roundEndReason ?? "The conversation ended"
                 switch endReason {
                 case "模型完成": taskStatus = TaskCheckpoint.statusCompleted
+                case "等待用户处理": taskStatus = TaskCheckpoint.statusPaused
                 case "安全阻断": taskStatus = TaskCheckpoint.statusBlocked
                 case "动作失败": taskStatus = TaskCheckpoint.statusFailed
                 default: taskStatus = TaskCheckpoint.statusStopped
@@ -1762,19 +1904,30 @@ struct SkydiveREMain {
                 threshold: changeThreshold,
                 request: selectionRequest
             ) {
+                consecutiveUnchangedRounds = 0
                 pendingFrame = CLIFrame(
                     data: change.image.jpegData,
                     width: change.image.pixelWidth,
                     height: change.image.pixelHeight,
                     bounds: change.image.displayBounds,
                     fingerprint: change.image.fingerprint,
-                    displayContext: ScreenshotContext(captured: change.image, displays: ScreenCaptureService.onlineDisplays())
+                    displayContext: ScreenshotContext(captured: change.image, displays: ScreenCaptureService.onlineDisplays()),
+                    capturedAt: change.image.capturedAt
                 )
             } else {
-                print("画面在 \(changeTimeout)s 内未检测到变化，结束循环。")
-                endReason = "画面无变化"
-                taskStatus = TaskCheckpoint.statusPaused
-                break
+                consecutiveUnchangedRounds += 1
+                let required = TaskLoopPolicy.unchangedRoundsBeforePause(maxSteps: maxSteps)
+                if TaskLoopPolicy.shouldPauseAfterUnchanged(consecutiveUnchangedRounds: consecutiveUnchangedRounds, maxSteps: maxSteps, progressWaitActive: progressWaitActive) {
+                    print("画面在 \(changeTimeout)s 内连续 \(consecutiveUnchangedRounds)/\(required) 轮未检测到变化，结束循环。")
+                    endReason = "画面无变化"
+                    taskStatus = TaskCheckpoint.statusPaused
+                    break
+                } else {
+                    let reason = progressWaitActive ? "加载/等待进度中，画面暂未变化" : "画面暂时无变化"
+                    print("画面在 \(changeTimeout)s 内\(reason)（连续 \(consecutiveUnchangedRounds)/\(required) 轮），继续下一轮观察。")
+                    if progressWaitActive { consecutiveUnchangedRounds = 0 }
+                    continue
+                }
             }
         }
         } catch let error as CaptureError {

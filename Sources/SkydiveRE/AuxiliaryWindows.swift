@@ -136,6 +136,7 @@ final class PermissionGuidePanel: AuxPanelController {
     private let onCloseOnboarding: () -> Void
     private let onOpenOnboarding: (() -> Void)?
     private var statusLabels: [PermissionKind: NSTextField] = [:]
+    private var feedbackLabel: NSTextField?
     private var timer: Timer?
     private var isRefreshingStatus = false
 
@@ -195,6 +196,13 @@ final class PermissionGuidePanel: AuxPanelController {
             contentStack.addArrangedSubview(card)
             card.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
         }
+
+        let feedback = UIHelpers.wrappingLabel("", size: 11, color: .secondaryLabelColor)
+        feedback.maximumNumberOfLines = 3
+        feedback.isHidden = true
+        feedbackLabel = feedback
+        contentStack.addArrangedSubview(feedback)
+        feedback.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
 
         let guide = GlassCardView()
         let guideStack = NSStackView()
@@ -296,35 +304,67 @@ final class PermissionGuidePanel: AuxPanelController {
         }
     }
 
-    @objc private func requestScreen() {
-        _ = PermissionService.requestScreenRecording()
-        PermissionService.openScreenRecordingSettings()
-        refreshStatus()
+    private func setFeedback(_ text: String) {
+        guard let feedbackLabel else { return }
+        feedbackLabel.stringValue = text
+        feedbackLabel.isHidden = false
     }
 
-    @objc private func requestAX() {
-        _ = PermissionService.requestAccessibility()
-        PermissionService.openAccessibilitySettings()
-        refreshStatus()
-    }
-
-    @objc private func requestMic() {
-        PermissionService.openMicrophoneSettings()
-        Task { _ = await PermissionService.requestMicrophone(); await MainActor.run { self.refreshStatus() } }
-    }
-
-    @objc private func requestInputMonitoring() {
-        _ = PhysicalInputPermission.requestListeningAccess()
-        if !PhysicalInputPermission.isListeningAuthorized {
-            PermissionService.openInputMonitoringSettings()
+    private func openSystemSettings(for kind: PermissionKind) {
+        switch kind {
+        case .screenRecording: PermissionService.openScreenRecordingSettings()
+        case .accessibility: PermissionService.openAccessibilitySettings()
+        case .microphone: PermissionService.openMicrophoneSettings()
+        case .inputMonitoring: PermissionService.openInputMonitoringSettings()
+        case .fullDiskAccess: PermissionService.openFullDiskAccessSettings()
         }
+    }
+
+    /// 按钮统一入口：启动/定时刷新不会走到这里；只有用户主动点击才可能触发一次无弹窗预检后的请求。
+    /// 同一权限本会话最多请求一次系统弹窗，之后只给应用内说明并打开系统设置，避免反复弹 TCC。
+    private func handlePermissionAction(_ kind: PermissionKind) {
+        let decision = PermissionPromptSession.shared.decide(
+            for: kind,
+            status: PermissionService.status(),
+            inputMonitoringAuthorized: PhysicalInputPermission.isListeningAuthorized
+        )
+        switch decision {
+        case .alreadyGranted:
+            break
+        case .requestSystemPrompt:
+            switch kind {
+            case .screenRecording:
+                _ = PermissionService.requestScreenRecording()
+            case .accessibility:
+                _ = PermissionService.requestAccessibility()
+            case .microphone:
+                Task { [weak self] in
+                    _ = await PermissionService.requestMicrophone()
+                    await MainActor.run { self?.refreshStatus() }
+                }
+            case .inputMonitoring:
+                _ = PhysicalInputPermission.requestListeningAccess()
+            case .fullDiskAccess:
+                break
+            }
+        case .openSystemSettings, .manualSystemSettings:
+            openSystemSettings(for: kind)
+        }
+        setFeedback(PermissionPromptFeedback.message(for: kind, decision: decision))
         refreshStatus()
     }
+
+    @objc private func requestScreen() { handlePermissionAction(.screenRecording) }
+
+    @objc private func requestAX() { handlePermissionAction(.accessibility) }
+
+    @objc private func requestMic() { handlePermissionAction(.microphone) }
+
+    @objc private func requestInputMonitoring() { handlePermissionAction(.inputMonitoring) }
 
     @objc private func openFullDiskAccess() {
         // Full Disk Access 没有公开请求/查询 API：只打开系统设置深链，由用户手动开启，不伪造状态。
-        PermissionService.openFullDiskAccessSettings()
-        refreshStatus()
+        handlePermissionAction(.fullDiskAccess)
     }
 
     @objc private func continueWithoutVoice() {
@@ -356,6 +396,7 @@ final class OnboardingWindowController: AuxPanelController {
     private var flow = OnboardingFlow()
     private var config: AppConfig
     private var permissionStatusLabels: [PermissionKind: NSTextField] = [:]
+    private var permissionFeedbackLabel: NSTextField?
     private var permissionTimer: Timer?
     private var testButton: NSButton?
     private var testResultLabel: NSTextField?
@@ -412,6 +453,7 @@ final class OnboardingWindowController: AuxPanelController {
         permissionTimer?.invalidate()
         permissionTimer = nil
         permissionStatusLabels.removeAll()
+        permissionFeedbackLabel = nil
         testButton = nil
         testResultLabel = nil
         nextButton = nil
@@ -503,7 +545,8 @@ final class OnboardingWindowController: AuxPanelController {
             card.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
         }
         let footnote = UIHelpers.wrappingLabel(content.footnote, size: 10, color: .secondaryLabelColor)
-        footnote.maximumNumberOfLines = 2
+        footnote.maximumNumberOfLines = 3
+        permissionFeedbackLabel = footnote
         contentStack.addArrangedSubview(footnote)
         footnote.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in
@@ -689,35 +732,64 @@ final class OnboardingWindowController: AuxPanelController {
         }
     }
 
-    @objc private func requestScreen() {
-        _ = PermissionService.requestScreenRecording()
-        PermissionService.openScreenRecordingSettings()
-        refreshPermissionStatuses()
+    private func setPermissionFeedback(_ text: String) {
+        guard let label = permissionFeedbackLabel else { return }
+        label.stringValue = text
+        label.textColor = .systemOrange
     }
 
-    @objc private func requestAX() {
-        _ = PermissionService.requestAccessibility()
-        PermissionService.openAccessibilitySettings()
-        refreshPermissionStatuses()
-    }
-
-    @objc private func requestMic() {
-        PermissionService.openMicrophoneSettings()
-        Task { _ = await PermissionService.requestMicrophone(); await MainActor.run { self.refreshPermissionStatuses() } }
-    }
-
-    @objc private func requestInputMonitoring() {
-        _ = PhysicalInputPermission.requestListeningAccess()
-        if !PhysicalInputPermission.isListeningAuthorized {
-            PermissionService.openInputMonitoringSettings()
+    private func openSystemSettings(for kind: PermissionKind) {
+        switch kind {
+        case .screenRecording: PermissionService.openScreenRecordingSettings()
+        case .accessibility: PermissionService.openAccessibilitySettings()
+        case .microphone: PermissionService.openMicrophoneSettings()
+        case .inputMonitoring: PermissionService.openInputMonitoringSettings()
+        case .fullDiskAccess: PermissionService.openFullDiskAccessSettings()
         }
+    }
+
+    /// 与权限引导面板共用会话级防抖：只有用户点击对应按钮才可能请求一次，之后只给说明+打开设置。
+    private func handlePermissionAction(_ kind: PermissionKind) {
+        let decision = PermissionPromptSession.shared.decide(
+            for: kind,
+            status: PermissionService.status(),
+            inputMonitoringAuthorized: PhysicalInputPermission.isListeningAuthorized
+        )
+        switch decision {
+        case .alreadyGranted:
+            break
+        case .requestSystemPrompt:
+            switch kind {
+            case .screenRecording:
+                _ = PermissionService.requestScreenRecording()
+            case .accessibility:
+                _ = PermissionService.requestAccessibility()
+            case .microphone:
+                Task { [weak self] in
+                    _ = await PermissionService.requestMicrophone()
+                    await MainActor.run { self?.refreshPermissionStatuses() }
+                }
+            case .inputMonitoring:
+                _ = PhysicalInputPermission.requestListeningAccess()
+            case .fullDiskAccess:
+                break
+            }
+        case .openSystemSettings, .manualSystemSettings:
+            openSystemSettings(for: kind)
+        }
+        setPermissionFeedback(PermissionPromptFeedback.message(for: kind, decision: decision))
         refreshPermissionStatuses()
     }
 
-    @objc private func openFullDiskAccess() {
-        PermissionService.openFullDiskAccessSettings()
-        refreshPermissionStatuses()
-    }
+    @objc private func requestScreen() { handlePermissionAction(.screenRecording) }
+
+    @objc private func requestAX() { handlePermissionAction(.accessibility) }
+
+    @objc private func requestMic() { handlePermissionAction(.microphone) }
+
+    @objc private func requestInputMonitoring() { handlePermissionAction(.inputMonitoring) }
+
+    @objc private func openFullDiskAccess() { handlePermissionAction(.fullDiskAccess) }
 }
 
 // MARK: - 设置
@@ -1265,8 +1337,8 @@ final class SettingsWindowController: AuxPanelController {
         advRow.addArrangedSubview(UIHelpers.label("毫秒/字符分块（0–100）", size: 11, color: .secondaryLabelColor))
         textDelayField?.toolTip = "文本按下/抬起事件及字符分块之间的延迟，单位毫秒（0–100，默认 0.25）。"
         contentStack.addArrangedSubview(advRow)
-        targetDeliveryBox = makeCheckbox("将键盘事件直接发送到前台应用（postToPid）")
-        targetDeliveryBox?.toolTip = "把按键/输入事件投递到记录的前台进程；目标无效或退出时回退到全局 CGEventPost。"
+        targetDeliveryBox = makeCheckbox("兼容旧设置：目标进程直投（postToPid）")
+        targetDeliveryBox?.toolTip = "保留旧设置值以兼容已有配置。键盘/文本输入前会先激活并确认外部目标应用在前台，再用全局 HID 事件投递（Chrome/Safari 会丢弃 postToPid 键盘事件）；关闭时也使用全局 HID。"
         contentStack.addArrangedSubview(targetDeliveryBox!)
 
         // 本地前置安全复核（Guardian）；普通动作不弹窗。
@@ -2330,20 +2402,37 @@ final class SettingsWindowController: AuxPanelController {
 // MARK: - 历史
 
 final class HistoryWindowController: AuxPanelController, NSTableViewDataSource, NSTableViewDelegate {
+    private struct DisplayRow {
+        let taskID: UUID?
+        let title: String
+        let statusText: String
+        let statusColor: NSColor
+        let checkpointText: String
+        let checkpointColor: NSColor
+        let time: Date
+        let isSQLite: Bool
+    }
     private let workspace: WorkspaceStore
+    private let sqliteProvider: () -> SQLiteLocalStore?
     private let onRerun: (String) -> Void
     private let onResume: (UUID) -> Void
     private let tableView = NSTableView()
-    private var tasks: [TaskRecord] = []
-    private var checkpointsByTask: [UUID: TaskCheckpoint] = [:]
+    private var rows: [DisplayRow] = []
+    private var usingSQLiteHistory = false
     private let formatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "MM-dd HH:mm:ss"
         return f
     }()
 
-    init(workspace: WorkspaceStore, onRerun: @escaping (String) -> Void, onResume: @escaping (UUID) -> Void) {
+    init(
+        workspace: WorkspaceStore,
+        sqliteProvider: @escaping () -> SQLiteLocalStore? = { nil },
+        onRerun: @escaping (String) -> Void,
+        onResume: @escaping (UUID) -> Void
+    ) {
         self.workspace = workspace
+        self.sqliteProvider = sqliteProvider
         self.onRerun = onRerun
         self.onResume = onResume
         super.init(title: "历史记录", size: NSSize(width: 760, height: 480))
@@ -2397,13 +2486,69 @@ final class HistoryWindowController: AuxPanelController, NSTableViewDataSource, 
     }
 
     func reload() {
-        tasks = workspace.tasks()
-        checkpointsByTask = [:]
+        // 优先展示本地 SQLite 的运行时/迁移历史条目；SQLite 为空时回退到 workspace 任务与 checkpoint 视图。
+        if let store = sqliteProvider() {
+            let page = store.historyPage(sessionID: nil, limit: 200, offset: 0)
+            if !page.entries.isEmpty {
+                usingSQLiteHistory = true
+                rows = page.entries.map { entry in
+                    let single = entry.text
+                        .replacingOccurrences(of: "\r\n", with: " ")
+                        .replacingOccurrences(of: "\n", with: " ")
+                    let roleLabel: String
+                    switch entry.role {
+                    case "user": roleLabel = "用户"
+                    case "assistant": roleLabel = "助手"
+                    case "system": roleLabel = "系统"
+                    default: roleLabel = entry.role
+                    }
+                    let kindSuffix = entry.kind.isEmpty ? "" : " · \(entry.kind)"
+                    return DisplayRow(
+                        taskID: nil,
+                        title: "[\(roleLabel)] \(single)",
+                        statusText: "\(roleLabel)\(kindSuffix)",
+                        statusColor: entry.role == "assistant" ? UITheme.accentBlue : .systemOrange,
+                        checkpointText: entry.sessionID,
+                        checkpointColor: .secondaryLabelColor,
+                        time: Date(timeIntervalSince1970: entry.createdAt),
+                        isSQLite: true
+                    )
+                }
+                tableView.reloadData()
+                return
+            }
+        }
+        usingSQLiteHistory = false
+        var checkpointsByTask: [UUID: TaskCheckpoint] = [:]
         for cp in workspace.checkpointStore.all() {
             if let taskID = cp.taskID, cp.isRecoverable {
                 if let existing = checkpointsByTask[taskID], existing.updatedAt >= cp.updatedAt { continue }
                 checkpointsByTask[taskID] = cp
             }
+        }
+        rows = workspace.tasks().map { record in
+            let cp = checkpointsByTask[record.id]
+            let checkpointText: String
+            if let cp {
+                checkpointText = "\(cp.statusDisplayName) · \(TaskStepBudget.stepCountText(step: cp.step, maxSteps: cp.totalSteps))"
+            } else if record.status == "interrupted" || record.status == "paused" || record.status == "max_steps" {
+                checkpointText = "无断点（可重跑）"
+            } else {
+                checkpointText = "—"
+            }
+            let green = record.status == "completed"
+            let blue = record.status == "running"
+            let statusColor: NSColor = green ? .systemGreen : (blue ? UITheme.accentBlue : .systemOrange)
+            return DisplayRow(
+                taskID: record.id,
+                title: (record.dryRun ? "[演练] " : "[实时] ") + record.task,
+                statusText: statusDisplay(for: record),
+                statusColor: statusColor,
+                checkpointText: checkpointText,
+                checkpointColor: cp != nil ? UITheme.accentBlue : .secondaryLabelColor,
+                time: record.updatedAt,
+                isSQLite: false
+            )
         }
         tableView.reloadData()
     }
@@ -2422,20 +2567,10 @@ final class HistoryWindowController: AuxPanelController, NSTableViewDataSource, 
         }
     }
 
-    private func checkpointDisplay(for task: TaskRecord) -> String {
-        if let cp = checkpointsByTask[task.id] {
-            return "\(cp.statusDisplayName) · \(TaskStepBudget.stepCountText(step: cp.step, maxSteps: cp.totalSteps))"
-        }
-        if task.status == "interrupted" || task.status == "paused" || task.status == "max_steps" {
-            return "无断点（可重跑）"
-        }
-        return "—"
-    }
-
-    func numberOfRows(in tableView: NSTableView) -> Int { tasks.count }
+    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard row < tasks.count, let column = tableColumn else { return nil }
+        guard row < rows.count, let column = tableColumn else { return nil }
         let id = column.identifier
         let cell: NSTextField
         if let reused = tableView.makeView(withIdentifier: id, owner: self) as? NSTextField {
@@ -2447,21 +2582,19 @@ final class HistoryWindowController: AuxPanelController, NSTableViewDataSource, 
             field.font = .systemFont(ofSize: 12)
             cell = field
         }
-        let record = tasks[row]
+        let record = rows[row]
         switch id.rawValue {
         case "task":
-            cell.stringValue = (record.dryRun ? "[演练] " : "[实时] ") + record.task
+            cell.stringValue = record.title
             cell.textColor = .labelColor
         case "status":
-            cell.stringValue = statusDisplay(for: record)
-            let green = record.status == "completed"
-            let blue = record.status == "running"
-            cell.textColor = green ? .systemGreen : (blue ? UITheme.accentBlue : .systemOrange)
+            cell.stringValue = record.statusText
+            cell.textColor = record.statusColor
         case "checkpoint":
-            cell.stringValue = checkpointDisplay(for: record)
-            cell.textColor = checkpointsByTask[record.id] != nil ? UITheme.accentBlue : .secondaryLabelColor
+            cell.stringValue = record.checkpointText
+            cell.textColor = record.checkpointColor
         default:
-            cell.stringValue = formatter.string(from: record.updatedAt)
+            cell.stringValue = formatter.string(from: record.time)
             cell.textColor = .secondaryLabelColor
         }
         return cell
@@ -2469,28 +2602,35 @@ final class HistoryWindowController: AuxPanelController, NSTableViewDataSource, 
 
     @objc private func resumeClicked() {
         let row = tableView.selectedRow
-        guard row >= 0, row < tasks.count else { return }
-        let task = tasks[row]
-        guard workspace.checkpointStore.load(forTaskID: task.id) != nil else {
+        guard row >= 0, row < rows.count, let taskID = rows[row].taskID else {
+            NSSound.beep()
+            return
+        }
+        guard workspace.checkpointStore.load(forTaskID: taskID) != nil else {
             NSSound.beep()
             return
         }
         closeAction()
-        onResume(task.id)
+        onResume(taskID)
     }
 
     @objc private func rerunClicked() {
         let row = tableView.selectedRow
-        guard row >= 0, row < tasks.count else { return }
-        let task = tasks[row].task
+        guard row >= 0, row < rows.count, let taskID = rows[row].taskID, let task = workspace.task(id: taskID) else {
+            NSSound.beep()
+            return
+        }
         closeAction()
-        onRerun(task)
+        onRerun(task.task)
     }
 
     @objc private func deleteClicked() {
         let row = tableView.selectedRow
-        guard row >= 0, row < tasks.count else { return }
-        workspace.deleteTask(id: tasks[row].id)
+        guard row >= 0, row < rows.count, let taskID = rows[row].taskID else {
+            NSSound.beep()
+            return
+        }
+        workspace.deleteTask(id: taskID)
         reload()
     }
 
@@ -2847,11 +2987,25 @@ final class FeedbackWindowController: AuxPanelController {
 
 final class DiagnosticsWindowController: AuxPanelController {
     private let workspace: WorkspaceStore
+    private let queueProvider: () -> TaskQueueStateMachine
+    private let telemetryProvider: () -> [LocalTelemetrySample]
+    private let sqliteProvider: () -> SQLiteLocalStore?
+    private let migrationProvider: () -> LocalMigrationReport?
     private var textView: NSTextView?
 
-    init(workspace: WorkspaceStore) {
+    init(
+        workspace: WorkspaceStore,
+        queueProvider: @escaping () -> TaskQueueStateMachine = { TaskQueueStateMachine() },
+        telemetryProvider: @escaping () -> [LocalTelemetrySample] = { [] },
+        sqliteProvider: @escaping () -> SQLiteLocalStore? = { nil },
+        migrationProvider: @escaping () -> LocalMigrationReport? = { nil }
+    ) {
         self.workspace = workspace
-        super.init(title: "连接日志", size: NSSize(width: 700, height: 480))
+        self.queueProvider = queueProvider
+        self.telemetryProvider = telemetryProvider
+        self.sqliteProvider = sqliteProvider
+        self.migrationProvider = migrationProvider
+        super.init(title: "连接日志 / 队列 / 本地遥测", size: NSSize(width: 760, height: 520))
         buildUI()
         reload()
     }
@@ -2897,8 +3051,57 @@ final class DiagnosticsWindowController: AuxPanelController {
     func reload() {
         let fmt = DateFormatter()
         fmt.dateFormat = "MM-dd HH:mm:ss"
+        var sections: [String] = []
+        sections.append(LocalTelemetrySample.disclaimer)
+
+        let queue = queueProvider()
+        var queueLines: [String] = ["=== 本地任务队列（安全单执行：同一时间最多 1 个 running；本地状态机，不冒充官方任务库） ===", queue.currentSummary]
+        if queue.tasks.isEmpty {
+            queueLines.append("暂无排队任务")
+        } else {
+            for (index, task) in queue.tasks.enumerated() {
+                let active = queue.activeTaskID == task.id ? " *" : ""
+                let checkpoint = task.checkpointID.map { String($0.prefix(8)) } ?? "-"
+                queueLines.append("\(index + 1). [\(task.status.rawValue)]\(active) \(task.title) · 步 \(task.steps)/\(task.maxSteps) · 断点 \(checkpoint) · 恢复 \(task.resumeCount) 次\(task.pauseReason.map { " · \($0)" } ?? "")")
+            }
+        }
+        sections.append(queueLines.joined(separator: "\n"))
+
+        let samples = telemetryProvider().suffix(20).reversed()
+        var telemetryLines: [String] = ["=== 本地遥测（本地模型往返耗时/帧采集耗时/动作耗时，非官方逐帧 RTT） ==="]
+        if samples.isEmpty {
+            telemetryLines.append("暂无本地遥测样本")
+        } else {
+            for sample in samples {
+                telemetryLines.append("[\(fmt.string(from: sample.timestamp))] \(sample.summaryLine)")
+            }
+        }
+        sections.append(telemetryLines.joined(separator: "\n"))
+
+        if let store = sqliteProvider() {
+            var storageLines = ["=== 本地 SQLite 存储（本地等价，公开表名 + 本地扩展表） ==="]
+            storageLines.append("路径：\(store.path)")
+            let counts: [(String, String)] = [
+                ("tasks", "tasks"), ("notes", "note_files"), ("history", "history_entries"),
+                ("audit", "local_audit"), ("attachments", "attachments"),
+                ("attachment_chunks", "attachment_chunks"), ("transfers", "attachment_transfers"),
+                ("tool_events", "tool_events")
+            ]
+            let summary = counts.map { label, table in "\(label)=\((try? store.rowCount(table: table)) ?? -1)" }.joined(separator: " ")
+            storageLines.append("计数：\(summary)")
+            if let report = migrationProvider() {
+                storageLines.append("迁移：status=\(report.status) inserted=\(report.totalInserted) skipped=\(report.skippedExisting) backup=\(report.backupPath ?? "-") \(report.message)")
+            }
+            if !store.attachmentTransfers().isEmpty {
+                storageLines.append("附件传输：\(store.attachmentTransfers().count) 条")
+            }
+            sections.append(storageLines.joined(separator: "\n"))
+        }
+
+        sections.append("=== 审计日志（本地脱敏，不含 API Key/截图/完整剪贴板） ===")
         let lines = workspace.audit().suffix(400).map { "\(fmt.string(from: $0.timestamp)) [\($0.kind)] \($0.message)" }
-        textView?.string = lines.isEmpty ? "暂无可见记录" : lines.joined(separator: "\n")
+        sections.append(lines.isEmpty ? "暂无可见记录" : lines.joined(separator: "\n"))
+        textView?.string = sections.joined(separator: "\n\n")
     }
 
     @objc private func reloadAction() { reload() }
@@ -3304,6 +3507,10 @@ final class AuxiliaryWindowManager {
     private let onStopTask: () -> Void
     private let onResumeTask: (UUID) -> Void
     private let currentTaskIDProvider: () -> UUID?
+    private let queueProvider: () -> TaskQueueStateMachine
+    private let telemetryProvider: () -> [LocalTelemetrySample]
+    private let sqliteProvider: () -> SQLiteLocalStore?
+    private let migrationProvider: () -> LocalMigrationReport?
 
     private var onboarding: OnboardingWindowController?
     private var permissions: PermissionsWindowController?
@@ -3324,7 +3531,11 @@ final class AuxiliaryWindowManager {
         onOpenVoice: @escaping () -> Void,
         onStopTask: @escaping () -> Void,
         onResumeTask: @escaping (UUID) -> Void = { _ in },
-        currentTaskIDProvider: @escaping () -> UUID? = { nil }
+        currentTaskIDProvider: @escaping () -> UUID? = { nil },
+        queueProvider: @escaping () -> TaskQueueStateMachine = { TaskQueueStateMachine() },
+        telemetryProvider: @escaping () -> [LocalTelemetrySample] = { [] },
+        sqliteProvider: @escaping () -> SQLiteLocalStore? = { nil },
+        migrationProvider: @escaping () -> LocalMigrationReport? = { nil }
     ) {
         self.settingsStore = settingsStore
         self.workspace = workspace
@@ -3336,6 +3547,10 @@ final class AuxiliaryWindowManager {
         self.onStopTask = onStopTask
         self.onResumeTask = onResumeTask
         self.currentTaskIDProvider = currentTaskIDProvider
+        self.queueProvider = queueProvider
+        self.telemetryProvider = telemetryProvider
+        self.sqliteProvider = sqliteProvider
+        self.migrationProvider = migrationProvider
     }
 
     func showOnboarding() {
@@ -3412,6 +3627,7 @@ final class AuxiliaryWindowManager {
         if history == nil {
             history = HistoryWindowController(
                 workspace: workspace,
+                sqliteProvider: sqliteProvider,
                 onRerun: { [weak self] task in self?.onRerunTask(task) },
                 onResume: { [weak self] taskID in self?.onResumeTask(taskID) }
             )
@@ -3447,11 +3663,21 @@ final class AuxiliaryWindowManager {
 
     func showDiagnostics() {
         if diagnostics == nil {
-            diagnostics = DiagnosticsWindowController(workspace: workspace)
+            diagnostics = DiagnosticsWindowController(
+                workspace: workspace,
+                queueProvider: queueProvider,
+                telemetryProvider: telemetryProvider,
+                sqliteProvider: sqliteProvider,
+                migrationProvider: migrationProvider
+            )
         } else {
             diagnostics?.reload()
         }
         diagnostics?.show()
+    }
+
+    func refreshQueue() {
+        diagnostics?.reload()
     }
 
     func refreshHistory() {

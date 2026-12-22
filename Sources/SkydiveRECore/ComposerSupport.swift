@@ -27,12 +27,32 @@ public enum ComposerMetrics {
     public static let flowerWidth: CGFloat = 42
     public static let flowerHeight: CGFloat = 36
     public static let flowerGap: CGFloat = 4
-    /// 主胶囊下方较小的步骤胶囊。
+    /// 主胶囊下方较小的步骤胶囊（单行最小高度；长文案自动换行并随内容增高）。
     public static let secondaryHeight: CGFloat = 40
     public static let secondaryGap: CGFloat = 8
-    /// 独立黑色回复气泡。
+    public static let secondaryFontSize: CGFloat = 13
+    public static let secondaryHorizontalPadding: CGFloat = 16
+    public static let secondaryVerticalPadding: CGFloat = 10
+    /// 独立黑色回复气泡（单行最小高度；长文案自动换行并随内容增高）。
+    /// `replyHeight` 保留为兼容旧调用的单行基准高度，不再表示固定高度。
     public static let replyHeight: CGFloat = 40
     public static let replyGap: CGFloat = 8
+    public static let replyFontSize: CGFloat = 14
+    public static let replyHorizontalPadding: CGFloat = 18
+    public static let replyVerticalPadding: CGFloat = 10
+    public static let replyMinWidth: CGFloat = 160
+    public static let replyMaxWidthLimit: CGFloat = 460
+    public static let secondaryMaxWidthLimit: CGFloat = 360
+    /// 面板底部与屏幕可见区域之间至少留出的余量，避免多行气泡贴边或超出屏幕。
+    public static let screenBottomMargin: CGFloat = 8
+
+    public static var secondaryFont: NSFont {
+        .systemFont(ofSize: secondaryFontSize, weight: .medium)
+    }
+
+    public static var replyFont: NSFont {
+        .systemFont(ofSize: replyFontSize, weight: .semibold)
+    }
 
     /// 胶囊内命中/布局几何：左 18 + 文本 172 + 右控制区 102（更多 24 + 4 + 麦克风 28 + 6 + 停止 32 + 右边距 8）= 292。
     public static let capsuleLeftPadding: CGFloat = 18
@@ -133,17 +153,110 @@ public enum ComposerMetrics {
         panelHeight(forText: text, expanded: expanded, showsFlower: false, showsStep: false, showsReply: false)
     }
 
+    /// 步骤胶囊最大宽度：保持胶囊居中，展开面板时最多 360pt，普通面板不超过 292pt。
+    public static func secondaryMaxWidth(forPanelWidth panelWidth: CGFloat) -> CGFloat {
+        min(secondaryMaxWidthLimit, max(width, panelWidth - 32))
+    }
+
+    /// 回复气泡最大宽度：普通面板不超过 292pt，展开面板最多 460pt。
+    public static func replyMaxWidth(forPanelWidth panelWidth: CGFloat) -> CGFloat {
+        min(replyMaxWidthLimit, max(width, panelWidth - 32))
+    }
+
+    /// 多行 `NSTextFieldCell`（居中 + wraps）自身保留的左右水平内边距合计。
+    /// 实测 `cellSize(forBounds:)` 会在 frame 宽度之外再扣约 8pt 才用于折行；
+    /// 宽度估算与高度测量必须同时扣除这部分，否则会出现「测量认为一行够、实际 cell 折成两行、第二行被裁掉」。
+    public static let pillCellHorizontalInset: CGFloat = 8
+
+    /// 通用文案胶囊尺寸：单行时沿用原最小高度；超过最大宽度后自动换行并纵向增高，绝不为空文本收缩到不可读宽度。
+    /// 宽度按自然单行宽度估算（含 cell 内边距），但不超出 `maxWidth`；高度按实际可用文本区宽度折行测量，并保留上下留白。
+    public static func pillSize(
+        forText text: String,
+        maxWidth: CGFloat,
+        font: NSFont,
+        horizontalPadding: CGFloat,
+        verticalPadding: CGFloat,
+        minimumHeight: CGFloat,
+        minimumWidth: CGFloat = 160
+    ) -> NSSize {
+        let safeMaxWidth = max(1, maxWidth)
+        let singleLineWidths = text.components(separatedBy: "\n").map { line in
+            ceil((line as NSString).size(withAttributes: [.font: font]).width)
+        }
+        let measuredWidth = singleLineWidths.max() ?? 0
+        let naturalWidth = measuredWidth + horizontalPadding * 2 + pillCellHorizontalInset
+        let floorWidth = min(minimumWidth, safeMaxWidth)
+        let bubbleWidth = max(floorWidth, min(safeMaxWidth, naturalWidth))
+        // 与 `PillLabelView.layout` 及 `NSTextFieldCell` 使用同一可用文本宽度。
+        let textWidth = max(1, bubbleWidth - horizontalPadding * 2 - pillCellHorizontalInset)
+        let measuredHeight = textHeight(forText: text, width: textWidth, font: font)
+        let bubbleHeight = max(minimumHeight, ceil(measuredHeight + verticalPadding * 2))
+        return NSSize(width: ceil(bubbleWidth), height: bubbleHeight)
+    }
+
+    public static func secondaryPillSize(forText text: String, maxWidth: CGFloat) -> NSSize {
+        pillSize(
+            forText: text,
+            maxWidth: maxWidth,
+            font: secondaryFont,
+            horizontalPadding: secondaryHorizontalPadding,
+            verticalPadding: secondaryVerticalPadding,
+            minimumHeight: secondaryHeight,
+            minimumWidth: 120
+        )
+    }
+
+    public static func replyBubbleSize(
+        forText text: String,
+        maxWidth: CGFloat,
+        maxHeight: CGFloat? = nil
+    ) -> NSSize {
+        let desired = pillSize(
+            forText: text,
+            maxWidth: maxWidth,
+            font: replyFont,
+            horizontalPadding: replyHorizontalPadding,
+            verticalPadding: replyVerticalPadding,
+            minimumHeight: replyHeight
+        )
+        guard let maxHeight else { return desired }
+        return NSSize(width: desired.width, height: max(replyHeight, min(desired.height, maxHeight)))
+    }
+
     public static func panelHeight(
         forText text: String,
         expanded: Bool,
         showsFlower: Bool,
         showsStep: Bool,
-        showsReply: Bool
+        showsReply: Bool,
+        stepText: String = "",
+        replyText: String = "",
+        maxReplyHeight: CGFloat? = nil
     ) -> CGFloat {
         var height = panelHeight(forText: text)
+        let currentPanelWidth = panelWidth(expanded: expanded)
         if showsFlower { height += flowerHeight + flowerGap }
-        if showsStep { height += secondaryGap + secondaryHeight }
-        if showsReply { height += replyGap + replyHeight }
+        if showsStep {
+            let trimmedStep = stepText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stepHeight = trimmedStep.isEmpty
+                ? secondaryHeight
+                : secondaryPillSize(
+                    forText: stepText,
+                    maxWidth: secondaryMaxWidth(forPanelWidth: currentPanelWidth)
+                ).height
+            height += secondaryGap + stepHeight
+        }
+        if showsReply {
+            let trimmedReply = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let desiredReplyHeight = trimmedReply.isEmpty
+                ? replyHeight
+                : replyBubbleSize(
+                    forText: replyText,
+                    maxWidth: replyMaxWidth(forPanelWidth: currentPanelWidth)
+                ).height
+            let resolvedReplyHeight = max(ComposerMetrics.replyHeight, min(desiredReplyHeight, maxReplyHeight ?? desiredReplyHeight))
+            height += replyGap + resolvedReplyHeight
+        }
         if expanded { height += expandedExtraHeight }
         return height
     }
@@ -165,7 +278,10 @@ public enum ComposerMetrics {
         expanded: Bool,
         showsFlower: Bool,
         showsStep: Bool,
-        showsReply: Bool
+        showsReply: Bool,
+        stepText: String = "",
+        replyText: String = "",
+        maxReplyHeight: CGFloat? = nil
     ) -> NSSize {
         NSSize(
             width: panelWidth(expanded: expanded),
@@ -174,7 +290,10 @@ public enum ComposerMetrics {
                 expanded: expanded,
                 showsFlower: showsFlower,
                 showsStep: showsStep,
-                showsReply: showsReply
+                showsReply: showsReply,
+                stepText: stepText,
+                replyText: replyText,
+                maxReplyHeight: maxReplyHeight
             )
         )
     }
@@ -290,6 +409,32 @@ public enum ComposerStatusPresentation {
     }
 }
 
+/// 回复气泡文本规则。
+/// 回答来源严格限定为显式 `done <回答>`（含旧 JSON done.message）；未标记自然语言不会进入这里。
+/// 公开资料的历史层线索把 `assistantText` 与 `command`/`commandResult` 分层，
+/// 但未恢复官方完整提示词、气泡取文本函数或官方显式回答命令名；这里的 `done` 是 clean-room 显式通道。
+/// 说明：可访问的官方逆向字符串/静态分析报告未恢复出官方系统提示词原文或明确的回复字数上限；
+/// 回复气泡已支持多行自动换行与动态高度（单行最小 40pt，默认面板宽 292pt 时文本区约 252pt），
+/// 18 个汉字 / 32 个 ASCII 字符仅作为保持回答简洁的建议长度，不再代表单行显示硬上限。
+/// 上述数值是基于现有 UI 几何的实现建议，不是官方提示词原文或官方限制。
+public enum FinalReplyText {
+    public static let recommendedMaxCJKCharacters = 18
+    public static let recommendedMaxASCIICharacters = 32
+
+    /// 将模型回答规范成适合回复气泡的纯文本：去首尾空白、合并换行、折叠行内多余空白；界面会按气泡宽度自动换行。
+    public static func normalize(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let lines = trimmed
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return lines.joined(separator: " ")
+    }
+}
+
 /// 任务结束后的状态胶囊与回复气泡展示规则（纯逻辑，供 UI 与离线自测共用）。
 public enum TaskEndPresentation {
     /// 顶部状态胶囊文案。
@@ -311,12 +456,24 @@ public enum TaskEndPresentation {
 
     /// 回复气泡文案：有模型回复就显示回复；暂停状态已由顶部胶囊展示，不再重复弹出同文案气泡。
     public static func replyText(finalMessage: String, taskStatus: String, statusLabel: String) -> String {
-        if !finalMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return finalMessage
+        let answer = FinalReplyText.normalize(finalMessage)
+        if !answer.isEmpty {
+            return answer
         }
         if taskStatus == TaskCheckpoint.statusCompleted { return "任务完成" }
         if taskStatus == TaskCheckpoint.statusPaused { return "" }
         return statusLabel
+    }
+}
+
+/// 模型服务连续空正文（主模型与兜底模型都未返回有效内容）时的优雅暂停展示。
+public enum TaskFailurePresentation {
+    public static let emptyContentPauseMessage = "模型服务多次未返回有效正文，已暂停任务并保存断点；请稍后点击继续，或检查设置中的模型与兜底配置。"
+
+    /// 返回非 nil 表示应暂停任务并展示该提示，而不是把底层技术错误直接当普通失败弹给用户。
+    public static func gracefulPauseMessage(for error: Error) -> String? {
+        guard let modelError = error as? ModelError, case .emptyContent = modelError else { return nil }
+        return emptyContentPauseMessage
     }
 }
 

@@ -68,12 +68,17 @@ public struct TaskCheckpoint: Codable, Equatable, Sendable {
     public var taskOrigin: String?
     /// 关联笔记 id（任务列表/恢复时保留）。
     public var linkedNoteIDs: [UUID]
+    /// 关联画布标识与几何（本地扩展：恢复任务时切回/显示对应画布与独立窗口几何）。
+    public var canvasID: String?
+    public var canvasGeometry: CanvasGeometry?
     /// 原任务 dry-run 配置。
     public var dryRun: Bool
     /// 原任务安全复核配置上下文（恢复时尽量沿用）。
     public var autoSafetyReviewEnabled: Bool?
     public var safetyReviewStrictness: String?
     public var confirmationTimeoutSeconds: Double?
+    /// 因等待用户登录/验证码/确认等原因暂停时的原因；非空且 paused 时表示等待用户处理，恢复后清空。
+    public var waitingForUserReason: String?
     /// running/paused/interrupted/stopped/failed/blocked/max_steps/completed
     public var status: String
     public var wasPaused: Bool
@@ -96,10 +101,13 @@ public struct TaskCheckpoint: Codable, Equatable, Sendable {
         pendingSteeringItems: [PendingSteeringItem] = [],
         taskOrigin: String? = nil,
         linkedNoteIDs: [UUID] = [],
+        canvasID: String? = nil,
+        canvasGeometry: CanvasGeometry? = nil,
         dryRun: Bool = false,
         autoSafetyReviewEnabled: Bool? = nil,
         safetyReviewStrictness: String? = nil,
         confirmationTimeoutSeconds: Double? = nil,
+        waitingForUserReason: String? = nil,
         status: String? = nil,
         conversation: [ConversationEntry] = []
     ) {
@@ -130,10 +138,14 @@ public struct TaskCheckpoint: Codable, Equatable, Sendable {
         }
         self.taskOrigin = taskOrigin
         self.linkedNoteIDs = linkedNoteIDs
+        self.canvasID = canvasID
+        self.canvasGeometry = canvasGeometry
         self.dryRun = dryRun
         self.autoSafetyReviewEnabled = autoSafetyReviewEnabled
         self.safetyReviewStrictness = safetyReviewStrictness
         self.confirmationTimeoutSeconds = confirmationTimeoutSeconds
+        let cleanedWaitReason = waitingForUserReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.waitingForUserReason = (cleanedWaitReason?.isEmpty ?? true) ? nil : cleanedWaitReason
         self.status = status ?? (wasPaused ? TaskCheckpoint.statusPaused : TaskCheckpoint.statusRunning)
         self.wasPaused = wasPaused
         self.createdAt = createdAt
@@ -142,8 +154,8 @@ public struct TaskCheckpoint: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, taskID, prompt, step, nextStep, totalSteps, history, conversation, lastActionSummary,
-             pendingSteering, pendingSteeringItems, taskOrigin, linkedNoteIDs, dryRun, autoSafetyReviewEnabled,
-             safetyReviewStrictness, confirmationTimeoutSeconds, status, wasPaused,
+             pendingSteering, pendingSteeringItems, taskOrigin, linkedNoteIDs, canvasID, canvasGeometry, dryRun, autoSafetyReviewEnabled,
+             safetyReviewStrictness, confirmationTimeoutSeconds, waitingForUserReason, status, wasPaused,
              createdAt, updatedAt
     }
 
@@ -180,10 +192,13 @@ public struct TaskCheckpoint: Codable, Equatable, Sendable {
         try c.encode(effectiveItems, forKey: .pendingSteeringItems)
         try c.encodeIfPresent(taskOrigin, forKey: .taskOrigin)
         try c.encode(linkedNoteIDs, forKey: .linkedNoteIDs)
+        try c.encodeIfPresent(canvasID, forKey: .canvasID)
+        try c.encodeIfPresent(canvasGeometry, forKey: .canvasGeometry)
         try c.encode(dryRun, forKey: .dryRun)
         try c.encodeIfPresent(autoSafetyReviewEnabled, forKey: .autoSafetyReviewEnabled)
         try c.encodeIfPresent(safetyReviewStrictness, forKey: .safetyReviewStrictness)
         try c.encodeIfPresent(confirmationTimeoutSeconds, forKey: .confirmationTimeoutSeconds)
+        try c.encodeIfPresent(waitingForUserReason, forKey: .waitingForUserReason)
         try c.encode(status, forKey: .status)
         try c.encode(wasPaused, forKey: .wasPaused)
         try c.encode(createdAt, forKey: .createdAt)
@@ -221,10 +236,15 @@ public struct TaskCheckpoint: Codable, Equatable, Sendable {
         }
         taskOrigin = try c.decodeIfPresent(String.self, forKey: .taskOrigin)
         linkedNoteIDs = try c.decodeIfPresent([UUID].self, forKey: .linkedNoteIDs) ?? []
+        canvasID = try c.decodeIfPresent(String.self, forKey: .canvasID)
+        canvasGeometry = try c.decodeIfPresent(CanvasGeometry.self, forKey: .canvasGeometry)
         dryRun = try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false
         autoSafetyReviewEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoSafetyReviewEnabled)
         safetyReviewStrictness = try c.decodeIfPresent(String.self, forKey: .safetyReviewStrictness)
         confirmationTimeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .confirmationTimeoutSeconds)
+        let decodedWaitReason = try c.decodeIfPresent(String.self, forKey: .waitingForUserReason)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        waitingForUserReason = (decodedWaitReason?.isEmpty ?? true) ? nil : decodedWaitReason
         wasPaused = try c.decodeIfPresent(Bool.self, forKey: .wasPaused) ?? false
         if let decodedStatus = try c.decodeIfPresent(String.self, forKey: .status) {
             status = decodedStatus
@@ -245,6 +265,13 @@ public struct TaskCheckpoint: Codable, Equatable, Sendable {
 
     public var isRecoverable: Bool {
         status != TaskCheckpoint.statusCompleted
+    }
+
+    /// 任务是否因等待用户登录/验证码/确认等而暂停。
+    public var isWaitingForUser: Bool {
+        guard status == TaskCheckpoint.statusPaused || wasPaused else { return false }
+        let reason = waitingForUserReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return !reason.isEmpty
     }
 
     public var resumeSummary: String {
@@ -463,6 +490,7 @@ public final class TaskCheckpointStore {
                 cp.totalSteps = cp.step + extra
             }
             cp.nextStep = cp.step + 1
+            cp.waitingForUserReason = nil
             cp.status = TaskCheckpoint.statusRunning
             cp.wasPaused = false
             cp.updatedAt = Date()
@@ -484,5 +512,89 @@ public final class TaskCheckpointStore {
         } catch {
             // 写检查点失败不得导致任务崩溃；继续执行。
         }
+    }
+}
+
+/// 等待用户处理后的恢复策略（纯逻辑，供 UI 与离线自测共用）：
+/// 用户发送“继续”或屏幕发生明显变化时，回到原任务/原断点继续，不把“继续”当成新任务。
+public enum TaskUserWaitRecovery {
+    public static let autoResumeThreshold: Double = 6.0
+
+    private static let negativeContinuePatterns = [
+        "不要继续", "别继续", "不用继续", "停止", "取消", "算了",
+        "cancel", "stop", "don't continue", "do not continue"
+    ]
+    private static let continueSubstrings = ["继续", "接着", "continue", "resume", "go on"]
+    private static let continueExactTokens = [
+        "好了", "可以了", "已登录", "登录好了", "登录完成", "进游戏了", "已进入",
+        "处理好了", "完成了", "好了继续", "已处理", "ok", "okay", "done"
+    ]
+
+    public static func isContinueIntent(_ raw: String) -> Bool {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "。.!！?？,，;；:："))
+            .lowercased()
+        guard !text.isEmpty else { return false }
+        if negativeContinuePatterns.contains(where: { text.contains($0) }) { return false }
+        if continueSubstrings.contains(where: { text.contains($0) }) { return true }
+        return continueExactTokens.contains(text)
+    }
+
+    public static func shouldAutoResume(
+        baseline: FrameFingerprint,
+        current: FrameFingerprint,
+        threshold: Double = autoResumeThreshold
+    ) -> Bool {
+        baseline.isChanged(comparedTo: current, threshold: threshold)
+    }
+
+    /// 生成恢复时给模型的上下文提醒：明确原任务、等待原因、上次进度和用户已处理，避免只拿“继续”重新开始。
+    public static func resumeContextNote(
+        for checkpoint: TaskCheckpoint,
+        userText: String?,
+        screenChanged: Bool
+    ) -> String {
+        let reason = checkpoint.waitingForUserReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "需要您处理"
+        let recentHistory = checkpoint.history.suffix(2).joined(separator: "；")
+        var parts: [String] = [
+            "用户已处理等待事项，现恢复继续原任务；这不是新任务，不要只按“继续”两个字重新开始，也不要忘记主任务。",
+            "原任务：\(checkpoint.prompt)",
+            "等待原因：\(reason)"
+        ]
+        if !recentHistory.isEmpty {
+            parts.append("最近进度：\(recentHistory)")
+        }
+        if screenChanged {
+            parts.append("屏幕已发生明显变化，可能已离开登录/等待页面。")
+        }
+        if let userText = userText?.trimmingCharacters(in: .whitespacesAndNewlines), !userText.isEmpty {
+            parts.append("用户消息：\(userText)")
+        }
+        parts.append("请结合当前截图继续推进原任务，确认真正完成后再输出完成。")
+        return parts.joined(separator: "\n")
+    }
+
+    /// 给 prepareResume 后的断点补充恢复上下文并清除等待用户标记。
+    /// prepareResume 会先清空 waitingForUserReason，因此可显式传入原等待原因（waitingReason）。
+    public static func attachResumeContext(
+        to checkpoint: TaskCheckpoint,
+        userText: String?,
+        screenChanged: Bool,
+        waitingReason: String? = nil
+    ) -> TaskCheckpoint {
+        var cp = checkpoint
+        let cleanedReason = (waitingReason ?? cp.waitingForUserReason)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cp.isWaitingForUser || !(cleanedReason?.isEmpty ?? true) else { return checkpoint }
+        if let cleanedReason, !cleanedReason.isEmpty {
+            cp.waitingForUserReason = cleanedReason
+        }
+        let note = resumeContextNote(for: cp, userText: userText, screenChanged: screenChanged)
+        cp.conversation.append(ConversationEntry(role: .user, kind: "waiting_user_resolved", text: note))
+        cp.waitingForUserReason = nil
+        cp.status = TaskCheckpoint.statusRunning
+        cp.wasPaused = false
+        cp.updatedAt = Date()
+        return cp
     }
 }

@@ -217,6 +217,14 @@ public struct SkydiveRESettings: Codable, Equatable, Sendable {
     public var modelTimeoutSeconds: Double
     /// 最大重试次数（0–5，默认 2）。
     public var modelMaxRetries: Int
+    /// 是否在 DeepSeek 系列模型请求中关闭思考输出（默认 true，发送 chat_template_kwargs.thinking=false）。
+    public var modelDisableThinking: Bool
+    /// 可选兜底端点 Base URL；空表示复用主模型 Base URL。
+    public var fallbackBaseURL: String
+    /// 可选兜底模型名；非空时主模型连续空正文耗尽后自动切换。
+    public var fallbackModel: String
+    /// 可选兜底端点 API Key；空表示复用主模型 API Key。
+    public var fallbackAPIKey: String
     /// 语音识别（ASR）模式；nil 表示未在设置中选择（兼容环境变量/旧配置自动推断）。
     public var asrMode: ASRMode?
     /// OpenAI 兼容整段转写 Base URL（也用于流式模式的 HTTP 兜底）。
@@ -306,7 +314,8 @@ public struct SkydiveRESettings: Codable, Equatable, Sendable {
     /// 旧版实验开关：当前实现已不再展示/不提供虚拟鼠标游标；解码后 normalize() 迁移为 false，字段保留以兼容旧 JSON。
     public var virtualMouseInput: Bool
     public var textEventDelayMs: Double
-    /// 键盘/文本事件是否优先 postToPid 到当前前台应用（失效时自动回退全局 CGEventPost）。
+    /// 键盘/文本事件是否允许目标直投（保留旧设置兼容：true/false 均可解码）；
+    /// 实际输入前会先确保外部目标应用处于前台并用全局 HID 投递，避免 Chrome/Safari 丢弃 postToPid 键盘事件。
     public var postKeyboardToTargetProcess: Bool
     public var remoteAlwaysOnTop: Bool
     public var remoteQuality: Double
@@ -350,6 +359,10 @@ public struct SkydiveRESettings: Codable, Equatable, Sendable {
         modelAPIKey: String = "",
         modelTimeoutSeconds: Double = AppConfig.defaultTimeoutSeconds,
         modelMaxRetries: Int = AppConfig.defaultMaxRetries,
+        modelDisableThinking: Bool = true,
+        fallbackBaseURL: String = "",
+        fallbackModel: String = "",
+        fallbackAPIKey: String = "",
         asrMode: ASRMode? = nil,
         asrBaseURL: String = "",
         asrWSURL: String = "",
@@ -436,6 +449,10 @@ public struct SkydiveRESettings: Codable, Equatable, Sendable {
         self.modelAPIKey = modelAPIKey
         self.modelTimeoutSeconds = modelTimeoutSeconds
         self.modelMaxRetries = modelMaxRetries
+        self.modelDisableThinking = modelDisableThinking
+        self.fallbackBaseURL = fallbackBaseURL
+        self.fallbackModel = fallbackModel
+        self.fallbackAPIKey = fallbackAPIKey
         self.asrMode = asrMode
         self.asrBaseURL = asrBaseURL
         self.asrWSURL = asrWSURL
@@ -561,6 +578,10 @@ public struct SkydiveRESettings: Codable, Equatable, Sendable {
         modelAPIKey = try c.decodeIfPresent(String.self, forKey: .modelAPIKey) ?? d.modelAPIKey
         modelTimeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .modelTimeoutSeconds) ?? d.modelTimeoutSeconds
         modelMaxRetries = try c.decodeIfPresent(Int.self, forKey: .modelMaxRetries) ?? d.modelMaxRetries
+        modelDisableThinking = try c.decodeIfPresent(Bool.self, forKey: .modelDisableThinking) ?? d.modelDisableThinking
+        fallbackBaseURL = try c.decodeIfPresent(String.self, forKey: .fallbackBaseURL) ?? d.fallbackBaseURL
+        fallbackModel = try c.decodeIfPresent(String.self, forKey: .fallbackModel) ?? d.fallbackModel
+        fallbackAPIKey = try c.decodeIfPresent(String.self, forKey: .fallbackAPIKey) ?? d.fallbackAPIKey
         asrMode = try? c.decodeIfPresent(ASRMode.self, forKey: .asrMode)
         asrBaseURL = try c.decodeIfPresent(String.self, forKey: .asrBaseURL) ?? d.asrBaseURL
         asrWSURL = try c.decodeIfPresent(String.self, forKey: .asrWSURL) ?? d.asrWSURL
@@ -691,6 +712,12 @@ public struct SkydiveRESettings: Codable, Equatable, Sendable {
         }
         modelName = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
         modelAPIKey = modelAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        fallbackBaseURL = fallbackBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !fallbackBaseURL.isEmpty {
+            fallbackBaseURL = AppConfig.normalizedBase(fallbackBaseURL)
+        }
+        fallbackModel = fallbackModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        fallbackAPIKey = fallbackAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !modelTimeoutSeconds.isFinite { modelTimeoutSeconds = AppConfig.defaultTimeoutSeconds }
         modelTimeoutSeconds = max(ModelConfigDraft.timeoutRange.lowerBound, min(ModelConfigDraft.timeoutRange.upperBound, modelTimeoutSeconds))
         modelMaxRetries = max(ModelConfigDraft.maxRetriesRange.lowerBound, min(ModelConfigDraft.maxRetriesRange.upperBound, modelMaxRetries))

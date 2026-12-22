@@ -96,6 +96,19 @@ public struct SSEParser: Sendable {
 }
 
 // MARK: - 行命令解析器（clean-room）
+//
+// 解析策略与公开证据边界（只采用公开资料中可核对的行为描述，不复刻私有代码/协议）：
+// - 公开行为线索：
+//   * `Start each command on its own line.`、`The rest of the affected reply was skipped.`
+//     表明命令按行解析，且某条命令非法时会跳过该 reply 剩余内容；
+//   * 未知命令、非法换行、非法参数会作为命令错误处理（如 `Invalid Skydive command.` 等文案）；
+//   * 消息/历史层把 `assistantText`/`userText` 与 `command`/`commandResult`/`observation`
+//     分开，相关 schema 有 `history_reply_messages` / `reply_cursor` 线索，说明回答文本与
+//     动作/反馈分层。
+// - 未恢复：官方完整系统提示词原文、官方回复气泡取文本的具体函数、官方显式“回答”命令名
+//   （官方 `done` 字符串仅见任务状态相关 SQL，不能证明它是回答命令）。
+// - 因此本实现使用 clean-room 的显式 `done <回答>` 作为唯一回答通道：不采集相邻自然语言，
+//   `type`/`draw_text` 等动作参数绝不进入回复气泡；未知命令/拼写错误/非法参数仍安全失败。
 
 public enum LineCommandError: Error, LocalizedError, Equatable, Sendable {
     case unknownCommand(command: String, line: String)
@@ -367,11 +380,14 @@ public enum LineCommandParser {
                 if command == "ax_focus" || command == "ax_confirm" { dict["query"] = first }
             }
             return [try build(dict, command: command)]
-        case "done", "stop", "finish":
+        case "done", "finish":
             let message = stripQuotes(rest).trimmingCharacters(in: .whitespacesAndNewlines)
             var dict: [String: Any] = ["action": "done"]
             if !message.isEmpty { dict["message"] = message }
             return [try build(dict, command: command)]
+        case "stop", "hangup":
+            // stop/hangup 是安全/会话停止，不是任务完成；不能伪装成 done 触发状态 completed。
+            return [try build(["action": "task_stopped", "reason": command], command: command)]
         default:
             throw LineCommandError.unknownCommand(command: rawCommand, line: trimmed)
         }
@@ -662,6 +678,9 @@ public struct StreamingCommandParser: Sendable {
     private var pendingError: String?
     private var emittedActionCount = 0
     private var finished = false
+    /// 未标记的自然语言/说明行数（只做审计计数，绝不进入动作或回复气泡）。
+    public private(set) var ignoredUnmarkedLineCount = 0
+    private var doneSeen = false
 
     public init() {}
 
@@ -676,6 +695,8 @@ public struct StreamingCommandParser: Sendable {
         pendingError = nil
         emittedActionCount = 0
         finished = false
+        ignoredUnmarkedLineCount = 0
+        doneSeen = false
     }
 
     public mutating func consume(_ delta: String) -> [CommandStreamEvent] {
@@ -733,10 +754,10 @@ public struct StreamingCommandParser: Sendable {
 
         if aborted {
             if emittedActionCount == 0, let jsonActions = tryJSONFallback() {
-                events.append(contentsOf: jsonActions.enumerated().map { idx, action in
-                    .action(action, rawLine: idx == 0 ? preview(raw) : "json[\(idx)]")
-                })
-                emittedActionCount += jsonActions.count
+                for (idx, action) in jsonActions.enumerated() {
+                    if doneSeen { break }
+                    emit(action, rawLine: idx == 0 ? preview(raw) : "json[\(idx)]", into: &events)
+                }
                 aborted = false
                 pendingError = nil
             } else if let error = pendingError {
@@ -747,10 +768,10 @@ public struct StreamingCommandParser: Sendable {
 
         if mode == .json {
             if let actions = tryJSONFallback() {
-                events.append(contentsOf: actions.enumerated().map { idx, action in
-                    .action(action, rawLine: idx == 0 ? preview(raw) : "json[\(idx)]")
-                })
-                emittedActionCount += actions.count
+                for (idx, action) in actions.enumerated() {
+                    if doneSeen { break }
+                    emit(action, rawLine: idx == 0 ? preview(raw) : "json[\(idx)]", into: &events)
+                }
             } else if emittedActionCount == 0 {
                 events.append(.parseError(pendingError ?? "模型输出不是有效 JSON 动作数组"))
             }
@@ -759,7 +780,10 @@ public struct StreamingCommandParser: Sendable {
            emittedActionCount == 0,
            !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            !events.contains(where: { if case .parseError = $0 { return true } else { return false } }) {
-            events.append(.parseError(pendingError ?? "模型输出未包含可执行动作或有效 JSON"))
+            let message = ignoredUnmarkedLineCount > 0
+                ? "模型输出只有未标记文字，没有任何可执行命令或显式 done（未标记文字不会进入回复气泡）"
+                : "模型输出未包含可执行命令或显式 done（复杂动作可用 JSON 兼容格式）"
+            events.append(.parseError(pendingError ?? message))
         }
         return events
     }
@@ -815,23 +839,69 @@ public struct StreamingCommandParser: Sendable {
     }
 
     private mutating func processLine(_ line: String) -> [CommandStreamEvent] {
-        guard !aborted else { return [] }
+        guard !aborted, !doneSeen else { return [] }
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed.hasPrefix("```") || trimmed.hasPrefix("#") || trimmed.hasPrefix("//") {
+            return []
+        }
+        // 严格协议：只有“命令词开头”的行或 JSON 动作行才按命令解析。
+        // 其它行（中文说明、计划、思考、裸文字等）是未标记文字：流中静默忽略，
+        // 不执行、不作为命令、绝不自动提升为 done 回答；整段只有此类文字时在 finish 报解析错误。
+        if !Self.looksLikeCommandLine(trimmed) {
+            ignoredUnmarkedLineCount += 1
             return []
         }
         do {
             let actions = try LineCommandParser.parse(line: line)
             var events: [CommandStreamEvent] = []
             for action in actions {
-                emittedActionCount += 1
-                events.append(.action(action, rawLine: trimmed))
+                if doneSeen { break }
+                emit(action, rawLine: trimmed, into: &events)
             }
             return events
+        } catch let error as LineCommandError {
+            // 命令词拼写错误、缺参数、非法参数继续安全失败，不静默忽略。
+            aborted = true
+            pendingError = error.errorDescription ?? error.localizedDescription
+            return []
         } catch {
             aborted = true
             pendingError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             return []
+        }
+    }
+
+    /// 统一产出动作：只有显式 done 的 message 才归一成单行回答并立即终止；
+    /// 其它动作（含 type 文本、draw_text 文本等参数）绝不进入回答，也绝不视为 done。
+    private mutating func emit(_ action: Action, rawLine: String, into events: inout [CommandStreamEvent]) {
+        guard !doneSeen else { return }
+        if case .done(let message) = action {
+            let answer = FinalReplyText.normalize(message ?? "")
+            doneSeen = true
+            emittedActionCount += 1
+            events.append(.action(.done(message: answer.isEmpty ? nil : answer), rawLine: rawLine))
+            return
+        }
+        if case .taskStopped = action {
+            doneSeen = true
+            emittedActionCount += 1
+            events.append(.action(action, rawLine: rawLine))
+            return
+        }
+        emittedActionCount += 1
+        events.append(.action(action, rawLine: rawLine))
+    }
+
+    /// 命令协议词法：JSON 动作行或首词为 ASCII 标识符（字母开头，仅字母/数字/_/-）。
+    /// 用于区分“命令/拼写错误”和未标记自然语言，不猜测句子语义。
+    private static func looksLikeCommandLine(_ trimmed: String) -> Bool {
+        if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") { return true }
+        let firstToken = trimmed.split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? ""
+        guard let first = firstToken.unicodeScalars.first else { return false }
+        guard first.value < 0x80, CharacterSet.letters.contains(first) else { return false }
+        return firstToken.unicodeScalars.allSatisfy { scalar in
+            guard scalar.value < 0x80 else { return false }
+            return CharacterSet.alphanumerics.contains(scalar) || scalar == "_" || scalar == "-"
         }
     }
 

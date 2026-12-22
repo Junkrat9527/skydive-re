@@ -562,6 +562,8 @@ public final class VoiceInputController: @unchecked Sendable {
     // 通用状态
     private var listening = false
     private var stopping = false
+    /// 同一会话内权限请求单飞标记：多次触发 start 只发起一次系统授权请求。
+    private var permissionRequestInFlight = false
     private var sessionId = UUID()
     private var finalDelivered = false
     private var accumulatedText = ""
@@ -628,6 +630,8 @@ public final class VoiceInputController: @unchecked Sendable {
     public func start(maxDuration: TimeInterval = 60) {
         queue.async { [weak self] in
             guard let self, !self.listening, !self.stopping else { return }
+            // 用户连续点击/重复触发时，权限请求未返回前不再发起第二次 TCC 请求。
+            guard !self.permissionRequestInFlight else { return }
             if case .off = self.transport {
                 self.emitError("未配置语音识别（ASR）：请在 设置 → 语音识别（ASR） 选择模式并填写配置，或直接使用文字输入。")
                 self.emitState(.unavailable)
@@ -640,10 +644,12 @@ public final class VoiceInputController: @unchecked Sendable {
             let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
             switch micStatus {
             case .notDetermined:
+                self.permissionRequestInFlight = true
                 self.emitState(.processing)
                 AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                     guard let self else { return }
                     self.queue.async {
+                        self.permissionRequestInFlight = false
                         if granted {
                             self.beginCapture(maxDuration: maxDuration)
                         } else {
@@ -698,10 +704,12 @@ public final class VoiceInputController: @unchecked Sendable {
             case .authorized:
                 self.beginSystemSpeech(language: language, maxDuration: maxDuration)
             case .notDetermined:
+                self.permissionRequestInFlight = true
                 self.emitState(.processing)
                 AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                     guard let self else { return }
                     self.queue.async {
+                        self.permissionRequestInFlight = false
                         if granted {
                             self.beginSystemSpeech(language: language, maxDuration: maxDuration)
                         } else {
@@ -722,9 +730,13 @@ public final class VoiceInputController: @unchecked Sendable {
         if status == .authorized {
             proceed(true)
         } else if status == .notDetermined {
+            permissionRequestInFlight = true
             Task { @MainActor in
                 let granted = await SystemSpeechRecognizer.requestAuthorization()
-                self.queue.async { proceed(granted) }
+                self.queue.async {
+                    self.permissionRequestInFlight = false
+                    proceed(granted)
+                }
             }
         } else {
             proceed(false)
@@ -1563,6 +1575,7 @@ public final class VoiceInputController: @unchecked Sendable {
             self.sessionId = UUID()
             self.listening = false
             self.stopping = false
+            self.permissionRequestInFlight = false
             self.finalDelivered = true
             self.maxDurationWorkItem?.cancel()
             self.maxDurationWorkItem = nil

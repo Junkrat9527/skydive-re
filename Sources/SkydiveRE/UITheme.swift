@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import QuartzCore
+import SkydiveRECore
 
 enum UITheme {
     /// Skydive RE 紧凑输入胶囊尺寸（顶部居中、圆角全胶囊）。
@@ -279,10 +280,14 @@ final class CapsuleBackdropView: NSView {
 }
 
 /// 文案胶囊：用于次级步骤胶囊（secondary）与独立黑色回复气泡（reply）。
+/// 支持多行自动换行并按文本动态增高；单行时保持原有 40pt 最小高度，不再使用尾部省略号截断。
 final class PillLabelView: NSView {
     let backdrop: CapsuleBackdropView
     let label = NSTextField(labelWithString: "")
     let horizontalPadding: CGFloat
+    let verticalPadding: CGFloat
+    let minimumHeight: CGFloat
+    let minimumWidth: CGFloat
 
     var textColor: NSColor {
         didSet { label.textColor = textColor }
@@ -293,10 +298,16 @@ final class PillLabelView: NSView {
         fontSize: CGFloat,
         weight: NSFont.Weight,
         horizontalPadding: CGFloat,
-        textColor: NSColor
+        textColor: NSColor,
+        verticalPadding: CGFloat = 10,
+        minimumHeight: CGFloat = 40,
+        minimumWidth: CGFloat = 160
     ) {
         self.backdrop = CapsuleBackdropView(style: style)
         self.horizontalPadding = horizontalPadding
+        self.verticalPadding = verticalPadding
+        self.minimumHeight = minimumHeight
+        self.minimumWidth = minimumWidth
         self.textColor = textColor
         super.init(frame: .zero)
         wantsLayer = true
@@ -305,11 +316,14 @@ final class PillLabelView: NSView {
         label.font = .systemFont(ofSize: fontSize, weight: weight)
         label.textColor = textColor
         label.alignment = .center
-        label.lineBreakMode = .byTruncatingTail
-        label.usesSingleLineMode = true
-        label.maximumNumberOfLines = 1
-        label.cell?.truncatesLastVisibleLine = true
-        label.cell?.usesSingleLineMode = true
+        label.lineBreakMode = .byWordWrapping
+        label.usesSingleLineMode = false
+        label.maximumNumberOfLines = 0
+        label.cell?.lineBreakMode = .byWordWrapping
+        label.cell?.wraps = true
+        label.cell?.isScrollable = false
+        label.cell?.truncatesLastVisibleLine = false
+        label.cell?.usesSingleLineMode = false
         addSubview(label)
     }
 
@@ -319,12 +333,18 @@ final class PillLabelView: NSView {
         super.layout()
         backdrop.frame = bounds
         let font = label.font ?? .systemFont(ofSize: 13)
-        let height = ceil(font.ascender - font.descender + font.leading)
+        // label 的 frame 包含 cell 自身水平内边距，cell 实际折行宽度还要再扣掉该内边距；
+        // 高度必须按同一个可用宽度测量，避免出现「按一行算高、cell 实际折成两行」导致第二行被裁。
+        let labelWidth = max(1, bounds.width - horizontalPadding * 2)
+        let textWidth = max(1, labelWidth - ComposerMetrics.pillCellHorizontalInset)
+        let measuredHeight = ComposerMetrics.textHeight(forText: label.stringValue, width: textWidth, font: font)
+        let availableHeight = max(ComposerMetrics.lineHeight(font: font), bounds.height - verticalPadding * 2)
+        let labelHeight = min(measuredHeight, availableHeight)
         label.frame = NSRect(
             x: horizontalPadding,
-            y: (bounds.height - height) / 2,
-            width: max(0, bounds.width - horizontalPadding * 2),
-            height: height
+            y: max(verticalPadding, (bounds.height - labelHeight) / 2),
+            width: labelWidth,
+            height: labelHeight
         )
     }
 
@@ -333,13 +353,26 @@ final class PillLabelView: NSView {
         let tip = tooltip ?? text
         toolTip = tip
         label.toolTip = tip
+        needsLayout = true
+    }
+
+    func fittedSize(maxWidth: CGFloat, maxHeight: CGFloat? = nil) -> NSSize {
+        let font = label.font ?? .systemFont(ofSize: 13)
+        let desired = ComposerMetrics.pillSize(
+            forText: label.stringValue,
+            maxWidth: maxWidth,
+            font: font,
+            horizontalPadding: horizontalPadding,
+            verticalPadding: verticalPadding,
+            minimumHeight: minimumHeight,
+            minimumWidth: minimumWidth
+        )
+        guard let maxHeight else { return desired }
+        return NSSize(width: desired.width, height: max(minimumHeight, min(desired.height, maxHeight)))
     }
 
     func fittedWidth(maxWidth: CGFloat) -> CGFloat {
-        let font = label.font ?? .systemFont(ofSize: 13)
-        let measured = ceil((label.stringValue as NSString).size(withAttributes: [.font: font]).width)
-        // NSTextField 单行截断在宽度恰好等于测量值时仍可能因像素舍入吃掉最后一个字，预留 4pt 余量。
-        return min(maxWidth, measured + horizontalPadding * 2 + 4)
+        fittedSize(maxWidth: maxWidth).width
     }
 }
 

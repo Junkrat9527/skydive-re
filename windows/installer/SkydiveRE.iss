@@ -1,11 +1,11 @@
 ; Skydive RE Windows x64 graphical installer (Inno Setup 6 wizard; not a CLI/silent installer)
 ; Build after `dotnet publish ... -o publish/windows-x64`:
-;   ISCC.exe /DAppVersion=0.4.0 windows\installer\SkydiveRE.iss
+;   ISCC.exe /DAppVersion=0.5.0 windows\installer\SkydiveRE.iss
 ; User data lives in %APPDATA%\SkydiveRE and %LOCALAPPDATA%\SkydiveRE and is
 ; intentionally NOT touched by the installer or uninstaller.
 
 #ifndef AppVersion
-  #define AppVersion "0.4.0"
+  #define AppVersion "0.5.0"
 #endif
 
 #define AppName "Skydive RE"

@@ -14,6 +14,12 @@ public enum AnnotationKind: String, Codable, CaseIterable, Sendable {
     case spotlight
     case dim
     case path
+    /// 官方 platter 的本地 clean-room 实现：圆角玻璃/磨砂底板（自绘渐变/高光/描边，不使用官方素材或 shader）。
+    case platter
+    /// 精确圆弧（CoreGraphics 真圆弧，不使用折线采样近似）。
+    case arc
+    /// 角度批注：两条射线 + 角度弧；points = [顶点, 射线1端点, 射线2端点]。
+    case angle
 }
 
 /// 一条桌面批注：带 id、颜色、线宽、透明度、全局屏幕点坐标、所属显示器与层级顺序。
@@ -43,6 +49,26 @@ public struct Annotation: Codable, Equatable, Identifiable, Sendable {
     /// 分层顺序：数值小先画、数值大后画（同值时保持数组插入顺序）。
     public var zIndex: Int
     public var createdAt: Double
+    /// arc 半径（points[0] 为圆心）。
+    public var radius: Double?
+    /// arc/angle 起始角度（度；0° 向右，屏幕坐标中正方向为顺时针）。
+    public var startDegrees: Double?
+    /// arc/angle 结束角度（度）。
+    public var endDegrees: Double?
+    /// 文字行距（点）；nil 使用按字号推导的默认行距。
+    public var lineSpacing: Double?
+    /// 文字按框宽换行（点）；nil 时若有 rect 则使用 rect.width，否则仅在显式换行处换行。
+    public var maxWidth: Double?
+    /// 文字粗细：regular / medium / semibold / bold / heavy；nil 默认 semibold。
+    public var fontWeight: String?
+    /// 文字阴影开关；nil 默认自动（浅色背景/浅色文字时加轻微阴影）。
+    public var textShadow: Bool?
+    /// 文字描边宽度（点，0 表示不描边）。
+    public var textStrokeWidth: Double?
+    /// 文字描边颜色（缺省根据文字颜色/背景推导）。
+    public var textStrokeColor: String?
+    /// 材质提示：platter/text 背景可使用 "glass" / "frosted" / "solid"（本地 clean-room 近似，不是官方 shader）。
+    public var material: String?
 
     public init(
         id: UUID = UUID(),
@@ -59,7 +85,17 @@ public struct Annotation: Codable, Equatable, Identifiable, Sendable {
         displayID: CGDirectDisplayID? = nil,
         badgeNumber: Int? = nil,
         zIndex: Int = 0,
-        createdAt: Double = 0
+        createdAt: Double = 0,
+        radius: Double? = nil,
+        startDegrees: Double? = nil,
+        endDegrees: Double? = nil,
+        lineSpacing: Double? = nil,
+        maxWidth: Double? = nil,
+        fontWeight: String? = nil,
+        textShadow: Bool? = nil,
+        textStrokeWidth: Double? = nil,
+        textStrokeColor: String? = nil,
+        material: String? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -79,6 +115,18 @@ public struct Annotation: Codable, Equatable, Identifiable, Sendable {
         self.badgeNumber = badgeNumber
         self.zIndex = zIndex
         self.createdAt = max(0, createdAt)
+        self.radius = radius.flatMap { $0.isFinite ? max(0.5, min(100_000, $0)) : nil }
+        self.startDegrees = startDegrees.flatMap { $0.isFinite ? $0 : nil }
+        self.endDegrees = endDegrees.flatMap { $0.isFinite ? $0 : nil }
+        self.lineSpacing = lineSpacing.flatMap { $0.isFinite ? max(0, min(120, $0)) : nil }
+        self.maxWidth = maxWidth.flatMap { $0.isFinite ? max(1, min(20_000, $0)) : nil }
+        let trimmedWeight = fontWeight?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.fontWeight = ["regular", "medium", "semibold", "bold", "heavy"].contains(trimmedWeight ?? "") ? trimmedWeight : nil
+        self.textShadow = textShadow
+        self.textStrokeWidth = textStrokeWidth.flatMap { $0.isFinite ? max(0, min(16, $0)) : nil }
+        self.textStrokeColor = textStrokeColor
+        let trimmedMaterial = material?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.material = ["glass", "frosted", "solid", "dark", "light"].contains(trimmedMaterial ?? "") ? trimmedMaterial : nil
     }
 
     /// 用于判定所属显示器的锚点（矩形取中心，其余取首个点）。
@@ -99,6 +147,22 @@ public struct Annotation: Codable, Equatable, Identifiable, Sendable {
         let normalizedAlignment = copy.alignment.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         copy.alignment = ["left", "center", "right"].contains(normalizedAlignment) ? normalizedAlignment : "left"
         copy.points = copy.points.filter { $0.x.isFinite && $0.y.isFinite }
+        if let radius = copy.radius {
+            copy.radius = radius.isFinite ? max(0.5, min(100_000, radius)) : nil
+        }
+        if let start = copy.startDegrees, !start.isFinite { copy.startDegrees = nil }
+        if let end = copy.endDegrees, !end.isFinite { copy.endDegrees = nil }
+        if let spacing = copy.lineSpacing { copy.lineSpacing = spacing.isFinite ? max(0, min(120, spacing)) : nil }
+        if let width = copy.maxWidth { copy.maxWidth = width.isFinite ? max(1, min(20_000, width)) : nil }
+        if let stroke = copy.textStrokeWidth { copy.textStrokeWidth = stroke.isFinite ? max(0, min(16, stroke)) : nil }
+        if let weight = copy.fontWeight {
+            let normalized = weight.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            copy.fontWeight = ["regular", "medium", "semibold", "bold", "heavy"].contains(normalized) ? normalized : nil
+        }
+        if let material = copy.material {
+            let normalized = material.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            copy.material = ["glass", "frosted", "solid", "dark", "light"].contains(normalized) ? normalized : nil
+        }
         if let r = copy.rect {
             copy.rect = CGRect(
                 x: r.minX.isFinite ? r.minX : 0,
@@ -403,7 +467,7 @@ public struct AnnotationHistory: Equatable, Sendable {
     }
 }
 
-/// 离屏/视图共用的批注渲染器。坐标：origin 为当前显示器左上角全局点；ctx 使用 y 向下坐标系（与 flipped NSView 一致）。
+/// 离屏/视图共用的批注渲染器。坐标：origin 为当前显示器/画布左上角全局点；ctx 使用 y 向下坐标系（与 flipped NSView 一致）。
 public enum AnnotationRenderer {
     public static func render(
         annotations: [Annotation],
@@ -411,7 +475,8 @@ public enum AnnotationRenderer {
         origin: CGPoint,
         canvasSize: CGSize,
         displayID: CGDirectDisplayID? = nil,
-        globalOpacity: Double = 1
+        globalOpacity: Double = 1,
+        appearProgressByID: [UUID: Double] = [:]
     ) {
         let canvasRect = CGRect(origin: .zero, size: canvasSize)
         let globalCanvas = CGRect(origin: origin, size: canvasSize)
@@ -424,11 +489,23 @@ public enum AnnotationRenderer {
 
         for annotation in ordered {
             if !belongsToDisplay(annotation, displayID: displayID, globalCanvas: globalCanvas) { continue }
-            let effectiveOpacity = max(0, min(1, annotation.opacity)) * max(0, min(1, globalOpacity))
+            let appearRaw = appearProgressByID[annotation.id] ?? 1
+            let appear = CGFloat(max(0, min(1, appearRaw.isFinite ? appearRaw : 1)))
+            let ease = appear * appear * (3 - 2 * appear)
+            let effectiveOpacity = max(0, min(1, annotation.opacity)) * max(0, min(1, globalOpacity)) * Double(ease)
             guard effectiveOpacity > 0.001 else { continue }
             ctx.saveGState()
             ctx.clip(to: canvasRect)
-            draw(annotation, in: ctx, origin: origin, canvasRect: canvasRect, opacity: effectiveOpacity)
+            if appear < 0.999 && annotation.kind != .dim && annotation.kind != .spotlight {
+                // 克制的出现动画：淡入 + 轻微缩放（围绕批注锚点，不影响布局/状态机）。
+                let anchorGlobal = annotation.anchorPoint
+                let anchor = local(anchorGlobal, origin: origin)
+                let scale = CGFloat(0.96 + 0.04 * ease)
+                ctx.translateBy(x: anchor.x, y: anchor.y)
+                ctx.scaleBy(x: scale, y: scale)
+                ctx.translateBy(x: -anchor.x, y: -anchor.y)
+            }
+            draw(annotation, in: ctx, origin: origin, canvasRect: canvasRect, opacity: effectiveOpacity, appear: ease)
             ctx.restoreGState()
         }
     }
@@ -445,7 +522,7 @@ public enum AnnotationRenderer {
         return globalCanvas.contains(annotation.anchorPoint)
     }
 
-    private static func draw(_ annotation: Annotation, in ctx: CGContext, origin: CGPoint, canvasRect: CGRect, opacity: Double) {
+    private static func draw(_ annotation: Annotation, in ctx: CGContext, origin: CGPoint, canvasRect: CGRect, opacity: Double, appear: CGFloat) {
         switch annotation.kind {
         case .arrow:
             guard annotation.points.count >= 2 else { return }
@@ -457,14 +534,16 @@ public enum AnnotationRenderer {
             ctx.setLineWidth(CGFloat(annotation.lineWidth))
             ctx.setLineCap(.round)
             ctx.setLineJoin(.round)
+            // 箭头线可随出现进度生长；箭头头部保持完整比例。
+            let grown = CGPoint(x: p1.x + (p2.x - p1.x) * appear, y: p1.y + (p2.y - p1.y) * appear)
             ctx.move(to: p1)
-            ctx.addLine(to: p2)
+            ctx.addLine(to: grown)
             ctx.strokePath()
-            let angle = atan2(p2.y - p1.y, p2.x - p1.x)
-            let headLength = max(10, CGFloat(annotation.lineWidth) * 3.5)
-            let left = CGPoint(x: p2.x - headLength * cos(angle - .pi / 6), y: p2.y - headLength * sin(angle - .pi / 6))
-            let right = CGPoint(x: p2.x - headLength * cos(angle + .pi / 6), y: p2.y - headLength * sin(angle + .pi / 6))
-            ctx.move(to: p2)
+            let angle = atan2(grown.y - p1.y, grown.x - p1.x)
+            let headLength = max(10, CGFloat(annotation.lineWidth) * 3.5) * max(0.35, CGFloat(appear))
+            let left = CGPoint(x: grown.x - headLength * cos(angle - .pi / 6), y: grown.y - headLength * sin(angle - .pi / 6))
+            let right = CGPoint(x: grown.x - headLength * cos(angle + .pi / 6), y: grown.y - headLength * sin(angle + .pi / 6))
+            ctx.move(to: grown)
             ctx.addLine(to: left)
             ctx.addLine(to: right)
             ctx.closePath()
@@ -481,10 +560,11 @@ public enum AnnotationRenderer {
             ctx.setLineJoin(.round)
             if pts.count == 1 {
                 let r = CGFloat(annotation.lineWidth) / 2
-                ctx.fillEllipse(in: CGRect(x: pts[0].x - r, y: pts[0].y - r, width: r * 2, height: r * 2))
-            } else {
-                ctx.move(to: pts[0])
-                for p in pts.dropFirst() { ctx.addLine(to: p) }
+                let dot = CGRect(x: pts[0].x - r, y: pts[0].y - r, width: r * 2, height: r * 2)
+                ctx.fillEllipse(in: dot)
+            } else if let path = StrokeSmoothing.path(for: pts, progress: appear) {
+                // 与墨迹共用中点二次贝塞尔平滑工具（line/path/polyline 不再逐段折线）。
+                ctx.addPath(path)
                 ctx.strokePath()
             }
 
@@ -494,21 +574,43 @@ public enum AnnotationRenderer {
             ctx.setStrokeColor(AnnotationColor.cgColor(annotation.color, opacity: opacity, defaultColor: "blue"))
             ctx.setLineWidth(CGFloat(annotation.lineWidth))
             ctx.setLineJoin(.round)
-            ctx.stroke(r)
+            if appear < 0.999 {
+                let trim = rectTrimmedPath(r, progress: appear, corner: max(2, CGFloat(annotation.lineWidth) * 0.8))
+                ctx.addPath(trim)
+                ctx.strokePath()
+            } else {
+                ctx.stroke(r)
+            }
 
         case .ellipse:
             guard let rect = annotation.rect else { return }
             let r = local(rect, origin: origin)
             ctx.setStrokeColor(AnnotationColor.cgColor(annotation.color, opacity: opacity, defaultColor: "blue"))
             ctx.setLineWidth(CGFloat(annotation.lineWidth))
-            ctx.strokeEllipse(in: r)
+            if appear < 0.999 {
+                // 椭圆描边按角度生长（轻微描边动画）。
+                let center = CGPoint(x: r.midX, y: r.midY)
+                let rx = r.width / 2, ry = r.height / 2
+                let end = CGFloat.pi * 2 * appear - .pi / 2
+                let steps = max(8, Int(64 * appear))
+                for i in 0...steps {
+                    let t = -.pi / 2 + (end + .pi / 2) * CGFloat(i) / CGFloat(max(1, steps))
+                    let p = CGPoint(x: center.x + cos(t) * rx, y: center.y + sin(t) * ry)
+                    if i == 0 { ctx.move(to: p) } else { ctx.addLine(to: p) }
+                }
+                ctx.strokePath()
+            } else {
+                ctx.strokeEllipse(in: r)
+            }
 
         case .highlight:
             guard let rect = annotation.rect else { return }
             let r = local(rect, origin: origin)
             let color = AnnotationColor.cgColor(annotation.color, opacity: opacity * 0.35, defaultColor: "yellow")
             ctx.setFillColor(color)
-            ctx.fill(r)
+            let corner = max(0, min(6, min(r.width, r.height) * 0.15))
+            ctx.addPath(CGPath(roundedRect: r, cornerWidth: corner, cornerHeight: corner, transform: nil))
+            ctx.fillPath()
 
         case .spotlight:
             guard let rect = annotation.rect else { return }
@@ -517,7 +619,9 @@ public enum AnnotationRenderer {
             ctx.setFillColor(mask)
             ctx.fill(canvasRect)
             ctx.setBlendMode(.clear)
-            ctx.fill(hole)
+            let corner = max(0, min(12, min(hole.width, hole.height) * 0.12))
+            ctx.addPath(CGPath(roundedRect: hole, cornerWidth: corner, cornerHeight: corner, transform: nil))
+            ctx.fillPath()
             ctx.setBlendMode(.normal)
 
         case .dim:
@@ -539,8 +643,11 @@ public enum AnnotationRenderer {
             let radius = diameter / 2
             let circle = CGRect(x: c.x - radius, y: c.y - radius, width: diameter, height: diameter)
             let fill = AnnotationColor.nsColor(annotation.color, opacity: opacity, defaultColor: "red")
+            ctx.saveGState()
+            ctx.setShadow(offset: CGSize(width: 0, height: 2), blur: 5, color: NSColor.black.withAlphaComponent(0.3 * CGFloat(opacity)).cgColor)
             ctx.setFillColor(fill.cgColor)
             ctx.fillEllipse(in: circle)
+            ctx.restoreGState()
             ctx.setStrokeColor(NSColor.white.withAlphaComponent(CGFloat(opacity)).cgColor)
             ctx.setLineWidth(max(1, CGFloat(annotation.lineWidth) * 0.5))
             ctx.strokeEllipse(in: circle)
@@ -549,6 +656,249 @@ public enum AnnotationRenderer {
                 let fontSize = max(9, CGFloat(annotation.fontSize) * 0.52)
                 drawCenteredText(label, center: c, fontSize: fontSize, color: NSColor.white.withAlphaComponent(CGFloat(opacity)), in: ctx)
             }
+
+        case .platter:
+            drawPlatter(annotation, in: ctx, origin: origin, opacity: opacity)
+
+        case .arc:
+            guard let centerPoint = annotation.points.first, let radius = annotation.radius, radius > 0 else { return }
+            let center = local(centerPoint, origin: origin)
+            let start = annotation.startDegrees ?? 0
+            let rawEnd = annotation.endDegrees ?? (start + 180)
+            var end = rawEnd
+            while end < start { end += 360 }
+            if abs(end - start) < 0.001 { end = start + 360 }
+            let animatedEnd = start + (end - start) * Double(appear)
+            let stroke = AnnotationColor.cgColor(annotation.color, opacity: opacity, defaultColor: "blue")
+            ctx.setStrokeColor(stroke)
+            ctx.setLineWidth(CGFloat(annotation.lineWidth))
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            ctx.addArc(
+                center: center,
+                radius: CGFloat(radius),
+                startAngle: CGFloat(start * .pi / 180),
+                endAngle: CGFloat(animatedEnd * .pi / 180),
+                clockwise: false
+            )
+            ctx.strokePath()
+
+        case .angle:
+            guard annotation.points.count >= 3 else { return }
+            let vertex = local(annotation.points[0], origin: origin)
+            let firstFull = local(annotation.points[1], origin: origin)
+            let secondFull = local(annotation.points[2], origin: origin)
+            let first = CGPoint(x: vertex.x + (firstFull.x - vertex.x) * appear, y: vertex.y + (firstFull.y - vertex.y) * appear)
+            let second = CGPoint(x: vertex.x + (secondFull.x - vertex.x) * appear, y: vertex.y + (secondFull.y - vertex.y) * appear)
+            let stroke = AnnotationColor.cgColor(annotation.color, opacity: opacity, defaultColor: "orange")
+            ctx.setStrokeColor(stroke)
+            ctx.setFillColor(stroke)
+            ctx.setLineWidth(CGFloat(annotation.lineWidth))
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            // 两条射线 + 端点箭头。
+            let headLength = max(8, CGFloat(annotation.lineWidth) * 2.2) * max(0.35, appear)
+            for endpoint in [first, second] {
+                ctx.move(to: vertex)
+                ctx.addLine(to: endpoint)
+                ctx.strokePath()
+                let rayAngle = atan2(endpoint.y - vertex.y, endpoint.x - vertex.x)
+                ctx.move(to: endpoint)
+                ctx.addLine(to: CGPoint(x: endpoint.x - headLength * cos(rayAngle - 0.45), y: endpoint.y - headLength * sin(rayAngle - 0.45)))
+                ctx.move(to: endpoint)
+                ctx.addLine(to: CGPoint(x: endpoint.x - headLength * cos(rayAngle + 0.45), y: endpoint.y - headLength * sin(rayAngle + 0.45)))
+                ctx.strokePath()
+            }
+            // 角度弧：取两射线之间的小弧，半径按射线长度自适应。
+            let a1 = atan2(first.y - vertex.y, first.x - vertex.x)
+            let a2 = atan2(second.y - vertex.y, second.x - vertex.x)
+            let len1 = hypot(first.x - vertex.x, first.y - vertex.y)
+            let len2 = hypot(second.x - vertex.x, second.y - vertex.y)
+            let arcRadius = max(18, min(64, min(len1, len2) * 0.35))
+            var delta = a2 - a1
+            while delta > .pi { delta -= 2 * .pi }
+            while delta < -.pi { delta += 2 * .pi }
+            if abs(delta) > 0.01 {
+                ctx.addArc(center: vertex, radius: arcRadius, startAngle: a1, endAngle: a1 + delta, clockwise: delta < 0)
+                ctx.strokePath()
+            }
+        }
+    }
+
+    /// 圆角矩形描边随出现进度生长（从左上边开始顺时针，近似描边动画）。
+    private static func rectTrimmedPath(_ rect: CGRect, progress: CGFloat, corner: CGFloat) -> CGPath {
+        let perimeter = max(1, 2 * (rect.width + rect.height))
+        let target = perimeter * max(0, min(1, progress))
+        let path = CGMutablePath()
+        let start = CGPoint(x: rect.minX, y: rect.minY)
+        path.move(to: start)
+        var remaining = target
+        let corners: [(CGPoint, CGPoint)] = [
+            (CGPoint(x: rect.maxX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.minY)),
+            (CGPoint(x: rect.maxX, y: rect.maxY), CGPoint(x: rect.maxX, y: rect.maxY)),
+            (CGPoint(x: rect.minX, y: rect.maxY), CGPoint(x: rect.minX, y: rect.maxY)),
+            (start, start)
+        ]
+        var current = start
+        for cornerPoint in corners {
+            guard remaining > 0 else { break }
+            let dx = cornerPoint.0.x - current.x
+            let dy = cornerPoint.0.y - current.y
+            let len = hypot(dx, dy)
+            if len <= 0.001 { continue }
+            if remaining >= len {
+                path.addLine(to: cornerPoint.0)
+                remaining -= len
+                current = cornerPoint.0
+            } else {
+                let t = remaining / len
+                path.addLine(to: CGPoint(x: current.x + dx * t, y: current.y + dy * t))
+                remaining = 0
+            }
+        }
+        _ = corner
+        return path
+    }
+
+    /// 圆角玻璃/磨砂底板：纯公开 CoreGraphics 自绘材质（continuous 风格圆角 + 渐变/顶部柔光/内阴影/微噪点/边缘高光/投影）。
+    /// clean-room 近似，不使用官方素材/shader/配色文本；窗口级磨砂由 HUD/系统材质另行提供，离线 bitmap 始终由此 CG 渲染兜底。
+    private static func drawPlatter(_ annotation: Annotation, in ctx: CGContext, origin: CGPoint, opacity: Double) {
+        guard let rect = annotation.rect else { return }
+        let r = local(rect, origin: origin)
+        guard r.width > 0, r.height > 0 else { return }
+        let maxCorner = min(r.width, r.height) / 2
+        let defaultCorner = min(20, min(r.width, r.height) * 0.20)
+        let corner = max(0, min(maxCorner, CGFloat(annotation.radius ?? defaultCorner)))
+        let path = continuousRoundedPath(rect: r, cornerRadius: corner)
+        let base = AnnotationColor.nsColor(annotation.color, opacity: opacity, defaultColor: "black")
+            .usingColorSpace(.sRGB) ?? NSColor.black
+        let alpha = max(0, min(1, CGFloat(opacity) * base.alphaComponent))
+        let baseColor = NSColor(srgbRed: base.redComponent, green: base.greenComponent, blue: base.blueComponent, alpha: alpha)
+        let material = (annotation.material ?? "").lowercased()
+        let isLight = material == "light" || baseColor.brightnessComponent > 0.65
+        let space = CGColorSpaceCreateDeviceRGB()
+
+        // 1) 外部柔和投影（向下偏移）。
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: 6), blur: 18, color: NSColor.black.withAlphaComponent(0.32 * alpha).cgColor)
+        ctx.addPath(path)
+        ctx.setFillColor(baseColor.withAlphaComponent(max(0.10, alpha * 0.62)).cgColor)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        // 2) 内部材质（裁剪到 continuous 圆角路径）。
+        ctx.saveGState()
+        ctx.addPath(path)
+        ctx.clip()
+
+        let topColor = isLight
+            ? NSColor(calibratedWhite: 1, alpha: min(0.78, alpha * 0.82))
+            : NSColor(calibratedWhite: 1, alpha: min(0.30, alpha * 0.34))
+        let midColor = baseColor.withAlphaComponent(max(0.20, alpha * 0.58))
+        let bottomColor = NSColor(calibratedWhite: 0, alpha: min(0.62, max(0.18, alpha * 0.52)))
+        if let gradient = CGGradient(colorsSpace: space, colors: [topColor.cgColor, midColor.cgColor, bottomColor.cgColor] as CFArray, locations: [0, 0.46, 1]) {
+            ctx.drawLinearGradient(
+                gradient,
+                start: CGPoint(x: r.midX, y: r.minY),
+                end: CGPoint(x: r.midX, y: r.maxY),
+                options: []
+            )
+        }
+        // 顶部偏左柔光（径向渐变，模拟玻璃受光）。
+        let glowCenter = CGPoint(x: r.minX + r.width * 0.30, y: r.minY + r.height * 0.12)
+        let glowRadius = max(r.width, r.height) * 0.62
+        if let glow = CGGradient(colorsSpace: space, colors: [
+            NSColor(calibratedWhite: 1, alpha: min(0.26, alpha * 0.30)).cgColor,
+            NSColor(calibratedWhite: 1, alpha: 0).cgColor
+        ] as CFArray, locations: [0, 1]) {
+            ctx.drawRadialGradient(glow, startCenter: glowCenter, startRadius: 0, endCenter: glowCenter, endRadius: glowRadius, options: [])
+        }
+
+        // 玻璃斜向高光带（低透明度多边形）。
+        let sheen = CGMutablePath()
+        sheen.move(to: CGPoint(x: r.minX + r.width * 0.08, y: r.minY))
+        sheen.addLine(to: CGPoint(x: r.minX + r.width * 0.38, y: r.minY))
+        sheen.addLine(to: CGPoint(x: r.minX + r.width * 0.16, y: r.maxY))
+        sheen.addLine(to: CGPoint(x: r.minX, y: r.maxY))
+        sheen.closeSubpath()
+        ctx.addPath(sheen)
+        ctx.setFillColor(NSColor(calibratedWhite: 1, alpha: 0.045 * alpha).cgColor)
+        ctx.fillPath()
+
+        // 内阴影：沿路径内描边 + 阴影偏移，裁剪后形成内侧压暗。
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: 3), blur: 8, color: NSColor.black.withAlphaComponent(0.30 * alpha).cgColor)
+        ctx.addPath(path)
+        ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.18 * alpha).cgColor)
+        ctx.setLineWidth(12)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        // 细微代码生成噪点（确定性 LCG，不依赖任何图片素材），仅低透明度颗粒感。
+        let grainCount = min(120, max(24, Int((r.width * r.height) / 1100)))
+        var seed: UInt32 = 0x9E3779B9
+        for index in 0..<grainCount {
+            seed = seed &* 1664525 &+ 1013904223
+            let fx = CGFloat(seed & 0xFFFF) / 65535.0
+            seed = seed &* 1664525 &+ 1013904223
+            let fy = CGFloat(seed & 0xFFFF) / 65535.0
+            let px = r.minX + fx * r.width
+            let py = r.minY + fy * r.height
+            let vertical = (index % 2 == 0)
+            let size = CGSize(width: vertical ? 1.0 : 1.8, height: vertical ? 1.8 : 1.0)
+            ctx.setFillColor((vertical ? NSColor.white : NSColor.black).withAlphaComponent(0.022 * alpha).cgColor)
+            ctx.fill(CGRect(x: px, y: py, width: size.width, height: size.height))
+        }
+        ctx.restoreGState()
+
+        // 3) 边缘高光 + 深色外描边（增强玻璃边界）。
+        ctx.addPath(path)
+        ctx.setStrokeColor(NSColor(calibratedWhite: 0, alpha: 0.22 * alpha).cgColor)
+        ctx.setLineWidth(2.2)
+        ctx.strokePath()
+        ctx.addPath(path)
+        ctx.setStrokeColor(NSColor(calibratedWhite: 1, alpha: min(0.46, 0.55 * alpha)).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.strokePath()
+
+        // 顶部内高光线（只在顶部区域，避免整圈发白）。
+        ctx.saveGState()
+        ctx.addPath(path)
+        ctx.clip()
+        let topLine = CGRect(x: r.minX + corner * 0.6, y: r.minY + 1.5, width: max(0, r.width - corner * 1.2), height: max(0.8, min(2.0, r.height * 0.05)))
+        ctx.setFillColor(NSColor(calibratedWhite: 1, alpha: min(0.28, alpha * 0.34)).cgColor)
+        ctx.addPath(CGPath(roundedRect: topLine, cornerWidth: topLine.height / 2, cornerHeight: topLine.height / 2, transform: nil))
+        ctx.fillPath()
+        ctx.restoreGState()
+    }
+
+    /// continuous 风格圆角路径（cubic 近似 squircle；非官方素材/代码）。
+    private static func continuousRoundedPath(rect: CGRect, cornerRadius: CGFloat) -> CGPath {
+        let r = max(0, min(cornerRadius, min(rect.width, rect.height) / 2))
+        guard r > 0.5 else { return CGPath(rect: rect, transform: nil) }
+        let k: CGFloat = 0.5522847498
+        let c = r * (1 - k)
+        let p = CGMutablePath()
+        p.move(to: CGPoint(x: rect.minX + r, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX - r, y: rect.minY))
+        p.addCurve(to: CGPoint(x: rect.maxX, y: rect.minY + r), control1: CGPoint(x: rect.maxX - c, y: rect.minY), control2: CGPoint(x: rect.maxX, y: rect.minY + c))
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
+        p.addCurve(to: CGPoint(x: rect.maxX - r, y: rect.maxY), control1: CGPoint(x: rect.maxX, y: rect.maxY - c), control2: CGPoint(x: rect.maxX - c, y: rect.maxY))
+        p.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
+        p.addCurve(to: CGPoint(x: rect.minX, y: rect.maxY - r), control1: CGPoint(x: rect.minX + c, y: rect.maxY), control2: CGPoint(x: rect.minX, y: rect.maxY - c))
+        p.addLine(to: CGPoint(x: rect.minX, y: rect.minY + r))
+        p.addCurve(to: CGPoint(x: rect.minX + r, y: rect.minY), control1: CGPoint(x: rect.minX, y: rect.minY + c), control2: CGPoint(x: rect.minX + c, y: rect.minY))
+        p.closeSubpath()
+        return p
+    }
+
+    private static func fontWeightValue(_ raw: String?) -> NSFont.Weight {
+        switch (raw ?? "semibold").lowercased() {
+        case "regular": return .regular
+        case "medium": return .medium
+        case "bold": return .bold
+        case "heavy": return .heavy
+        default: return .semibold
         }
     }
 
@@ -557,14 +907,60 @@ public enum AnnotationRenderer {
         guard !text.isEmpty else { return }
         let fontSize = CGFloat(max(8, min(160, annotation.fontSize)))
         let color = AnnotationColor.nsColor(annotation.color, opacity: opacity, defaultColor: "blue")
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: fontSize, weight: .semibold),
-            .foregroundColor: color
+        let weight = fontWeightValue(annotation.fontWeight)
+        let paragraph = NSMutableParagraphStyle()
+        switch annotation.alignment {
+        case "center": paragraph.alignment = .center
+        case "right": paragraph.alignment = .right
+        default: paragraph.alignment = .left
+        }
+        paragraph.lineSpacing = CGFloat(annotation.lineSpacing ?? max(2, fontSize * 0.14))
+        paragraph.lineBreakMode = .byWordWrapping
+
+        var attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: fontSize, weight: weight),
+            .foregroundColor: color,
+            .paragraphStyle: paragraph
         ]
+        let wantsShadow = annotation.textShadow ?? true
+        if wantsShadow {
+            let shadow = NSShadow()
+            shadow.shadowBlurRadius = max(1, fontSize * 0.12)
+            shadow.shadowOffset = CGSize(width: 0, height: max(1, fontSize * 0.06))
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.45 * CGFloat(opacity))
+            attributes[.shadow] = shadow
+        }
+        if let strokeWidth = annotation.textStrokeWidth, strokeWidth > 0.01 {
+            attributes[.strokeWidth] = -Double(strokeWidth)
+            let strokeRaw = annotation.textStrokeColor ?? annotation.backgroundColor ?? "black"
+            attributes[.strokeColor] = AnnotationColor.nsColor(strokeRaw, opacity: opacity, defaultColor: "black")
+        }
         let attributed = NSAttributedString(string: text, attributes: attributes)
-        let textSize = attributed.size()
-        let padding: CGFloat = annotation.backgroundColor == nil ? 0 : 6
-        let boxSize = CGSize(width: textSize.width + padding * 2, height: textSize.height + padding * 2)
+
+        // 按框宽换行：显式 maxWidth > rect.width > 不限制（仅显式换行）。
+        let explicitWidth = annotation.maxWidth ?? annotation.rect.map { Double($0.width) }
+        let wrapWidth: CGFloat? = explicitWidth.flatMap { $0 > 1 ? CGFloat($0) : nil }
+        let measured: CGSize
+        if let wrapWidth {
+            let bounds = attributed.boundingRect(
+                with: CGSize(width: wrapWidth, height: 100_000),
+                options: [.usesLineFragmentOrigin, .usesFontLeading]
+            )
+            measured = CGSize(width: ceil(min(wrapWidth, max(1, bounds.width))), height: ceil(max(1, bounds.height)))
+        } else if text.contains("\n") {
+            let bounds = attributed.boundingRect(
+                with: CGSize(width: 100_000, height: 100_000),
+                options: [.usesLineFragmentOrigin, .usesFontLeading]
+            )
+            measured = CGSize(width: ceil(bounds.width), height: ceil(bounds.height))
+        } else {
+            let size = attributed.size()
+            measured = CGSize(width: ceil(size.width), height: ceil(size.height))
+        }
+
+        let hasBackground = (annotation.backgroundColor?.isEmpty == false) || annotation.material != nil
+        let padding: CGFloat = hasBackground ? max(6, fontSize * 0.34) : 0
+        let boxSize = CGSize(width: measured.width + padding * 2, height: measured.height + padding * 2)
         let anchor = local(annotation.points.first ?? CGPoint(x: annotation.rect?.minX ?? 0, y: annotation.rect?.minY ?? 0), origin: origin)
         var boxOrigin: CGPoint
         switch annotation.alignment {
@@ -572,16 +968,54 @@ public enum AnnotationRenderer {
         case "right": boxOrigin = CGPoint(x: anchor.x - boxSize.width, y: anchor.y)
         default: boxOrigin = anchor
         }
-        if let background = annotation.backgroundColor, !background.isEmpty {
+        if hasBackground {
             let box = CGRect(origin: boxOrigin, size: boxSize)
-            let bg = AnnotationColor.nsColor(background, opacity: opacity * 0.85, defaultColor: "black")
-            ctx.setFillColor(bg.cgColor)
-            let path = CGPath(roundedRect: box, cornerWidth: 5, cornerHeight: 5, transform: nil)
-            ctx.addPath(path)
-            ctx.fillPath()
+            let corner = max(4, min(18, fontSize * 0.34))
+            let material = (annotation.material ?? "solid").lowercased()
+            drawTextBackground(annotation: annotation, material: material, rect: box, corner: corner, opacity: opacity, in: ctx)
         }
         let drawOrigin = CGPoint(x: boxOrigin.x + padding, y: boxOrigin.y + padding)
-        drawAttributed(attributed, at: drawOrigin, in: ctx)
+        let renderWidth = wrapWidth ?? measured.width
+        let renderRect = CGRect(x: drawOrigin.x, y: drawOrigin.y, width: max(1, renderWidth), height: max(1, measured.height))
+        drawAttributed(attributed, in: renderRect, in: ctx)
+    }
+
+    /// 文字背景圆角材质（玻璃/磨砂/实色；本地 CG 自绘近似）。
+    private static func drawTextBackground(annotation: Annotation, material: String, rect: CGRect, corner: CGFloat, opacity: Double, in ctx: CGContext) {
+        let rawColor = annotation.backgroundColor ?? (material == "light" ? "white" : "black")
+        let base = AnnotationColor.nsColor(rawColor, opacity: opacity * 0.85, defaultColor: "black")
+        let path = continuousRoundedPath(rect: rect, cornerRadius: corner)
+        let space = CGColorSpaceCreateDeviceRGB()
+        let alpha = CGFloat(base.alphaComponent)
+        if material == "solid" {
+            ctx.saveGState()
+            ctx.setShadow(offset: CGSize(width: 0, height: 2), blur: 6, color: NSColor.black.withAlphaComponent(0.22 * alpha).cgColor)
+            ctx.addPath(path)
+            ctx.setFillColor(base.cgColor)
+            ctx.fillPath()
+            ctx.restoreGState()
+            return
+        }
+        // glass / frosted / dark / light：投影 + 垂直渐变 + 内高光 + 细描边。
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: 3), blur: 10, color: NSColor.black.withAlphaComponent(0.26 * alpha).cgColor)
+        ctx.addPath(path)
+        ctx.setFillColor(base.withAlphaComponent(max(0.18, alpha * 0.72)).cgColor)
+        ctx.fillPath()
+        ctx.restoreGState()
+        ctx.saveGState()
+        ctx.addPath(path)
+        ctx.clip()
+        let top = NSColor(calibratedWhite: 1, alpha: min(0.28, alpha * 0.36)).cgColor
+        let bottom = NSColor(calibratedWhite: 0, alpha: min(0.42, max(0.10, alpha * 0.32))).cgColor
+        if let gradient = CGGradient(colorsSpace: space, colors: [top, base.withAlphaComponent(max(0.25, alpha * 0.78)).cgColor, bottom] as CFArray, locations: [0, 0.45, 1]) {
+            ctx.drawLinearGradient(gradient, start: CGPoint(x: rect.midX, y: rect.minY), end: CGPoint(x: rect.midX, y: rect.maxY), options: [])
+        }
+        ctx.restoreGState()
+        ctx.addPath(path)
+        ctx.setStrokeColor(NSColor(calibratedWhite: 1, alpha: min(0.34, alpha * 0.42)).cgColor)
+        ctx.setLineWidth(1)
+        ctx.strokePath()
     }
 
     /// 使用当前 CGContext 绘制居中文字（badge 使用）。
@@ -602,6 +1036,17 @@ public enum AnnotationRenderer {
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = nc
         attributed.draw(at: point)
+        NSGraphicsContext.restoreGraphicsState()
+        NSGraphicsContext.current = previous
+    }
+
+    /// 按矩形范围绘制（支持按框宽自动换行与多行行距）。
+    private static func drawAttributed(_ attributed: NSAttributedString, in rect: CGRect, in ctx: CGContext) {
+        let previous = NSGraphicsContext.current
+        let nc = NSGraphicsContext(cgContext: ctx, flipped: true)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nc
+        attributed.draw(with: rect, options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
         NSGraphicsContext.restoreGraphicsState()
         NSGraphicsContext.current = previous
     }

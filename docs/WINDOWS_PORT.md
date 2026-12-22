@@ -15,7 +15,7 @@
 - **为什么不是 WinUI 3**：WPF（.NET 8，`net8.0-windows10.0.19041.0`）构建链在 Windows runner 上确定、不依赖 Windows App SDK / MSIX 打包；因此本分支采用 **WPF + .NET 8 深色样式**，并保留 WinForms `NotifyIcon` 仅用于系统托盘。WinRT API（WGC / SpeechRecognizer / SpeechSynthesizer / UserConsentVerifier）通过 `net8.0-windows10.0.19041.0` 内置投影直接调用，无需额外 WinRT 包。
 - **clean-room**：Windows 侧代码、XAML/控件样式、图标均为独立实现；没有复制 Skydive 官方、ChatGPT 或 macOS 版应用的界面素材、图标或二进制。`Assets/skydive.ico` 为自绘脚本生成。
 - **脱敏**：公开配置全部来自设置页或用户本机配置；代码和文档不含真实模型厂商/型号、内网地址、个人路径、公司项目名、真实 Key、邮箱或账号。API Key 使用 Windows DPAPI（`ProtectedData`，CurrentUser 范围）加密落盘；日志、审计、异常与 Windows Hello 提示走脱敏函数。
-- **不改 macOS**：未修改 `Sources/`、macOS 测试、签名脚本与现有 `v0.4.0` Release 的 macOS 资产；Windows 资产已全部下架，Release 仅保留 macOS 资产。
+- **不改 macOS**：Windows 移植开发不改动 macOS 源码、测试、签名脚本与既有 macOS Release 资产；Windows 资产已全部下架，Release 仅保留 macOS 资产。
 
 ## 2. 代码结构
 
@@ -164,7 +164,7 @@ dotnet publish windows/src/SkydiveRE.Windows/SkydiveRE.Windows.csproj -c Release
 构建安装器（需安装 Inno Setup 6，`ISCC.exe`）：
 
 ```powershell
-ISCC.exe /DAppVersion=0.4.0 /O"$PWD\dist\windows" windows\installer\SkydiveRE.iss
+ISCC.exe /DAppVersion=0.5.0 /O"$PWD\dist\windows" windows\installer\SkydiveRE.iss
 ```
 
 首次启动弹出权限/配置引导；模型 Key 为空时到“设置 → 模型配置”填写自己的 OpenAI 兼容接口，默认“仅演练”可在设置中调整。验证真实键鼠/语音/录制/多屏时请使用隔离环境并遵守安全边界。

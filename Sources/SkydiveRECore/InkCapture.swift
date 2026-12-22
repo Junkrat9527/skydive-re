@@ -76,9 +76,49 @@ public struct InkCaptureState: Equatable, Sendable {
     }
 }
 
+public enum InkCaptureKeyCommand: Equatable, Sendable {
+    case stop
+    case undo
+    case redo
+    case selectPen
+    case selectHighlighter
+    case selectEraser
+    case passThrough
+}
+
+/// 可离线测试的手绘快捷键路由（不依赖真实键盘事件/权限）。
+public enum InkCaptureKeyRouter {
+    public static func command(
+        keyCode: UInt16,
+        modifiers: NSEvent.ModifierFlags,
+        charactersIgnoringModifiers: String?
+    ) -> InkCaptureKeyCommand {
+        switch keyCode {
+        case 53: return .stop
+        case 51, 117: return .undo
+        default: break
+        }
+        let character = charactersIgnoringModifiers?.lowercased()
+        let commandDown = modifiers.contains(.command)
+        let shiftDown = modifiers.contains(.shift)
+        if commandDown, character == "z" || keyCode == 6 {
+            return shiftDown ? .redo : .undo
+        }
+        if !commandDown, !modifiers.contains(.control), !modifiers.contains(.option) {
+            switch character {
+            case "1": return .selectPen
+            case "2": return .selectHighlighter
+            case "3": return .selectEraser
+            default: break
+            }
+        }
+        return .passThrough
+    }
+}
+
 /// 交互式桌面手绘入口（不占用 Ctrl+Shift，不改变系统权限）：
 /// 从菜单栏「桌面手绘」进入，覆盖层鼠标穿透关闭、接收拖动并写入 AnnotationOverlayController 的 Ink 文档；
-/// 结束后笔迹仍保留在桌面覆盖层，可撤销/清空/保存到 InkLibrary。
+/// 结束后笔迹仍保留在桌面覆盖层，可撤销/重做/清空/保存到 InkLibrary。
 public final class InkCaptureController: @unchecked Sendable {
     public static let shared = InkCaptureController()
 
@@ -157,6 +197,22 @@ public final class InkCaptureController: @unchecked Sendable {
         if isCapturing { refreshPanels() }
     }
 
+    public func redo() {
+        _ = overlay.redoAnnotation()
+        if isCapturing { refreshPanels() }
+    }
+
+    /// 手绘 HUD 文案（含撤销/重做快捷键提示），供界面与离线自测共用。
+    public static func hudText(for tool: InkTool) -> String {
+        let toolName: String
+        switch tool {
+        case .pen: toolName = "钢笔"
+        case .highlighter: toolName = "荧光笔"
+        case .eraser: toolName = "橡皮"
+        }
+        return "桌面手绘（\(toolName)）：拖动绘制 · 1 钢笔 / 2 荧光笔 / 3 橡皮 · ⌘Z 撤销 · ⌘⇧Z 重做 · 右键或 Esc 完成"
+    }
+
     public func clear() {
         overlay.clearInk()
         if isCapturing { refreshPanels() }
@@ -226,25 +282,32 @@ public final class InkCaptureController: @unchecked Sendable {
         removeKeyMonitor()
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
             guard let self, self.isCapturing else { return event }
-            switch event.keyCode {
-            case 53: // Esc
+            let command = InkCaptureKeyRouter.command(
+                keyCode: event.keyCode,
+                modifiers: event.modifierFlags,
+                charactersIgnoringModifiers: event.charactersIgnoringModifiers
+            )
+            switch command {
+            case .stop:
                 _ = self.stop()
                 return nil
-            case 51, 117: // Delete / Forward Delete
+            case .undo:
                 self.undo()
                 return nil
-            default:
-                break
-            }
-            if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "z" {
-                self.undo()
+            case .redo:
+                self.redo()
                 return nil
-            }
-            switch event.charactersIgnoringModifiers {
-            case "1": self.selectTool(.pen); return nil
-            case "2": self.selectTool(.highlighter); return nil
-            case "3": self.selectTool(.eraser); return nil
-            default: return event
+            case .selectPen:
+                self.selectTool(.pen)
+                return nil
+            case .selectHighlighter:
+                self.selectTool(.highlighter)
+                return nil
+            case .selectEraser:
+                self.selectTool(.eraser)
+                return nil
+            case .passThrough:
+                return event
             }
         }
     }
@@ -382,12 +445,6 @@ private final class InkCaptureHUD: NSPanel {
     override var canBecomeMain: Bool { false }
 
     func update(tool: InkTool) {
-        let toolName: String
-        switch tool {
-        case .pen: toolName = "钢笔"
-        case .highlighter: toolName = "荧光笔"
-        case .eraser: toolName = "橡皮"
-        }
-        label.stringValue = "桌面手绘（\(toolName)）：拖动绘制 · 1 钢笔 / 2 荧光笔 / 3 橡皮 · ⌘Z 撤销 · 右键或 Esc 完成"
+        label.stringValue = InkCaptureController.hudText(for: tool)
     }
 }

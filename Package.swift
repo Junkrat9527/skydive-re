@@ -33,7 +33,8 @@ let package = Package(
                 .linkedFramework("LocalAuthentication"),
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("Speech"),
-                .linkedFramework("Carbon")
+                .linkedFramework("Carbon"),
+                .linkedLibrary("sqlite3")
             ]
         ),
         .executableTarget(

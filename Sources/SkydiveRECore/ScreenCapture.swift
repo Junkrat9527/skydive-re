@@ -369,8 +369,8 @@ public struct ScreenshotContext: Equatable, Sendable {
         var lines: [String] = []
         let role = isMain ? "主显示器" : "副显示器"
         lines.append("当前抓取显示器：\(role)（displayID=\(displayID), uuid=\(displayUUID.isEmpty ? "-" : displayUUID), 在线显示器数=\(max(displays.count, 1))）。")
-        lines.append("显示器全局范围（CG 屏幕点，左上角原点）：origin=(\(Self.fmt(displayOrigin.x)), \(Self.fmt(displayOrigin.y)))，size=\(Self.fmt(displaySize.width))x\(Self.fmt(displaySize.height)) 点；缩放倍率 \(Self.fmt(scale))x；原生像素 \(pixelWidth)x\(pixelHeight)；本轮截图 \(imageWidth)x\(imageHeight) 像素。")
-        lines.append("坐标映射：动作中的 x/y 以本轮截图左上角为 (0,0)，单位是截图像素（0..\(imageWidth), 0..\(imageHeight)）。执行前会按 global_x = \(Self.fmt(displayOrigin.x)) + x * \(Self.fmt(displaySize.width)) / \(imageWidth)，global_y = \(Self.fmt(displayOrigin.y)) + y * \(Self.fmt(displaySize.height)) / \(imageHeight) 映射到全局屏幕点；不要直接输出全局坐标。")
+        lines.append("模型坐标画布（唯一基准）：本轮截图实际像素 \(imageWidth)x\(imageHeight)（宽 \(imageWidth)，高 \(imageHeight)）。动作中的 x/y 一律按这张图左上角为 (0,0) 读取，x 范围 0..\(imageWidth)，y 范围 0..\(imageHeight)；不要使用显示器逻辑点尺寸、原生像素或缩放倍率来换算坐标，也不要自行把坐标乘缩放倍率。")
+        lines.append("坐标映射规则（程序自动完成，模型只需输出截图坐标）：当前显示器 CG 屏幕点范围 origin=(\(Self.fmt(displayOrigin.x)), \(Self.fmt(displayOrigin.y)))，size=\(Self.fmt(displaySize.width))x\(Self.fmt(displaySize.height)) 点（显示器原生像素 \(pixelWidth)x\(pixelHeight)，缩放倍率 \(Self.fmt(scale))x；这些仅用于标识显示器，不是模型坐标空间）。执行前程序按 global_x = \(Self.fmt(displayOrigin.x)) + x * \(Self.fmt(displaySize.width)) / \(imageWidth)，global_y = \(Self.fmt(displayOrigin.y)) + y * \(Self.fmt(displaySize.height)) / \(imageHeight) 自动换算全局屏幕点；模型只需输出截图坐标，不要直接输出全局坐标。")
         if let cursor = cursorLocation {
             let onSelected = cursorOnSelectedDisplay
             var cursorLine = "光标全局位置（CG 点）：(\(Self.fmt(cursor.x)), \(Self.fmt(cursor.y)))，\(onSelected ? "在当前抓取显示器上" : "不在当前抓取显示器上")"

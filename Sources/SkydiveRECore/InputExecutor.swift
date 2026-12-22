@@ -35,29 +35,40 @@ public struct SafetyContext: Equatable, Sendable {
     public let secureInput: Bool
     public let focusedIsSecureTextField: Bool
     public let screenBounds: CGRect
+    /// 当前指针的全局屏幕点（点，左上原点）；用于 clickAtCursor / dragFromCursor 边界校验。
+    public let pointerLocation: CGPoint?
+    /// 各在线显示器的全局 bounds；为空时回退到 screenBounds。
+    public let displayBounds: [CGRect]
 
     public init(
         frontmostBundleID: String?,
         frontmostName: String?,
         secureInput: Bool,
         focusedIsSecureTextField: Bool = false,
-        screenBounds: CGRect
+        screenBounds: CGRect,
+        pointerLocation: CGPoint? = nil,
+        displayBounds: [CGRect] = []
     ) {
         self.frontmostBundleID = frontmostBundleID
         self.frontmostName = frontmostName
         self.secureInput = secureInput
         self.focusedIsSecureTextField = focusedIsSecureTextField
         self.screenBounds = screenBounds
+        self.pointerLocation = pointerLocation
+        self.displayBounds = displayBounds
     }
 
     public static func live() -> SafetyContext {
         let app = NSWorkspace.shared.frontmostApplication
+        let displays = ScreenCaptureService.onlineDisplays()
         return SafetyContext(
             frontmostBundleID: app?.bundleIdentifier,
             frontmostName: app?.localizedName,
             secureInput: IsSecureEventInputEnabled(),
             focusedIsSecureTextField: PasswordFieldDetector.isFocusedSecureTextField(),
-            screenBounds: ScreenCaptureService.unionDisplayBounds()
+            screenBounds: displays.isEmpty ? ScreenCaptureService.unionDisplayBounds() : displays.reduce(CGRect.null) { $0.union($1.bounds) },
+            pointerLocation: ScreenCaptureService.pointerLocation(),
+            displayBounds: displays.map(\.bounds)
         )
     }
 }
@@ -122,8 +133,11 @@ public struct SafetyGate: Equatable, Sendable {
         return false
     }
 
-    public func evaluate(action: Action, index: Int, total: Int, context: SafetyContext) -> SafetyDecision {
+    public func evaluate(action: Action, index: Int, total: Int, context: SafetyContext, pointerLocation: CGPoint? = nil) -> SafetyDecision {
         if case .done = action {
+            return .allow
+        }
+        if case .taskStopped = action {
             return .allow
         }
         if index >= maxActionsPerStep {
@@ -150,8 +164,9 @@ public struct SafetyGate: Equatable, Sendable {
             return .allow
         }
         switch action {
-        case .noteList, .noteRead, .noteWrite, .noteAppend, .noteLink:
-            // 本地笔记文件操作不注入键鼠/不触碰系统界面，始终放行（由执行器处理）。
+        case .noteList, .noteRead, .noteWrite, .noteAppend, .noteLink,
+             .clearAnnotationsOn, .canvasOperation, .taskActivate, .taskDismiss:
+            // 本地笔记/画布/任务队列操作不注入键鼠/不触碰系统界面，始终放行（由执行器处理）。
             return .allow
         default:
             break
@@ -198,6 +213,33 @@ public struct SafetyGate: Equatable, Sendable {
              .middleClick(let x, let y), .clickCount(let x, let y, _, _, _),
              .confirmAction(let x, let y, _):
             return checkBounds(x: x, y: y, context: context)
+        case .clickAtCursor(let button, let count, let pressMs):
+            guard ["left", "right", "middle"].contains(button) else { return .block("不支持的鼠标键: \(button)") }
+            guard count >= 1, count <= 5 else { return .block("click count 超出范围 1...5") }
+            guard pressMs >= 0, pressMs <= 2000 else { return .block("click press_ms 超出范围 0...2000") }
+            guard let pointer = pointerLocation ?? context.pointerLocation else {
+                return .block("无法获取当前指针位置，拒绝 click_at_cursor")
+            }
+            return checkDisplayBounds(x: Double(pointer.x), y: Double(pointer.y), context: context)
+        case .dragFromCursor(let toX, let toY, let dx, let dy, let button):
+            guard ["left", "right", "middle"].contains(button) else { return .block("不支持的鼠标键: \(button)") }
+            if let toX, let toY {
+                let decision = checkDisplayBounds(x: toX, y: toY, context: context)
+                if case .block = decision { return decision }
+            } else if let dx, let dy {
+                guard dx.isFinite, dy.isFinite, abs(dx) <= 10_000, abs(dy) <= 10_000 else {
+                    return .block("拖拽距离过大或非法: dx=\(dx), dy=\(dy)")
+                }
+                guard let start = pointerLocation ?? context.pointerLocation else {
+                    return .block("无法获取当前指针位置，拒绝 drag_from_cursor")
+                }
+                let end = CGPoint(x: start.x + CGFloat(dx), y: start.y + CGFloat(dy))
+                let decision = checkDisplayBounds(x: Double(end.x), y: Double(end.y), context: context)
+                if case .block = decision { return decision }
+            } else {
+                return .block("drag_from_cursor 缺少目标坐标或位移")
+            }
+            return .allow
         case .move(let x, let y):
             return checkBounds(x: x, y: y, context: context)
         case .moveRelative(let dx, let dy):
@@ -279,6 +321,49 @@ public struct SafetyGate: Equatable, Sendable {
                 if case .block = decision { return decision }
             }
             return .allow
+        case .drawPlatter(let x, let y, let width, let height, _, let opacity, let cornerRadius):
+            if let style = checkAnnotationStyle(lineWidth: 4, opacity: opacity) { return style }
+            if let cornerRadius, (!cornerRadius.isFinite || cornerRadius < 0 || cornerRadius > 10_000) {
+                return .block("platter 圆角半径非法：\(cornerRadius)")
+            }
+            return checkAnnotationRect(x: x, y: y, width: width, height: height, context: context)
+        case .drawArc(let centerX, let centerY, let radius, _, _, _, let lineWidth, let opacity):
+            if let style = checkAnnotationStyle(lineWidth: lineWidth, opacity: opacity) { return style }
+            guard radius.isFinite, radius > 0, radius <= 100_000 else { return .block("arc 半径非法：\(radius)") }
+            let rectDecision = checkAnnotationRect(x: centerX - radius, y: centerY - radius, width: radius * 2, height: radius * 2, context: context)
+            if case .block = rectDecision { return rectDecision }
+            return .allow
+        case .drawAngle(let vertexX, let vertexY, let degrees, let radius, _, let lineWidth, let opacity):
+            if let style = checkAnnotationStyle(lineWidth: lineWidth, opacity: opacity) { return style }
+            guard degrees.isFinite, (-360...360).contains(degrees) else { return .block("angle degrees 超出范围 -360...360") }
+            if let radius, (!radius.isFinite || radius <= 0 || radius > 100_000) {
+                return .block("angle 半径非法：\(radius)")
+            }
+            if let vertexX, let vertexY {
+                let decision = checkBounds(x: vertexX, y: vertexY, context: context)
+                if case .block = decision { return decision }
+                let r = radius ?? 120
+                let end1 = CGPoint(x: vertexX + r, y: vertexY)
+                let end2 = CGPoint(x: vertexX + r * cos(degrees * .pi / 180), y: vertexY + r * sin(degrees * .pi / 180))
+                let d1 = checkDisplayBounds(x: Double(end1.x), y: Double(end1.y), context: context)
+                if case .block = d1 { return d1 }
+                return checkDisplayBounds(x: Double(end2.x), y: Double(end2.y), context: context)
+            }
+            return .allow
+        case .drawInk(_, _, let points, _, let lineWidth, let opacity, _):
+            if let style = checkAnnotationStyle(lineWidth: lineWidth, opacity: opacity) { return style }
+            guard points.count <= 4000 else { return .block("draw_ink 点数过多（\(points.count) > 4000）") }
+            for point in points {
+                let decision = checkBounds(x: Double(point.x), y: Double(point.y), context: context)
+                if case .block = decision { return decision }
+            }
+            return .allow
+        case .clearAnnotationsOn:
+            return .allow
+        case .canvasOperation:
+            return .allow
+        case .taskActivate, .taskDismiss:
+            return .allow
         case .drawBadge(let x, let y, let number, _, let size, let opacity):
             if let style = checkAnnotationStyle(lineWidth: 4, opacity: opacity) { return style }
             if let number, number <= 0 { return .block("draw_badge number 必须为正整数") }
@@ -313,7 +398,7 @@ public struct SafetyGate: Equatable, Sendable {
         case .axPress, .axFocus, .axSelect, .axShowMenu, .axConfirm, .axRaiseWindow:
             return .allow
         case .scroll, .wait, .inspect, .release, .releaseMouse, .clipboardRead, .clipboardClear, .clearAnnotations,
-             .undoAnnotation, .redoAnnotation, .done,
+             .undoAnnotation, .redoAnnotation, .taskStopped, .done,
              .noteList, .noteRead, .noteWrite, .noteAppend, .noteLink, .axQuery, .axActions:
             return .allow
         }
@@ -345,6 +430,23 @@ public struct SafetyGate: Equatable, Sendable {
         }
         return .allow
     }
+
+    /// 指针类动作按真实显示器逐块检查（避免多屏拼接产生的空洞被当作有效屏幕）。
+    public func checkDisplayPoint(_ point: CGPoint, context: SafetyContext) -> SafetyDecision {
+        checkDisplayBounds(x: Double(point.x), y: Double(point.y), context: context)
+    }
+
+    private func checkDisplayBounds(x: Double, y: Double, context: SafetyContext) -> SafetyDecision {
+        guard x.isFinite, y.isFinite else {
+            return .block("坐标 (\(x), \(y)) 非法")
+        }
+        let rects = context.displayBounds.isEmpty ? [context.screenBounds] : context.displayBounds
+        let point = CGPoint(x: x, y: y)
+        for rect in rects where rect.insetBy(dx: -2, dy: -2).contains(point) {
+            return .allow
+        }
+        return .block("坐标 (\(x), \(y)) 不在任何有效屏幕范围内 \(rects)")
+    }
 }
 
 /// 风险动作分类（保留用于自测/兼容；普通动作不再逐次弹确认）。
@@ -355,9 +457,9 @@ public enum RiskPolicy {
             return "点击/双击可能触发发送、删除、关闭等界面操作"
         case .rightClick:
             return "右键可能弹出菜单并触发后续操作"
-        case .middleClick, .clickCount, .confirmAction:
+        case .middleClick, .clickCount, .confirmAction, .clickAtCursor:
             return "点击/多次点击/确认点击可能触发界面操作"
-        case .drag, .dragPath:
+        case .drag, .dragPath, .dragFromCursor:
             return "拖拽可能移动/删除文件或选择内容"
         case .type:
             return "文本输入可能触发发送、提交或修改内容"
@@ -379,9 +481,11 @@ public enum RiskPolicy {
             return "AX 选中/弹出菜单/抬起窗口可能改变界面状态"
         case .axFocus:
             return "AX 聚焦元素可能切换输入焦点"
-        case .move, .moveRelative, .scroll, .wait, .inspect, .release, .done,
-             .clipboardRead, .screenshotRegion, .drawArrow, .drawText, .clearAnnotations, .invertScreen,
-             .drawArrowStyled, .drawTextStyled, .drawLine, .drawRect, .drawEllipse, .drawHighlight, .drawPath,
+        case .move, .moveRelative, .scroll, .wait, .inspect, .release, .taskStopped, .done,
+             .clipboardRead, .screenshotRegion, .drawArrow, .drawText, .clearAnnotations, .clearAnnotationsOn,
+             .invertScreen, .drawArrowStyled, .drawTextStyled, .drawLine, .drawRect, .drawEllipse,
+             .drawHighlight, .drawPath, .drawPlatter, .drawArc, .drawAngle, .drawInk,
+             .canvasOperation, .taskActivate, .taskDismiss,
              .drawBadge, .spotlight, .dimScreen, .undoAnnotation, .redoAnnotation, .removeAnnotation,
              .noteList, .noteRead, .noteWrite, .noteAppend, .noteLink, .axQuery, .axActions:
             return nil
@@ -398,16 +502,53 @@ public enum ConfirmationResult: Equatable, Sendable {
     case cancel(String)
 }
 
+/// 同一执行器生命周期内的交互确认防循环状态（纯逻辑，可离线自测）。
+/// - 用户取消/拒绝过的同一动作直接安全阻断，不循环重弹；
+/// - 「允许一次」不写入永久允许列表，下一次同一动作仍需重新确认；
+/// - 签名包含确认标题，Guardian 复核与 confirm 交互确认互不串用。
+public struct ConfirmationRepeatGuard: Equatable, Sendable {
+    private var deniedSignatures: Set<String>
+
+    public init() {
+        self.deniedSignatures = []
+    }
+
+    public static func signature(action: Action, title: String) -> String {
+        "\(title)|\(action.summary)"
+    }
+
+    public func isDenied(action: Action, title: String) -> Bool {
+        deniedSignatures.contains(Self.signature(action: action, title: title))
+    }
+
+    public mutating func recordDenied(action: Action, title: String) {
+        deniedSignatures.insert(Self.signature(action: action, title: title))
+    }
+
+    public mutating func recordAllowed(action: Action, title: String) {
+        deniedSignatures.remove(Self.signature(action: action, title: title))
+    }
+
+    public mutating func reset() {
+        deniedSignatures.removeAll()
+    }
+}
+
 public protocol ConfirmationProviding: AnyObject {
     /// 阻塞等待用户确认；只允许一次（Allow once）或取消/超时拒绝。
     func confirm(action: Action, reason: String, timeoutSeconds: TimeInterval) -> ConfirmationResult
     /// 带自定义标题的确认（用于「Guardian 安全复核」面板）；默认回退到 confirm。
     func confirm(action: Action, title: String, reason: String, timeoutSeconds: TimeInterval) -> ConfirmationResult
+    /// 取消当前等待中的确认面板；返回是否确实取消了 pending 确认。默认不支持（安全失败）。
+    func cancelPendingConfirmation(reason: String) -> Bool
 }
 
 public extension ConfirmationProviding {
     func confirm(action: Action, title: String, reason: String, timeoutSeconds: TimeInterval) -> ConfirmationResult {
         confirm(action: action, reason: reason, timeoutSeconds: timeoutSeconds)
+    }
+    func cancelPendingConfirmation(reason: String) -> Bool {
+        false
     }
 }
 
@@ -415,6 +556,7 @@ public enum ExecutionOutcome: Equatable, Sendable {
     case dryRun(String)
     case executed(String)
     case blocked(String)
+    case stopped(String)
     case done(String)
     case failed(String)
 }
@@ -704,6 +846,15 @@ public enum KeyMap {
         if let code = namedKeyCode(for: last) {
             return (code, flags)
         }
+        switch last {
+        case "cmd", "command": return (55, flags.union(.maskCommand))
+        case "shift": return (56, flags.union(.maskShift))
+        case "opt", "option", "alt": return (58, flags.union(.maskAlternate))
+        case "ctrl", "control": return (59, flags.union(.maskControl))
+        case "fn", "function": return (63, flags.union(.maskSecondaryFn))
+        case "capslock", "caps_lock": return (57, flags.union(.maskAlphaShift))
+        default: break
+        }
         // 字母/符号按当前布局解析；布局表缺失时由 mapper 回退 US。
         if last.count == 1, let character = last.first, let resolved = layout.resolve(character) {
             return (resolved.keyCode, flags.union(resolved.flags))
@@ -852,6 +1003,10 @@ public final class CGEventDeliverer: EventDelivering {
     public init() {}
 
     public func deliver(_ event: CGEvent, to target: EventDeliveryTarget) {
+        // 统一给本 App 注入事件打标记，并登记一段注入活动窗口，供物理输入监听/热键轮询过滤。
+        SyntheticEventMarker.tag(event)
+        SyntheticInputActivity.shared.begin()
+        defer { SyntheticInputActivity.shared.end() }
         switch target {
         case .process(let pid):
             event.postToPid(pid)
@@ -877,7 +1032,8 @@ public enum EventDeliveryPolicy {
         configured: Bool,
         targetPID: Int32?,
         ownPID: Int32,
-        targetAlive: Bool
+        targetAlive: Bool,
+        targetIsForeground: Bool = false
     ) -> EventDeliveryDecision {
         guard configured else {
             return EventDeliveryDecision(target: .global, note: "global(target-delivery-disabled)")
@@ -894,13 +1050,260 @@ public enum EventDeliveryPolicy {
         guard targetAlive else {
             return EventDeliveryDecision(target: .global, note: "global(target-pid-dead)")
         }
-        return EventDeliveryDecision(target: .process(pid), note: "postToPid(\(pid))")
+        // 目标已确认是前台应用时，键盘/文本走全局 HID 事件。
+        // Chromium/Chrome、Safari 等浏览器会丢弃 CGEventPostToPid 键盘事件；全局 HID 在目标真正
+        // 前台聚焦后投递最可靠，且事件带 SyntheticEventMarker，不会被物理输入监听误判为暂停。
+        if targetIsForeground {
+            return EventDeliveryDecision(target: .global, note: "global(hid-foreground:\(pid))")
+        }
+        // 仅在目标未能确认前台聚焦时保留旧的定向投递兼容路径（不会误把全局事件送给 Skydive 自身）。
+        return EventDeliveryDecision(target: .process(pid), note: "postToPid(\(pid)) focus-unconfirmed")
+    }
+}
+
+/// 键盘目标选择结果（纯逻辑，可离线自测）。
+public struct KeyboardTargetSelection: Equatable, Sendable {
+    public let pid: Int32?
+    public let source: String
+
+    public init(pid: Int32?, source: String) {
+        self.pid = pid
+        self.source = source
+    }
+}
+
+/// 键盘输入目标解析：
+/// 1) 当前前台是非 Skydive 的外部应用 -> 直接用前台应用；
+/// 2) 当前前台是 Skydive 自身（keepFocusInSkydive / 刚启动任务）-> 用最近一次点击命中的外部进程；
+/// 3) 否则用最近一次非 Skydive 前台应用（任务开始前或窗口切换前记录）。
+/// 任何情况下都不会把 Skydive 自身作为键盘目标。
+public enum KeyboardTargetResolver {
+    public static func select(
+        frontmostPID: Int32?,
+        ownPID: Int32,
+        lastClickedPID: Int32?,
+        lastExternalPID: Int32?,
+        isAlive: (Int32) -> Bool
+    ) -> KeyboardTargetSelection {
+        func valid(_ pid: Int32?) -> Int32? {
+            guard let pid, pid > 0, pid != ownPID, isAlive(pid) else { return nil }
+            return pid
+        }
+        if let pid = valid(frontmostPID) {
+            return KeyboardTargetSelection(pid: pid, source: "frontmost")
+        }
+        if let pid = valid(lastClickedPID) {
+            return KeyboardTargetSelection(pid: pid, source: "last-click")
+        }
+        if let pid = valid(lastExternalPID) {
+            return KeyboardTargetSelection(pid: pid, source: "last-external")
+        }
+        return KeyboardTargetSelection(pid: nil, source: "none")
+    }
+}
+
+/// 屏幕点命中的窗口归属（纯逻辑，可离线自测）。
+public struct WindowTargetInfo: Equatable, Sendable {
+    public let ownerPID: Int32
+    public let layer: Int
+    public let bounds: CGRect
+
+    public init(ownerPID: Int32, layer: Int, bounds: CGRect) {
+        self.ownerPID = ownerPID
+        self.layer = layer
+        self.bounds = bounds
+    }
+}
+
+public enum WindowTargetResolver {
+    /// windows 按从前到后排列；上层是 Skydive 自身窗口时直接返回 nil（避免穿透到下层误选），
+    /// 否则返回最上层普通应用窗口（layer == 0）的 PID。
+    public static func ownerPID(
+        at point: CGPoint,
+        windows: [WindowTargetInfo],
+        excluding excludedPID: Int32
+    ) -> Int32? {
+        for window in windows {
+            guard window.bounds.width > 1, window.bounds.height > 1, window.bounds.contains(point) else { continue }
+            if window.ownerPID == excludedPID { return nil }
+            guard window.layer == 0, window.ownerPID > 0 else { continue }
+            return window.ownerPID
+        }
+        return nil
+    }
+
+    public static func ownerPID(at point: CGPoint, excluding excludedPID: Int32) -> Int32? {
+        if let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+            var infos: [WindowTargetInfo] = []
+            for info in rawList {
+                guard let owner = info[kCGWindowOwnerPID as String] as? Int,
+                      let layer = info[kCGWindowLayer as String] as? Int,
+                      let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                      let bounds = CGRect(dictionaryRepresentation: boundsDict) else { continue }
+                infos.append(WindowTargetInfo(ownerPID: Int32(owner), layer: layer, bounds: bounds))
+            }
+            return ownerPID(at: point, windows: infos, excluding: excludedPID)
+        }
+        // CGWindowList 不可用时再用 AX 位置命中兜底（未授权时静默跳过）。
+        guard AXIsProcessTrusted() else { return nil }
+        let systemWide = AXUIElementCreateSystemWide()
+        var element: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &element) == .success,
+              let element else { return nil }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element, &pid) == .success, pid > 0, Int32(pid) != excludedPID else { return nil }
+        return Int32(pid)
+    }
+}
+
+/// 最近一次非 Skydive 的活跃应用/点击目标跟踪。用于 keepFocusInSkydive 或任务刚启动时
+/// 当前前台是 Skydive 自身的情况下，仍能找到用户正在操作的外部应用。
+public final class ExternalApplicationTracker: @unchecked Sendable {
+    public static let shared = ExternalApplicationTracker()
+    private let lock = NSLock()
+    private let ownPID: Int32
+    private var lastExternalPID: Int32?
+    private var observer: NSObjectProtocol?
+
+    public init(ownPID: Int32 = getpid(), startObserving: Bool = true) {
+        self.ownPID = ownPID
+        guard startObserving else { return }
+        if let front = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+           front != ownPID, front > 0 {
+            self.lastExternalPID = front
+        }
+        observer = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self,
+                  let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            self.record(app.processIdentifier)
+        }
+    }
+
+    deinit {
+        if let observer {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+    }
+
+    public func record(_ pid: Int32?) {
+        guard let pid, pid > 0, pid != ownPID else { return }
+        lock.lock()
+        lastExternalPID = pid
+        lock.unlock()
+    }
+
+    public func lastPID() -> Int32? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastExternalPID
+    }
+}
+
+/// 应用前台激活 + 窗口抬起（NSRunningApplication.activate + AX raise）。
+public enum ApplicationFocus {
+    @discardableResult
+    public static func activate(pid: Int32) -> Bool {
+        guard pid > 0, let app = NSRunningApplication(processIdentifier: pid) else { return false }
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+            if #available(macOS 14.0, *) {
+                _ = app.activate(options: [.activateAllWindows])
+            } else {
+                _ = app.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
+            }
+        }
+        raiseWindow(pid: pid)
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+    }
+
+    public static func raiseWindow(pid: Int32) {
+        guard pid > 0 else { return }
+        let appElement = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetAttributeValue(appElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        var windowValue: CFTypeRef?
+        var status = AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &windowValue)
+        if status != .success || windowValue == nil {
+            status = AXUIElementCopyAttributeValue(appElement, kAXMainWindowAttribute as CFString, &windowValue)
+        }
+        guard status == .success, let windowValue else { return }
+        let window = unsafeBitCast(windowValue, to: AXUIElement.self)
+        _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
     }
 }
 
 public enum FrontmostProcess {
     public static func currentPID() -> Int32? {
         NSWorkspace.shared.frontmostApplication?.processIdentifier
+    }
+}
+
+/// 输入执行阶段的安全生命周期事件（供 OverlayUI 映射到官方 safetyStarted/safetyFinished 与审计）。
+public struct InputSafetyLifecycleEvent: Equatable, Sendable {
+    public enum Kind: String, Sendable {
+        case safetyGate
+        case guardianApproval
+        case interactiveConfirmation
+    }
+
+    public enum Phase: String, Sendable {
+        case started
+        case finished
+    }
+
+    public var checkID: String
+    public var kind: Kind
+    public var phase: Phase
+    public var actionSummary: String
+    public var outcome: OfficialSafetyOutcome?
+    public var explanation: String?
+
+    public init(
+        checkID: String,
+        kind: Kind,
+        phase: Phase,
+        actionSummary: String,
+        outcome: OfficialSafetyOutcome? = nil,
+        explanation: String? = nil
+    ) {
+        self.checkID = checkID
+        self.kind = kind
+        self.phase = phase
+        self.actionSummary = actionSummary
+        self.outcome = outcome
+        self.explanation = explanation
+    }
+}
+
+/// 读取当前系统真实按下的修饰键（CGEventSource 状态），不伪造；离线测试可注入 flag 值。
+public enum HeldModifierSnapshot {
+    public static func modifierNames(from flags: CGEventFlags) -> [String] {
+        var names: [String] = []
+        if flags.contains(.maskCommand) { names.append("cmd") }
+        if flags.contains(.maskShift) { names.append("shift") }
+        if flags.contains(.maskAlternate) { names.append("opt") }
+        if flags.contains(.maskControl) { names.append("ctrl") }
+        if flags.contains(.maskSecondaryFn) { names.append("fn") }
+        if flags.contains(.maskAlphaShift) { names.append("capslock") }
+        return names
+    }
+
+    public static func currentSystemModifiers() -> [String] {
+        modifierNames(from: CGEventSource.flagsState(.combinedSessionState))
+    }
+
+    public static func normalizeModifierName(_ raw: String) -> String? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "cmd", "command", "⌘", "meta", "super": return "cmd"
+        case "shift", "⇧": return "shift"
+        case "opt", "option", "alt", "⌥": return "opt"
+        case "ctrl", "control", "⌃": return "ctrl"
+        case "fn", "function", "globe": return "fn"
+        case "capslock", "caps_lock", "caps": return "capslock"
+        default: return nil
+        }
     }
 }
 
@@ -916,8 +1319,22 @@ public struct InputExecutorEnvironment {
     public var deliverer: EventDelivering
     public var ownPID: Int32
     public var cancelProvider: () -> Bool
+    public var pointerLocationProvider: () -> CGPoint
     /// 可选审计日志回调（安全复核事件：Checking this action for safety / blocked by auto-review）。
     public var auditLog: (String) -> Void
+    /// 可选安全生命周期观察者（安全门/复核/确认门 started/finished）。
+    public var safetyLifecycleObserver: ((InputSafetyLifecycleEvent) -> Void)?
+    /// 最近一次非 Skydive 前台应用 PID（用于当前前台是自身时找回外部目标）。
+    public var lastExternalTargetPIDProvider: () -> Int32?
+    /// 屏幕点命中窗口的进程 PID 解析（点击后记录外部目标；默认关闭，由 OverlayUI/CLI 注入真实解析）。
+    public var targetPIDAtPointProvider: (CGPoint) -> Int32?
+    /// 将目标应用激活到前台并抬起窗口（离线测试注入 fake，不触碰真实界面）。
+    public var applicationActivator: (Int32) -> Bool
+    /// 观察到外部目标 PID 时回调（用于更新应用级跟踪器）。
+    public var externalTargetObserver: (Int32) -> Void
+    /// 激活后确认前台 PID 的轮询次数与间隔。
+    public var focusConfirmationPollAttempts: Int
+    public var focusConfirmationPollIntervalMicroseconds: UInt32
 
     public init(
         safetyContextProvider: @escaping () -> SafetyContext = { SafetyContext.live() },
@@ -930,7 +1347,15 @@ public struct InputExecutorEnvironment {
         deliverer: EventDelivering = CGEventDeliverer(),
         ownPID: Int32 = getpid(),
         cancelProvider: @escaping () -> Bool = { false },
-        auditLog: @escaping (String) -> Void = { _ in }
+        pointerLocationProvider: @escaping () -> CGPoint = { ScreenCaptureService.pointerLocation() },
+        auditLog: @escaping (String) -> Void = { _ in },
+        safetyLifecycleObserver: ((InputSafetyLifecycleEvent) -> Void)? = nil,
+        lastExternalTargetPIDProvider: @escaping () -> Int32? = { nil },
+        targetPIDAtPointProvider: @escaping (CGPoint) -> Int32? = { _ in nil },
+        applicationActivator: @escaping (Int32) -> Bool = { ApplicationFocus.activate(pid: $0) },
+        externalTargetObserver: @escaping (Int32) -> Void = { _ in },
+        focusConfirmationPollAttempts: Int = 8,
+        focusConfirmationPollIntervalMicroseconds: UInt32 = 25_000
     ) {
         self.safetyContextProvider = safetyContextProvider
         self.postEventAccessProvider = postEventAccessProvider
@@ -942,7 +1367,15 @@ public struct InputExecutorEnvironment {
         self.deliverer = deliverer
         self.ownPID = ownPID
         self.cancelProvider = cancelProvider
+        self.pointerLocationProvider = pointerLocationProvider
         self.auditLog = auditLog
+        self.safetyLifecycleObserver = safetyLifecycleObserver
+        self.lastExternalTargetPIDProvider = lastExternalTargetPIDProvider
+        self.targetPIDAtPointProvider = targetPIDAtPointProvider
+        self.applicationActivator = applicationActivator
+        self.externalTargetObserver = externalTargetObserver
+        self.focusConfirmationPollAttempts = max(0, focusConfirmationPollAttempts)
+        self.focusConfirmationPollIntervalMicroseconds = focusConfirmationPollIntervalMicroseconds
     }
 }
 
@@ -981,8 +1414,8 @@ public struct PhysicalInputQuietGate: Equatable, Sendable {
 
     public static func category(for action: Action) -> String? {
         switch action {
-        case .click, .doubleClick, .rightClick, .middleClick, .clickCount,
-             .confirmAction, .drag, .dragPath, .holdMouse,
+        case .click, .doubleClick, .rightClick, .middleClick, .clickCount, .clickAtCursor,
+             .confirmAction, .drag, .dragPath, .dragFromCursor, .holdMouse,
              .axPress, .axConfirm, .axSelect, .axShowMenu, .axRaiseWindow:
             return "click"
         case .move, .moveRelative, .scroll:
@@ -1091,12 +1524,60 @@ public final class InputExecutor {
     private let environment: InputExecutorEnvironment
     /// 可选笔记动作处理器（note_list/read/write/append/link）；为 nil 时返回失败说明。
     public var notesHandler: NotesActionHandling?
+    /// 可选本地任务队列处理器（activate/dismiss）；由 OverlayUI 接入真实队列，离线测试可注入 fake。
+    public var taskQueueHandler: TaskQueueActionHandling?
     /// 桌面批注动作处理器（默认共享覆盖层；离线自测注入 fake，避免创建窗口）。
     public var annotationHandler: AnnotationActionHandling
     /// AX 服务（默认使用系统 AXBackend；离线自测可注入 fake backend）。
     public var accessibilityService: AccessibilityService
     private var heldKeys: [(keyCode: CGKeyCode, flags: CGEventFlags, target: EventDeliveryTarget)] = []
+    private var heldKeyNames: [CGKeyCode: String] = [:]
     private var heldMouseButtons: [String] = []
+    private var confirmationRepeatGuard = ConfirmationRepeatGuard()
+    private var lastClickedTargetPID: Int32?
+    private var lastExternalTargetPID: Int32?
+
+    /// 清空当前执行器内的“已拒绝动作”记忆（用于显式重新开始一次安全确认流程/测试）。
+    public func resetConfirmationGuard() {
+        confirmationRepeatGuard.reset()
+    }
+
+    /// 返回当前真实保持的修饰键/鼠标键 + 系统事件状态中的修饰键（去重、保持顺序）。
+    public func heldModifierSnapshot(includeSystemFlags: Bool = true) -> [String] {
+        var result: [String] = []
+        func append(_ value: String) {
+            if !value.isEmpty, !result.contains(value) { result.append(value) }
+        }
+        for held in heldKeys {
+            if let raw = heldKeyNames[held.keyCode], let name = HeldModifierSnapshot.normalizeModifierName(raw) {
+                append(name)
+            }
+        }
+        for button in heldMouseButtons { append("mouse:\(button)") }
+        if includeSystemFlags {
+            for name in HeldModifierSnapshot.currentSystemModifiers() { append(name) }
+        }
+        return result
+    }
+
+    private func emitSafetyLifecycle(
+        _ phase: InputSafetyLifecycleEvent.Phase,
+        kind: InputSafetyLifecycleEvent.Kind,
+        checkID: String,
+        action: Action,
+        outcome: OfficialSafetyOutcome? = nil,
+        explanation: String? = nil
+    ) {
+        let event = InputSafetyLifecycleEvent(
+            checkID: checkID,
+            kind: kind,
+            phase: phase,
+            actionSummary: action.summary,
+            outcome: outcome,
+            explanation: explanation
+        )
+        environment.safetyLifecycleObserver?(event)
+    }
 
     public init(
         dryRun: Bool,
@@ -1109,11 +1590,13 @@ public final class InputExecutor {
         environment: InputExecutorEnvironment = InputExecutorEnvironment(),
         safetyReviewer: ActionSafetyReviewer? = nil,
         notesHandler: NotesActionHandling? = nil,
+        taskQueueHandler: TaskQueueActionHandling? = nil,
         accessibilityService: AccessibilityService = .shared,
         annotationHandler: AnnotationActionHandling = AnnotationOverlayController.shared
     ) {
         self.dryRun = dryRun
         self.notesHandler = notesHandler
+        self.taskQueueHandler = taskQueueHandler
         self.annotationHandler = annotationHandler
         self.accessibilityService = accessibilityService
         self.safetyGate = safetyGate
@@ -1129,33 +1612,46 @@ public final class InputExecutor {
         )
         self.keyboardLayout = keyboardLayout
         self.environment = environment
-        self.eventSource = CGEventSource(stateID: .hidSystemState)
+        // 使用进程私有事件源 + 自定义标记；不要用 .hidSystemState，否则本 App 注入的点击/按键
+        // 会被物理输入监听误判为真实用户输入并自动暂停任务。
+        self.eventSource = CGEventSource(stateID: .privateState)
     }
 
     public func execute(_ action: Action, index: Int, total: Int) -> ExecutionRecord {
         let context = environment.safetyContextProvider()
         let mapped = mapper.mapAction(action)
-        let decision = safetyGate.evaluate(action: mapped, index: index, total: total, context: context)
+        let pointer = environment.pointerLocationProvider()
+        let gateCheckID = "gate-\(index)"
+        emitSafetyLifecycle(.started, kind: .safetyGate, checkID: gateCheckID, action: action)
+        let decision = safetyGate.evaluate(action: mapped, index: index, total: total, context: context, pointerLocation: pointer)
         switch decision {
         case .block(let reason):
+            emitSafetyLifecycle(.finished, kind: .safetyGate, checkID: gateCheckID, action: action, outcome: .blocked, explanation: reason)
+            environment.auditLog("[safety] SafetyGate blocked: \(action.summary) -> \(reason)")
             return ExecutionRecord(action: action, outcome: .blocked(reason))
         case .allow:
+            emitSafetyLifecycle(.finished, kind: .safetyGate, checkID: gateCheckID, action: action, outcome: .allowed)
             break
         }
 
         // 前置安全复核（ActionSafetyReviewer）：仅在 SafetyGate 放行后执行；普通动作返回 .allow，不弹窗、不阻塞。
+        let reviewCheckID = "review-\(index)"
         let reviewDecision = safetyReviewer.review(action: mapped)
         switch reviewDecision {
         case .allow:
             break
         case .block(let finding):
             let message = "Action blocked by auto-review: rule=\(finding.ruleID) category=\(finding.category.rawValue) \(finding.reason)"
+            emitSafetyLifecycle(.started, kind: .guardianApproval, checkID: reviewCheckID, action: action)
+            emitSafetyLifecycle(.finished, kind: .guardianApproval, checkID: reviewCheckID, action: action, outcome: .blocked, explanation: message)
             environment.auditLog("[safety] Checking this action for safety: \(action.summary) -> rule=\(finding.ruleID)")
             environment.auditLog("[safety] \(message)")
             return ExecutionRecord(action: action, outcome: .blocked(message))
         case .requiresApproval(let finding):
+            emitSafetyLifecycle(.started, kind: .guardianApproval, checkID: reviewCheckID, action: action)
             environment.auditLog("[safety] Checking this action for safety: \(action.summary) -> rule=\(finding.ruleID) (requires approval)")
             if dryRun {
+                emitSafetyLifecycle(.finished, kind: .guardianApproval, checkID: reviewCheckID, action: action, outcome: .cancelled, explanation: "dry-run 不请求安全复核确认")
                 return ExecutionRecord(
                     action: action,
                     outcome: .dryRun("would require Guardian safety approval: rule=\(finding.ruleID) category=\(finding.category.rawValue) \(finding.reason)")
@@ -1163,6 +1659,14 @@ public final class InputExecutor {
             }
             guard let provider = confirmationProvider else {
                 let message = "Action blocked by auto-review: rule=\(finding.ruleID) category=\(finding.category.rawValue) 需要安全复核确认但没有可用确认通道"
+                emitSafetyLifecycle(.finished, kind: .guardianApproval, checkID: reviewCheckID, action: action, outcome: .unavailable, explanation: message)
+                environment.auditLog("[safety] \(message)")
+                return ExecutionRecord(action: action, outcome: .blocked(message))
+            }
+            let confirmationTitle = "Guardian 安全复核"
+            if confirmationRepeatGuard.isDenied(action: action, title: confirmationTitle) {
+                let message = "Action blocked by auto-review: rule=\(finding.ruleID) category=\(finding.category.rawValue) 此前已取消/拒绝，本次不再重复弹窗"
+                emitSafetyLifecycle(.finished, kind: .guardianApproval, checkID: reviewCheckID, action: action, outcome: .cancelled, explanation: message)
                 environment.auditLog("[safety] \(message)")
                 return ExecutionRecord(action: action, outcome: .blocked(message))
             }
@@ -1170,20 +1674,96 @@ public final class InputExecutor {
             environment.auditLog("[safety] Guardian 安全复核等待用户决定: rule=\(finding.ruleID)")
             let confirmation = provider.confirm(
                 action: action,
-                title: "Guardian 安全复核",
+                title: confirmationTitle,
                 reason: reason,
                 timeoutSeconds: confirmationTimeout
             )
             switch confirmation {
             case .allowOnce:
+                confirmationRepeatGuard.recordAllowed(action: action, title: confirmationTitle)
+                emitSafetyLifecycle(.finished, kind: .guardianApproval, checkID: reviewCheckID, action: action, outcome: .allowed, explanation: "allowed once")
                 environment.auditLog("[safety] Guardian 安全复核已允许一次: rule=\(finding.ruleID)")
             case .cancel(let cancelReason):
+                confirmationRepeatGuard.recordDenied(action: action, title: confirmationTitle)
                 let message = "Action blocked by auto-review: rule=\(finding.ruleID) category=\(finding.category.rawValue) approval denied: \(cancelReason)"
+                emitSafetyLifecycle(.finished, kind: .guardianApproval, checkID: reviewCheckID, action: action, outcome: .cancelled, explanation: message)
                 environment.auditLog("[safety] \(message)")
                 return ExecutionRecord(action: action, outcome: .blocked(message))
             }
         }
 
+        if case .taskStopped(let reason) = action {
+            return ExecutionRecord(action: action, outcome: .stopped("模型请求安全停止（\(reason)），任务未按完成处理"))
+        }
+        if case .confirmAction(let x, let y, let delayMs) = action {
+            let summary = "confirm 屏幕(\(fmt(x)), \(fmt(y)))"
+            if dryRun {
+                environment.auditLog("[confirm] dry-run 跳过交互确认门: \(summary)")
+                return ExecutionRecord(action: action, outcome: .dryRun("would require interactive confirmation: \(summary)（未弹确认、未点击）"))
+            }
+            let confirmCheckID = "confirm-\(index)"
+            emitSafetyLifecycle(.started, kind: .interactiveConfirmation, checkID: confirmCheckID, action: action)
+            guard let provider = confirmationProvider else {
+                let message = "confirm 需要交互确认，但没有可用确认通道（安全失败，未点击）"
+                emitSafetyLifecycle(.finished, kind: .interactiveConfirmation, checkID: confirmCheckID, action: action, outcome: .unavailable, explanation: message)
+                environment.auditLog("[confirm] \(message)")
+                return ExecutionRecord(action: action, outcome: .blocked(message))
+            }
+            if environment.cancelProvider() {
+                let message = "confirm 已取消：任务已停止（未点击）"
+                emitSafetyLifecycle(.finished, kind: .interactiveConfirmation, checkID: confirmCheckID, action: action, outcome: .cancelled, explanation: message)
+                environment.auditLog("[confirm] \(message)")
+                return ExecutionRecord(action: action, outcome: .blocked(message))
+            }
+            let confirmTitle = "操作确认"
+            if confirmationRepeatGuard.isDenied(action: action, title: confirmTitle) {
+                let message = "confirm 此前已取消/拒绝（未确认），本次不再重复弹窗、未点击"
+                emitSafetyLifecycle(.finished, kind: .interactiveConfirmation, checkID: confirmCheckID, action: action, outcome: .cancelled, explanation: message)
+                environment.auditLog("[confirm] \(message)")
+                return ExecutionRecord(action: action, outcome: .blocked(message))
+            }
+            environment.auditLog("[confirm] 等待用户确认: \(summary)")
+            let confirmation = provider.confirm(
+                action: action,
+                title: confirmTitle,
+                reason: "模型请求在屏幕(\(fmt(x)), \(fmt(y)))执行确认点击。允许一次仅执行本次点击；取消或超时将不点击。",
+                timeoutSeconds: confirmationTimeout
+            )
+            switch confirmation {
+            case .cancel(let cancelReason):
+                confirmationRepeatGuard.recordDenied(action: action, title: confirmTitle)
+                let message = "confirm 未确认（\(cancelReason)），未点击"
+                emitSafetyLifecycle(.finished, kind: .interactiveConfirmation, checkID: confirmCheckID, action: action, outcome: .cancelled, explanation: message)
+                environment.auditLog("[confirm] \(message)")
+                return ExecutionRecord(action: action, outcome: .blocked(message))
+            case .allowOnce:
+                confirmationRepeatGuard.recordAllowed(action: action, title: confirmTitle)
+                guard environment.postEventAccessProvider() else {
+                    let message = "confirm 已确认但缺少辅助功能/输入监控权限，未点击"
+                    emitSafetyLifecycle(.finished, kind: .interactiveConfirmation, checkID: confirmCheckID, action: action, outcome: .unavailable, explanation: message)
+                    environment.auditLog("[confirm] \(message)")
+                    return ExecutionRecord(action: action, outcome: .blocked(message))
+                }
+                environment.auditLog("[confirm] 已允许一次: \(summary)")
+                if delayMs > 0 {
+                    sleepMicroseconds(UInt32(min(delayMs, 10_000)) * 1000)
+                }
+                if environment.cancelProvider() {
+                    let message = "confirm 已取消：任务已停止（未点击）"
+                    emitSafetyLifecycle(.finished, kind: .interactiveConfirmation, checkID: confirmCheckID, action: action, outcome: .cancelled, explanation: message)
+                    environment.auditLog("[confirm] \(message)")
+                    return ExecutionRecord(action: action, outcome: .blocked(message))
+                }
+                let point = CGPoint(x: x, y: y)
+                postMouse(type: .mouseMoved, at: point, clickState: 0)
+                sleepMicroseconds(20_000)
+                postMouse(type: .leftMouseDown, at: point, clickState: 1)
+                sleepMicroseconds(30_000)
+                postMouse(type: .leftMouseUp, at: point, clickState: 1)
+                emitSafetyLifecycle(.finished, kind: .interactiveConfirmation, checkID: confirmCheckID, action: action, outcome: .allowed, explanation: "allowed once")
+                return ExecutionRecord(action: action, outcome: .executed("confirm 用户已确认 屏幕(\(fmt(x)), \(fmt(y)))"))
+            }
+        }
         if case .done(let message) = action {
             return ExecutionRecord(action: action, outcome: .done(message ?? ""))
         }
@@ -1313,8 +1893,10 @@ public final class InputExecutor {
         switch mapped {
         case .clipboardRead, .clipboardWrite, .clipboardClear, .screenshotRegion,
              .drawArrow, .drawArrowStyled, .drawText, .drawTextStyled, .drawLine, .drawRect, .drawEllipse,
-             .drawHighlight, .drawPath, .drawBadge, .spotlight, .dimScreen, .undoAnnotation, .redoAnnotation,
-             .removeAnnotation, .clearAnnotations, .invertScreen, .wait, .done, .inspect,
+             .drawHighlight, .drawPath, .drawPlatter, .drawArc, .drawAngle, .drawInk,
+             .drawBadge, .spotlight, .dimScreen, .undoAnnotation, .redoAnnotation,
+             .removeAnnotation, .clearAnnotations, .clearAnnotationsOn, .canvasOperation, .taskActivate, .taskDismiss,
+             .invertScreen, .wait, .done, .inspect,
              .noteList, .noteRead, .noteWrite, .noteAppend, .noteLink,
              .axQuery, .axActions, .axPress, .axFocus, .axSetValue, .axSelect, .axShowMenu, .axConfirm, .axRaiseWindow:
             needsEventPermission = false
@@ -1342,6 +1924,9 @@ public final class InputExecutor {
         if quietResult.cancelled {
             return ExecutionRecord(action: action, outcome: .blocked("任务已取消（等待物理输入静止时中断）"))
         }
+
+        // 点击前先记录坐标命中的外部应用，随后键盘输入即使前台仍是 Skydive 也能找回目标。
+        noteClickTargetIfNeeded(mapped)
 
         switch mapped {
         case .click(let x, let y):
@@ -1392,25 +1977,29 @@ public final class InputExecutor {
             postMouse(type: .leftMouseUp, at: end, clickState: 1)
             return ExecutionRecord(action: action, outcome: .executed("drag 屏幕(\(fmt(fromX)), \(fmt(fromY))) -> (\(fmt(toX)), \(fmt(toY)))"))
         case .type(let text):
-            let delivery = deliveryDecision()
+            let prepared = keyboardDelivery(for: action)
+            guard let delivery = prepared.delivery else { return prepared.failure! }
             typeText(text, delivery: delivery)
             return ExecutionRecord(action: action, outcome: .executed("type \(text.count) 字符 delivery=\(delivery.note)"))
         case .key(let name):
             guard let resolved = KeyMap.resolve(name, layout: keyboardLayout) else {
                 return ExecutionRecord(action: action, outcome: .failed("未知按键名: \(name)"))
             }
-            let delivery = deliveryDecision()
+            let prepared = keyboardDelivery(for: action)
+            guard let delivery = prepared.delivery else { return prepared.failure! }
             postKey(keyCode: resolved.keyCode, flags: resolved.flags, delivery: delivery)
             return ExecutionRecord(action: action, outcome: .executed("key \(name) [code=\(resolved.keyCode) flags=\(resolved.flags.rawValue)] delivery=\(delivery.note)"))
         case .hold(let name):
             guard let resolved = KeyMap.resolve(name, layout: keyboardLayout) else {
                 return ExecutionRecord(action: action, outcome: .failed("未知按键名: \(name)"))
             }
-            let delivery = deliveryDecision()
+            let prepared = keyboardDelivery(for: action)
+            guard let delivery = prepared.delivery else { return prepared.failure! }
             postKeyDown(keyCode: resolved.keyCode, flags: resolved.flags, delivery: delivery)
             if !heldKeys.contains(where: { $0.keyCode == resolved.keyCode }) {
                 heldKeys.append((resolved.keyCode, resolved.flags, delivery.target))
             }
+            heldKeyNames[resolved.keyCode] = name
             return ExecutionRecord(action: action, outcome: .executed("hold \(name) delivery=\(delivery.note)"))
         case .release(let name):
             if let name {
@@ -1421,6 +2010,7 @@ public final class InputExecutor {
                 let delivery = stored.map(decisionForHeldTarget) ?? deliveryDecision()
                 postKeyUp(keyCode: resolved.keyCode, flags: resolved.flags, delivery: delivery)
                 heldKeys.removeAll { $0.keyCode == resolved.keyCode }
+                heldKeyNames.removeValue(forKey: resolved.keyCode)
                 return ExecutionRecord(action: action, outcome: .executed("release \(name) delivery=\(delivery.note)"))
             }
             let released = heldKeys
@@ -1429,7 +2019,17 @@ public final class InputExecutor {
                 postKeyUp(keyCode: held.keyCode, flags: held.flags, delivery: delivery)
             }
             heldKeys.removeAll()
-            return ExecutionRecord(action: action, outcome: .executed("release all (\(released.count))"))
+            heldKeyNames.removeAll()
+            // 官方 v1 `release` 无参数清除全部保持状态：本地同时释放保持的鼠标键。
+            let point = environment.pointerLocationProvider()
+            let releasedMouseButtons = heldMouseButtons
+            for button in releasedMouseButtons {
+                let (_, upType, cgButton) = mouseTypes(for: button)
+                postMouse(type: upType, at: point, clickState: 1, button: cgButton)
+            }
+            heldMouseButtons.removeAll()
+            let mouseNote = releasedMouseButtons.isEmpty ? "" : ", mouse \(releasedMouseButtons.count)"
+            return ExecutionRecord(action: action, outcome: .executed("release all (\(released.count)\(mouseNote))"))
         case .middleClick(let x, let y):
             let point = CGPoint(x: x, y: y)
             postMouse(type: .mouseMoved, at: point, clickState: 0)
@@ -1450,17 +2050,54 @@ public final class InputExecutor {
                 sleepMicroseconds(60_000)
             }
             return ExecutionRecord(action: action, outcome: .executed("click x\(count) \(button) 屏幕(\(fmt(x)), \(fmt(y)))"))
-        case .confirmAction(let x, let y, let delayMs):
-            if delayMs > 0 { sleepMicroseconds(UInt32(min(delayMs, 10_000)) * 1000) }
-            let point = CGPoint(x: x, y: y)
-            postMouse(type: .mouseMoved, at: point, clickState: 0)
+        case .clickAtCursor(let button, let count, let pressMs):
+            let point = environment.pointerLocationProvider()
+            switch safetyGate.checkDisplayPoint(point, context: environment.safetyContextProvider()) {
+            case .block(let reason):
+                return ExecutionRecord(action: action, outcome: .blocked("click_at_cursor 执行前边界复核失败：\(reason)"))
+            case .allow:
+                break
+            }
+            let (downType, upType, cgButton) = mouseTypes(for: button)
+            for state in 1...max(1, count) {
+                postMouse(type: downType, at: point, clickState: Int64(state), button: cgButton)
+                sleepMicroseconds(UInt32(max(20, pressMs)) * 1000)
+                postMouse(type: upType, at: point, clickState: Int64(state), button: cgButton)
+                sleepMicroseconds(40_000)
+            }
+            return ExecutionRecord(action: action, outcome: .executed("click_at_cursor x\(max(1, count)) \(button) 屏幕(\(fmt(point.x)), \(fmt(point.y)))"))
+        case .dragFromCursor(let toX, let toY, let dx, let dy, let button):
+            let start = environment.pointerLocationProvider()
+            let end: CGPoint
+            if let toX, let toY { end = CGPoint(x: toX, y: toY) }
+            else if let dx, let dy { end = CGPoint(x: start.x + dx, y: start.y + dy) }
+            else { return ExecutionRecord(action: action, outcome: .failed("drag_from_cursor 缺少目标")) }
+            switch safetyGate.checkDisplayPoint(end, context: environment.safetyContextProvider()) {
+            case .block(let reason):
+                return ExecutionRecord(action: action, outcome: .blocked("drag_from_cursor 执行前目标边界复核失败：\(reason)"))
+            case .allow:
+                break
+            }
+            let (downType, upType, cgButton) = mouseTypes(for: button)
+            let dragType: CGEventType
+            switch button {
+            case "right": dragType = .rightMouseDragged
+            case "middle": dragType = .otherMouseDragged
+            default: dragType = .leftMouseDragged
+            }
+            postMouse(type: downType, at: start, clickState: 1, button: cgButton)
             sleepMicroseconds(20_000)
-            postMouse(type: .leftMouseDown, at: point, clickState: 1)
-            sleepMicroseconds(30_000)
-            postMouse(type: .leftMouseUp, at: point, clickState: 1)
-            return ExecutionRecord(action: action, outcome: .executed("confirm 屏幕(\(fmt(x)), \(fmt(y)))"))
+            let steps = 8
+            for step in 1...steps {
+                let t = CGFloat(step) / CGFloat(steps)
+                let point = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+                postMouse(type: dragType, at: point, clickState: 1, button: cgButton)
+                sleepMicroseconds(12_000)
+            }
+            postMouse(type: upType, at: end, clickState: 1, button: cgButton)
+            return ExecutionRecord(action: action, outcome: .executed("drag_from_cursor 屏幕(\(fmt(start.x)), \(fmt(start.y))) -> (\(fmt(end.x)), \(fmt(end.y))) \(button)"))
         case .moveRelative(let dx, let dy):
-            let current = CGEvent(source: nil)?.location ?? .zero
+            let current = environment.pointerLocationProvider()
             let point = CGPoint(x: current.x + dx, y: current.y + dy)
             postMouse(type: .mouseMoved, at: point, clickState: 0)
             return ExecutionRecord(action: action, outcome: .executed("move_relative 屏幕(\(fmt(point.x)), \(fmt(point.y)))"))
@@ -1487,13 +2124,13 @@ public final class InputExecutor {
             postMouse(type: .leftMouseUp, at: last, clickState: 1)
             return ExecutionRecord(action: action, outcome: .executed("drag_path 屏幕(\(fmt(last.x)), \(fmt(last.y)))"))
         case .holdMouse(let button):
-            let point = CGEvent(source: nil)?.location ?? .zero
+            let point = environment.pointerLocationProvider()
             let (downType, _, cgButton) = mouseTypes(for: button)
             postMouse(type: downType, at: point, clickState: 1, button: cgButton)
             if !heldMouseButtons.contains(button) { heldMouseButtons.append(button) }
             return ExecutionRecord(action: action, outcome: .executed("mouse_button_hold \(button)"))
         case .releaseMouse(let button):
-            let point = CGEvent(source: nil)?.location ?? .zero
+            let point = environment.pointerLocationProvider()
             let buttons = button.map { [$0] } ?? heldMouseButtons
             for b in buttons {
                 let (_, upType, cgButton) = mouseTypes(for: b)
@@ -1541,16 +2178,34 @@ public final class InputExecutor {
         case .focus(let target, let app):
             let normalized = FocusService.normalize(target)
             if normalized == "next_control" {
-                let delivery = deliveryDecision()
+                let prepared = keyboardDelivery(for: action)
+                guard let delivery = prepared.delivery else { return prepared.failure! }
                 postKey(keyCode: 48, flags: [], delivery: delivery)
                 return ExecutionRecord(action: action, outcome: .executed("focus next_control (Tab) delivery=\(delivery.note)"))
             }
             let outcome = FocusService.perform(target: target, appHint: app)
             return ExecutionRecord(action: action, outcome: outcome.ok ? .executed("focus \(normalized): \(outcome.detail)") : .failed(outcome.detail))
         case .drawArrow, .drawArrowStyled, .drawText, .drawTextStyled, .drawLine, .drawRect, .drawEllipse,
-             .drawHighlight, .drawPath, .drawBadge, .spotlight, .dimScreen, .undoAnnotation, .redoAnnotation,
-             .removeAnnotation, .clearAnnotations, .invertScreen:
+             .drawHighlight, .drawPath, .drawPlatter, .drawArc, .drawAngle, .drawInk, .drawBadge, .spotlight, .dimScreen,
+             .undoAnnotation, .redoAnnotation, .removeAnnotation,
+             .clearAnnotations, .clearAnnotationsOn, .invertScreen:
             return executeAnnotationAction(mapped, original: action)
+        case .canvasOperation(let op, let canvasID, let title, let originX, let originY, let width, let height):
+            return executeCanvasOperation(op: op, canvasID: canvasID, title: title, originX: originX, originY: originY, width: width, height: height, original: action)
+        case .taskActivate(let taskID):
+            guard let handler = taskQueueHandler else {
+                return ExecutionRecord(action: action, outcome: .failed("本地任务队列未接入，无法 activate \(taskID)"))
+            }
+            let result = handler.activateTask(id: taskID)
+            environment.auditLog("[queue] activate \(taskID) -> ok=\(result.ok) \(result.message)")
+            return ExecutionRecord(action: action, outcome: result.ok ? .executed(result.message) : .failed(result.message))
+        case .taskDismiss(let taskID):
+            guard let handler = taskQueueHandler else {
+                return ExecutionRecord(action: action, outcome: .failed("本地任务队列未接入，无法 dismiss \(taskID)"))
+            }
+            let result = handler.dismissTask(id: taskID)
+            environment.auditLog("[queue] dismiss \(taskID) -> ok=\(result.ok) \(result.message)")
+            return ExecutionRecord(action: action, outcome: result.ok ? .executed(result.message) : .failed(result.message))
         case .scroll(let dx, let dy):
             postScroll(dx: dx, dy: dy)
             return ExecutionRecord(action: action, outcome: .executed("scroll dx=\(fmt(dx)) dy=\(fmt(dy))"))
@@ -1568,6 +2223,11 @@ public final class InputExecutor {
             return executeAXMutation(action, allowFallback: false, context: context, outcome: accessibilityService.performShowMenu(target: target))
         case .axRaiseWindow(let title):
             return executeAXMutation(action, allowFallback: false, context: context, outcome: accessibilityService.performRaiseWindow(title: title))
+        case .confirmAction:
+            // 已在 execute 前段通过确认门处理；此处仅防御性兜底，绝不直接点击。
+            return ExecutionRecord(action: action, outcome: .blocked("confirm 未经过确认门，已拒绝执行"))
+        case .taskStopped(let reason):
+            return ExecutionRecord(action: action, outcome: .stopped("模型请求安全停止（\(reason)），任务未按完成处理"))
         case .wait, .done, .inspect, .noteList, .noteRead, .noteWrite, .noteAppend, .noteLink, .axQuery, .axActions:
             return ExecutionRecord(action: action, outcome: .executed("noop"))
         }
@@ -1699,6 +2359,11 @@ public final class InputExecutor {
         environment.sleepMicroseconds(microseconds)
     }
 
+    private enum KeyboardPreparationFailure: Error {
+        case blocked(String)
+        case failed(String)
+    }
+
     private func deliveryDecision() -> EventDeliveryDecision {
         let pid = environment.targetPIDProvider()
         let alive = pid.map { environment.processAliveProvider($0) } ?? false
@@ -1708,6 +2373,112 @@ public final class InputExecutor {
             ownPID: environment.ownPID,
             targetAlive: alive
         )
+    }
+
+    private func recordExternalTarget(_ pid: Int32) {
+        guard pid > 0, pid != environment.ownPID else { return }
+        lastExternalTargetPID = pid
+        environment.externalTargetObserver(pid)
+    }
+
+    private func recordClickTarget(at point: CGPoint) {
+        guard let pid = environment.targetPIDAtPointProvider(point),
+              pid > 0,
+              pid != environment.ownPID,
+              environment.processAliveProvider(pid) else { return }
+        lastClickedTargetPID = pid
+        recordExternalTarget(pid)
+    }
+
+    private func noteClickTargetIfNeeded(_ mapped: Action) {
+        switch mapped {
+        case .click(let x, let y),
+             .doubleClick(let x, let y),
+             .rightClick(let x, let y),
+             .middleClick(let x, let y),
+             .clickCount(let x, let y, _, _, _):
+            recordClickTarget(at: CGPoint(x: x, y: y))
+        case .drag(let fromX, let fromY, _, _):
+            recordClickTarget(at: CGPoint(x: fromX, y: fromY))
+        case .clickAtCursor, .dragFromCursor:
+            recordClickTarget(at: environment.pointerLocationProvider())
+        case .dragPath(let points, _):
+            if let first = points.first { recordClickTarget(at: first) }
+        default:
+            break
+        }
+    }
+
+    /// 键盘动作执行前解析外部目标应用、必要时激活并确认前台，然后返回投递决策。
+    private func prepareKeyboardTarget() -> Result<EventDeliveryDecision, KeyboardPreparationFailure> {
+        let frontmost = environment.targetPIDProvider()
+        let fallbackExternal = lastExternalTargetPID ?? environment.lastExternalTargetPIDProvider()
+        let selection = KeyboardTargetResolver.select(
+            frontmostPID: frontmost,
+            ownPID: environment.ownPID,
+            lastClickedPID: lastClickedTargetPID,
+            lastExternalPID: fallbackExternal,
+            isAlive: environment.processAliveProvider
+        )
+        guard let pid = selection.pid else {
+            if frontmost == environment.ownPID {
+                return .failure(.blocked("键盘输入前无法确定外部目标应用：当前前台是 Skydive RE 自身且没有最近的外部点击/应用；拒绝把键盘事件误发给 Skydive"))
+            }
+            // 没有前台应用/前台进程已退出时保留原有全局回退语义（不涉及 Skydive 自身）。
+            let alive = frontmost.map { environment.processAliveProvider($0) } ?? false
+            let delivery = EventDeliveryPolicy.decide(
+                configured: config.postKeyboardToTargetProcess,
+                targetPID: frontmost,
+                ownPID: environment.ownPID,
+                targetAlive: alive,
+                targetIsForeground: false
+            )
+            return .success(delivery)
+        }
+        recordExternalTarget(pid)
+        let initialFrontmost = environment.targetPIDProvider()
+        var confirmed = initialFrontmost == pid
+        if confirmed {
+            environment.auditLog("[focus] keyboard target pid=\(pid) source=\(selection.source) already-frontmost")
+        } else {
+            let activated = environment.applicationActivator(pid)
+            environment.auditLog("[focus] keyboard activate pid=\(pid) source=\(selection.source) ok=\(activated); frontmostBefore=\(initialFrontmost ?? -1)")
+            confirmed = environment.targetPIDProvider() == pid
+            if !confirmed {
+                for _ in 0..<environment.focusConfirmationPollAttempts {
+                    environment.sleepMicroseconds(environment.focusConfirmationPollIntervalMicroseconds)
+                    if environment.targetPIDProvider() == pid {
+                        confirmed = true
+                        break
+                    }
+                }
+            }
+            if !confirmed {
+                let current = environment.targetPIDProvider() ?? -1
+                return .failure(.failed("键盘输入前无法让目标应用 pid=\(pid)（来源=\(selection.source)）成为前台（当前前台=\(current)），未发送输入"))
+            }
+            environment.auditLog("[focus] keyboard target pid=\(pid) confirmed-frontmost after activation")
+        }
+        // 目标确认前台后，键盘/文本统一走全局 HID；旧 setting=true 不再强制 postToPid。
+        let delivery = EventDeliveryPolicy.decide(
+            configured: config.postKeyboardToTargetProcess,
+            targetPID: pid,
+            ownPID: environment.ownPID,
+            targetAlive: environment.processAliveProvider(pid),
+            targetIsForeground: true
+        )
+        return .success(delivery)
+    }
+
+    private func keyboardDelivery(for action: Action) -> (delivery: EventDeliveryDecision?, failure: ExecutionRecord?) {
+        switch prepareKeyboardTarget() {
+        case .success(let delivery):
+            return (delivery, nil)
+        case .failure(.blocked(let reason)):
+            return (nil, ExecutionRecord(action: action, outcome: .blocked(reason)))
+        case .failure(.failed(let reason)):
+            return (nil, ExecutionRecord(action: action, outcome: .failed(reason)))
+        }
     }
 
     private func decisionForHeldTarget(_ target: EventDeliveryTarget) -> EventDeliveryDecision {
@@ -1722,6 +2493,137 @@ public final class InputExecutor {
                 targetAlive: environment.processAliveProvider(pid)
             )
         }
+    }
+
+    private func executeCanvasOperation(
+        op: String,
+        canvasID: String?,
+        title: String?,
+        originX: Double?,
+        originY: Double?,
+        width: Double?,
+        height: Double?,
+        original: Action
+    ) -> ExecutionRecord {
+        let handler = annotationHandler
+        let hasGeometry = [originX, originY, width, height].contains(where: { $0 != nil })
+        let geometryText: String = {
+            guard hasGeometry else { return "fullscreen" }
+            let ox = originX.map(fmt) ?? "0"
+            let oy = originY.map(fmt) ?? "0"
+            let w = width.map(fmt) ?? "-"
+            let h = height.map(fmt) ?? "-"
+            return "origin=(\(ox),\(oy)) size=\(w)x\(h)"
+        }()
+        let normalizedOp = op.lowercased()
+        switch normalizedOp {
+        case "create":
+            // origin/size 真正用于创建独立画布窗口；未提供几何时保持全屏覆盖层语义。
+            guard let descriptor = handler.annotationCreateCanvas(title: title, originX: originX, originY: originY, width: width, height: height, displayID: nil) else {
+                let error = handler.annotationCanvasErrorMessage() ?? "创建画布失败（最多 32 个）"
+                environment.auditLog("[canvas] create failed: \(error)")
+                return ExecutionRecord(action: original, outcome: .failed(error))
+            }
+            let mode = descriptor.hasExplicitGeometry ? "independent-window \(geometryText)" : "fullscreen"
+            let message = "canvas create -> id=\(descriptor.id.uuidString) title=\(descriptor.title) index=\(descriptor.index) mode=\(mode)"
+            environment.auditLog("[canvas] \(message)")
+            return ExecutionRecord(action: original, outcome: .executed(message))
+        case "switch":
+            guard let canvasID, handler.annotationSwitchCanvas(id: canvasID) else {
+                let error = handler.annotationCanvasErrorMessage() ?? "找不到画布：\(canvasID ?? "")"
+                environment.auditLog("[canvas] switch failed: \(error)")
+                return ExecutionRecord(action: original, outcome: .failed(error))
+            }
+            let current = handler.annotationCurrentCanvas()
+            let message = "canvas switch -> id=\(current?.id.uuidString ?? canvasID) title=\(current?.title ?? "") visible=\(current?.isVisible ?? true) geometry=\(Self.describeCanvasGeometry(current))"
+            environment.auditLog("[canvas] \(message)")
+            return ExecutionRecord(action: original, outcome: .executed(message))
+        case "list":
+            let list = handler.annotationListCanvases()
+            let current = handler.annotationCurrentCanvas()
+            let lines = list.map { item -> String in
+                let marker = item.id == current?.id ? "*" : " "
+                return "\(marker)\(item.index). \(item.title) id=\(item.id.uuidString) annotations=\(item.annotationCount) ink=\(item.inkStrokeCount) visible=\(item.isVisible) geometry=\(Self.describeCanvasGeometry(item))"
+            }
+            let message = "canvasList count=\(list.count) \(CanvasCollection.maxCanvasCount) max\n" + (lines.isEmpty ? "(无画布)" : lines.joined(separator: "\n"))
+            environment.auditLog("[canvas] canvasList count=\(list.count)")
+            return ExecutionRecord(action: original, outcome: .executed(message))
+        case "current":
+            guard let current = handler.annotationCurrentCanvas() else {
+                return ExecutionRecord(action: original, outcome: .failed("当前没有可用画布"))
+            }
+            let message = "canvas current -> \(current.index). \(current.title) id=\(current.id.uuidString) annotations=\(current.annotationCount) ink=\(current.inkStrokeCount) visible=\(current.isVisible) geometry=\(Self.describeCanvasGeometry(current))"
+            environment.auditLog("[canvas] \(message)")
+            return ExecutionRecord(action: original, outcome: .executed(message))
+        case "update", "resize", "move":
+            guard let canvasID, !canvasID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return ExecutionRecord(action: original, outcome: .failed("canvas update 需要 canvas_id"))
+            }
+            guard let descriptor = handler.annotationUpdateCanvas(id: canvasID, originX: originX, originY: originY, width: width, height: height, displayID: nil) else {
+                let error = handler.annotationCanvasErrorMessage() ?? "更新画布几何失败：\(canvasID)"
+                environment.auditLog("[canvas] update failed: \(error)")
+                return ExecutionRecord(action: original, outcome: .failed(error))
+            }
+            let message = "canvas update -> id=\(descriptor.id.uuidString) title=\(descriptor.title) visible=\(descriptor.isVisible) geometry=\(Self.describeCanvasGeometry(descriptor))"
+            environment.auditLog("[canvas] \(message)")
+            return ExecutionRecord(action: original, outcome: .executed(message))
+        case "show", "hide":
+            guard let canvasID, !canvasID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return ExecutionRecord(action: original, outcome: .failed("canvas \(normalizedOp) 需要 canvas_id"))
+            }
+            let visible = normalizedOp == "show"
+            let existing = handler.annotationListCanvases().first(where: { $0.id.uuidString == canvasID || $0.index == Int(canvasID) || $0.title == canvasID })
+            if existing == nil {
+                // 交给 handler 做完整解析/报错，但确保伪造/未知目标不会静默成功。
+                if !handler.annotationSetCanvasVisible(id: canvasID, visible: visible) {
+                    let error = handler.annotationCanvasErrorMessage() ?? "找不到画布：\(canvasID)"
+                    environment.auditLog("[canvas] \(normalizedOp) failed: \(error)")
+                    return ExecutionRecord(action: original, outcome: .failed(error))
+                }
+            } else if !handler.annotationSetCanvasVisible(id: canvasID, visible: visible) {
+                let error = handler.annotationCanvasErrorMessage() ?? "设置画布可见性失败：\(canvasID)"
+                environment.auditLog("[canvas] \(normalizedOp) failed: \(error)")
+                return ExecutionRecord(action: original, outcome: .failed(error))
+            }
+            let message = "canvas \(normalizedOp) -> id=\(canvasID) visible=\(visible)"
+            environment.auditLog("[canvas] \(message)")
+            return ExecutionRecord(action: original, outcome: .executed(message))
+        case "clear":
+            guard let canvasID else {
+                return ExecutionRecord(action: original, outcome: .failed("canvas clear 需要 canvas_id"))
+            }
+            handler.annotationClearAnnotations(canvasID: canvasID)
+            if let error = handler.annotationCanvasErrorMessage() {
+                environment.auditLog("[canvas] clear failed: \(error)")
+                return ExecutionRecord(action: original, outcome: .failed(error))
+            }
+            let message = "canvas clear -> canvas=\(canvasID)"
+            environment.auditLog("[canvas] \(message)")
+            return ExecutionRecord(action: original, outcome: .executed(message))
+        case "delete":
+            guard let canvasID, handler.annotationDeleteCanvas(id: canvasID) else {
+                let error = handler.annotationCanvasErrorMessage() ?? "找不到画布或不能删除最后一个画布：\(canvasID ?? "")"
+                environment.auditLog("[canvas] delete failed: \(error)")
+                return ExecutionRecord(action: original, outcome: .failed(error))
+            }
+            let current = handler.annotationCurrentCanvas()
+            let message = "canvas delete -> canvas=\(canvasID) current=\(current?.title ?? "-")"
+            environment.auditLog("[canvas] \(message)")
+            return ExecutionRecord(action: original, outcome: .executed(message))
+        default:
+            return ExecutionRecord(action: original, outcome: .failed("不支持的 canvas 操作：\(op)"))
+        }
+    }
+
+    private static func describeCanvasGeometry(_ descriptor: CanvasDescriptor?) -> String {
+        guard let descriptor, let geometry = descriptor.geometry else { return "fullscreen" }
+        let display = geometry.displayID.map { " display=\($0)" } ?? ""
+        return "origin=(\(Self.fmtNumber(geometry.originX)),\(Self.fmtNumber(geometry.originY))) size=\(Self.fmtNumber(geometry.width))x\(Self.fmtNumber(geometry.height))\(display)"
+    }
+
+    private static func fmtNumber(_ value: Double) -> String {
+        if value.isFinite, value == value.rounded() { return String(Int(value)) }
+        return String(format: "%.1f", value)
     }
 
     private func executeAnnotationAction(_ mapped: Action, original: Action) -> ExecutionRecord {
@@ -1758,6 +2660,29 @@ public final class InputExecutor {
         case .drawPath(let points, let color, let lineWidth, let opacity):
             let item = handler.annotationAdd(Annotation(kind: .path, points: points, color: color, lineWidth: lineWidth, opacity: opacity))
             return record(.executed("draw_path id=\(item.id.uuidString) \(points.count) 点"), audit: "draw_path id=\(item.id.uuidString) points=\(points.count)")
+        case .drawPlatter(let x, let y, let width, let height, let color, let opacity, let cornerRadius):
+            let item = handler.annotationAdd(Annotation(kind: .platter, rect: CGRect(x: x, y: y, width: width, height: height), color: color ?? "black", opacity: opacity, radius: cornerRadius))
+            return record(.executed("draw_platter id=\(item.id.uuidString) 屏幕(\(fmt(x)), \(fmt(y))) \(fmt(width))x\(fmt(height)) radius=\(cornerRadius.map(fmt) ?? "auto")"), audit: "draw_platter id=\(item.id.uuidString) radius=\(cornerRadius.map(fmt) ?? "auto")")
+        case .drawArc(let centerX, let centerY, let radius, let startDegrees, let endDegrees, let color, let lineWidth, let opacity):
+            let item = handler.annotationAdd(Annotation(kind: .arc, points: [CGPoint(x: centerX, y: centerY)], color: color, lineWidth: lineWidth, opacity: opacity, radius: radius, startDegrees: startDegrees, endDegrees: endDegrees))
+            return record(.executed("draw_arc id=\(item.id.uuidString) center=(\(fmt(centerX)), \(fmt(centerY))) radius=\(fmt(radius)) \(fmt(startDegrees))°...\(fmt(endDegrees))°"), audit: "draw_arc id=\(item.id.uuidString) radius=\(fmt(radius)) start=\(fmt(startDegrees)) end=\(fmt(endDegrees))")
+        case .drawAngle(let vertexX, let vertexY, let degrees, let radius, let color, let lineWidth, let opacity):
+            let pointer = environment.pointerLocationProvider()
+            let vertex = CGPoint(x: vertexX ?? Double(pointer.x), y: vertexY ?? Double(pointer.y))
+            let rayLength = radius ?? 120
+            let rad = degrees * .pi / 180
+            let first = CGPoint(x: vertex.x + CGFloat(rayLength), y: vertex.y)
+            let second = CGPoint(x: vertex.x + CGFloat(rayLength * cos(rad)), y: vertex.y + CGFloat(rayLength * sin(rad)))
+            let item = handler.annotationAdd(Annotation(kind: .angle, points: [vertex, first, second], color: color ?? "orange", lineWidth: lineWidth, opacity: opacity, startDegrees: 0, endDegrees: degrees))
+            let vertexSource = vertexX != nil && vertexY != nil ? "指定顶点" : "当前指针"
+            return record(.executed("draw_angle id=\(item.id.uuidString) vertex=(\(fmt(Double(vertex.x))), \(fmt(Double(vertex.y))))[\(vertexSource)] degrees=\(fmt(degrees)) 本地推断语义"), audit: "draw_angle id=\(item.id.uuidString) degrees=\(fmt(degrees)) vertex=\(vertexSource)")
+        case .drawInk(let tool, let gesture, let points, let color, let lineWidth, let opacity, let canvasID):
+            let ok = handler.annotationApplyInk(tool: tool, gesture: gesture, points: points, color: color, lineWidth: lineWidth, opacity: opacity, canvasID: canvasID)
+            let summary = "draw_ink tool=\(tool) gesture=\(gesture ?? "stroke") points=\(points.count) canvas=\(canvasID ?? "current")"
+            if ok {
+                return record(.executed(summary), audit: summary)
+            }
+            return record(.failed("\(summary) 未生效（无选中/可操作笔迹或画布不存在）"), audit: "\(summary) failed")
         case .drawBadge(let x, let y, let number, let color, let size, let opacity):
             let item = handler.annotationAdd(Annotation(kind: .badge, points: [CGPoint(x: x, y: y)], text: number.map(String.init), color: color ?? "red", opacity: opacity, fontSize: size, badgeNumber: number))
             return record(.executed("draw_badge id=\(item.id.uuidString)"), audit: "draw_badge id=\(item.id.uuidString)")
@@ -1784,8 +2709,14 @@ public final class InputExecutor {
             }
             return record(.failed("未找到批注 id: \(id)"), audit: "remove_annotation id=\(id) ok=false")
         case .clearAnnotations:
-            handler.annotationClearAll()
-            return record(.executed("clear_annotations"), audit: "clear_annotations")
+            handler.annotationClearAnnotations(canvasID: nil)
+            return record(.executed("clear_annotations（仅当前画布）"), audit: "clear_annotations canvas=current")
+        case .clearAnnotationsOn(let canvasID):
+            handler.annotationClearAnnotations(canvasID: canvasID)
+            if let error = handler.annotationCanvasErrorMessage() {
+                return record(.failed("clear_annotations canvas=\(canvasID) 失败：\(error)"), audit: "clear_annotations canvas=\(canvasID) failed: \(error)")
+            }
+            return record(.executed("clear_annotations canvas=\(canvasID)"), audit: "clear_annotations canvas=\(canvasID)")
         case .invertScreen(let x, let y, let width, let height):
             let region: CGRect? = {
                 if let x, let y, let width, let height { return CGRect(x: x, y: y, width: width, height: height) }
@@ -1802,6 +2733,7 @@ public final class InputExecutor {
         guard let event = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: point, mouseButton: button) else {
             return
         }
+        SyntheticEventMarker.tag(event)
         if clickState > 0 {
             event.setIntegerValueField(.mouseEventClickState, value: clickState)
         }
@@ -1819,6 +2751,7 @@ public final class InputExecutor {
         guard let down = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: true) else {
             return
         }
+        SyntheticEventMarker.tag(down)
         down.flags = flags
         environment.deliverer.deliver(down, to: delivery.target)
     }
@@ -1827,44 +2760,108 @@ public final class InputExecutor {
         guard let up = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: false) else {
             return
         }
+        SyntheticEventMarker.tag(up)
         up.flags = flags
         environment.deliverer.deliver(up, to: delivery.target)
     }
 
-    private func typeText(_ text: String, delivery: EventDeliveryDecision) {
+    private enum TextInputUnit {
+        case key(CGKeyCode)
+        case mapped(CGKeyCode, CGEventFlags, String)
+        case unicode(String)
+    }
+
+    private func textInputUnits(for text: String) -> [TextInputUnit] {
         let segments = TextInputPlanner.segments(for: text)
-        guard !segments.isEmpty else { return }
-        let delayUs = UInt32(max(0.0, min(100.0, config.textEventDelayMs)) * 1000.0)
-        for (index, segment) in segments.enumerated() {
+        var units: [TextInputUnit] = []
+        let maxUTF16 = TextInputPlanner.maxUTF16PerEvent
+
+        func flushPending(_ pending: inout String) {
+            if !pending.isEmpty {
+                units.append(.unicode(pending))
+                pending = ""
+            }
+        }
+
+        for segment in segments {
             switch segment.kind {
             case .key(let keyCode):
-                guard let down = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: true),
-                      let up = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: false) else {
-                    continue
-                }
-                down.flags = []
-                up.flags = []
-                environment.deliverer.deliver(down, to: delivery.target)
-                sleepMicroseconds(delayUs)
-                environment.deliverer.deliver(up, to: delivery.target)
+                units.append(.key(keyCode))
             case .unicode(let string):
-                let units = Array(string.utf16)
-                guard !units.isEmpty,
-                      let down = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: true),
-                      let up = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: false) else {
-                    continue
-                }
-                units.withUnsafeBufferPointer { buffer in
-                    if let base = buffer.baseAddress {
-                        down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: base)
-                        up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: base)
+                var pending = ""
+                var pendingUTF16 = 0
+                for character in string {
+                    let scalars = character.unicodeScalars
+                    let isSingleASCII = scalars.count == 1 && (scalars.first?.value ?? 128) < 128
+                    if isSingleASCII, let resolved = keyboardLayout.resolve(character) {
+                        flushPending(&pending)
+                        pendingUTF16 = 0
+                        // ASCII/URL 字符优先使用真实虚拟键码 + 修饰位，并附带 Unicode 串，
+                        // 让 Chrome/Safari 等浏览器按真实按键路径接收（冒号/斜杠等特殊字符也正确）。
+                        units.append(.mapped(resolved.keyCode, resolved.flags, String(character)))
+                    } else {
+                        let charUTF16 = String(character).utf16.count
+                        if pendingUTF16 > 0 && pendingUTF16 + charUTF16 > maxUTF16 {
+                            flushPending(&pending)
+                            pendingUTF16 = 0
+                        }
+                        pending.append(character)
+                        pendingUTF16 += charUTF16
+                        if pendingUTF16 >= maxUTF16 {
+                            flushPending(&pending)
+                            pendingUTF16 = 0
+                        }
                     }
                 }
-                environment.deliverer.deliver(down, to: delivery.target)
-                sleepMicroseconds(delayUs)
-                environment.deliverer.deliver(up, to: delivery.target)
+                flushPending(&pending)
             }
-            if index < segments.count - 1 {
+        }
+        return units
+    }
+
+    private func postTextKeyPair(
+        keyCode: CGKeyCode,
+        flags: CGEventFlags,
+        unicode: String?,
+        delivery: EventDeliveryDecision,
+        delayUs: UInt32
+    ) {
+        guard let down = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: false) else {
+            return
+        }
+        SyntheticEventMarker.tag(down)
+        SyntheticEventMarker.tag(up)
+        down.flags = flags
+        up.flags = flags
+        if let unicode {
+            let units = Array(unicode.utf16)
+            units.withUnsafeBufferPointer { buffer in
+                if let base = buffer.baseAddress {
+                    down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: base)
+                    up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: base)
+                }
+            }
+        }
+        environment.deliverer.deliver(down, to: delivery.target)
+        sleepMicroseconds(delayUs)
+        environment.deliverer.deliver(up, to: delivery.target)
+    }
+
+    private func typeText(_ text: String, delivery: EventDeliveryDecision) {
+        let units = textInputUnits(for: text)
+        guard !units.isEmpty else { return }
+        let delayUs = UInt32(max(0.0, min(100.0, config.textEventDelayMs)) * 1000.0)
+        for (index, unit) in units.enumerated() {
+            switch unit {
+            case .key(let keyCode):
+                postTextKeyPair(keyCode: keyCode, flags: [], unicode: nil, delivery: delivery, delayUs: delayUs)
+            case .mapped(let keyCode, let flags, let string):
+                postTextKeyPair(keyCode: keyCode, flags: flags, unicode: string, delivery: delivery, delayUs: delayUs)
+            case .unicode(let string):
+                postTextKeyPair(keyCode: 0, flags: [], unicode: string, delivery: delivery, delayUs: delayUs)
+            }
+            if index < units.count - 1 {
                 sleepMicroseconds(delayUs)
             }
         }
@@ -1883,6 +2880,7 @@ public final class InputExecutor {
         ) else {
             return
         }
+        SyntheticEventMarker.tag(event)
         environment.deliverer.deliver(event, to: .global)
     }
 }
@@ -1895,8 +2893,32 @@ public final class StopController: @unchecked Sendable {
     private var lastEscapeTime: TimeInterval = 0
     private var monitors: [Any] = []
     private var lastPolledEscapeState = false
+    private var installedGlobalMonitor = false
+    private var installedLocalMonitor = false
+    private var skippedGlobalMonitorForAuthorization = false
+    private let ownPID = Int64(getpid())
 
     public init() {}
+
+    /// 自测/审计：是否实际安装了全局 keyDown monitor。
+    public var hasGlobalMonitor: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return installedGlobalMonitor
+    }
+
+    /// 自测/审计：是否因为未授权而跳过全局 keyDown monitor（仍保留本地 monitor + keyState 轮询兜底）。
+    public var didSkipGlobalMonitorForAuthorization: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return skippedGlobalMonitorForAuthorization
+    }
+
+    public var hasLocalMonitor: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return installedLocalMonitor
+    }
 
     public func reset() {
         lock.lock()
@@ -1921,27 +2943,63 @@ public final class StopController: @unchecked Sendable {
         return value
     }
 
-    public func installMonitors() {
+    /// 安装 Esc 双按监听。
+    /// - 本地 monitor 只监听本应用事件，不触发 TCC，始终安装；
+    /// - 全局 keyDown monitor 需要输入监控/辅助功能，未授权时直接跳过（避免启动时反复弹 TCC），
+    ///   停止仍由 `shouldStop` 的 `CGEventSource.keyState` 轮询兜底。
+    public func installMonitors(
+        globalAuthorizationProvider: () -> Bool = { SystemInputAuthorization.isAuthorizedForGlobalInput }
+    ) {
+        lock.lock()
+        let alreadyInstalled = !monitors.isEmpty
+        lock.unlock()
+        if alreadyInstalled { return }
         let handler: (NSEvent?) -> Void = { [weak self] event in
-            guard let event, event.type == .keyDown, event.keyCode == 53 else { return }
-            self?.recordEscape()
-        }
-        if let global = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { _ in handler(nil) }) {
-            monitors.append(global)
+            self?.handleEscapeEventForTesting(event)
         }
         if let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { event in
             handler(event)
             return event
         }) {
+            lock.lock()
             monitors.append(local)
+            installedLocalMonitor = true
+            lock.unlock()
+        }
+        guard globalAuthorizationProvider() else {
+            lock.lock()
+            skippedGlobalMonitorForAuthorization = true
+            lock.unlock()
+            return
+        }
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { event in handler(event) }) {
+            lock.lock()
+            monitors.append(global)
+            installedGlobalMonitor = true
+            lock.unlock()
         }
     }
 
+    /// 仅当事件是真实物理 Esc keyDown 时记一次；忽略本 App 合成事件（带标记 / privateState / 非 HID）。
+    @discardableResult
+    public func handleEscapeEventForTesting(_ event: NSEvent?) -> Bool {
+        guard let event, event.type == .keyDown, event.keyCode == 53 else { return false }
+        guard SyntheticEventMarker.isPhysicalNSEvent(event, ownPID: ownPID) else { return false }
+        recordEscape()
+        return true
+    }
+
     public func removeMonitors() {
-        for monitor in monitors {
+        lock.lock()
+        let current = monitors
+        monitors.removeAll()
+        installedGlobalMonitor = false
+        installedLocalMonitor = false
+        skippedGlobalMonitorForAuthorization = false
+        lock.unlock()
+        for monitor in current {
             NSEvent.removeMonitor(monitor)
         }
-        monitors.removeAll()
     }
 
     public func recordEscape() {
@@ -1960,6 +3018,8 @@ public final class StopController: @unchecked Sendable {
     }
 
     private func pollEscapeIfNeeded() {
+        // 本 App 正在注入键鼠事件时跳过采样，避免合成 Esc/修饰键被当成用户紧急停止。
+        guard !SyntheticInputActivity.shared.isActiveOrRecent() else { return }
         let pressed = CGEventSource.keyState(.combinedSessionState, key: 53)
         lock.lock()
         defer { lock.unlock() }

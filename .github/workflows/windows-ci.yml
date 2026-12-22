@@ -19,6 +19,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Clean-room guard (no internal RE references or local paths)
+        shell: bash
+        run: ./scripts/check_clean_room.sh
+
       - name: Setup .NET 8
         uses: actions/setup-dotnet@v4
         with:

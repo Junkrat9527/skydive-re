@@ -8,6 +8,8 @@ public enum Action: Equatable, Sendable {
     case rightClick(x: Double, y: Double)
     case middleClick(x: Double, y: Double)
     case clickCount(x: Double, y: Double, count: Int, button: String, pressMs: Int)
+    case clickAtCursor(button: String, count: Int, pressMs: Int)
+    case dragFromCursor(toX: Double?, toY: Double?, dx: Double?, dy: Double?, button: String)
     case move(x: Double, y: Double)
     case moveRelative(dx: Double, dy: Double)
     case drag(fromX: Double, fromY: Double, toX: Double, toY: Double)
@@ -36,6 +38,13 @@ public enum Action: Equatable, Sendable {
     case drawEllipse(x: Double, y: Double, width: Double, height: Double, color: String?, lineWidth: Double, opacity: Double)
     case drawHighlight(x: Double, y: Double, width: Double, height: Double, color: String?, opacity: Double)
     case drawPath(points: [CGPoint], color: String?, lineWidth: Double, opacity: Double)
+    case drawPlatter(x: Double, y: Double, width: Double, height: Double, color: String?, opacity: Double, cornerRadius: Double?)
+    case drawArc(centerX: Double, centerY: Double, radius: Double, startDegrees: Double, endDegrees: Double, color: String?, lineWidth: Double, opacity: Double)
+    case drawAngle(vertexX: Double?, vertexY: Double?, degrees: Double, radius: Double?, color: String?, lineWidth: Double, opacity: Double)
+    case drawInk(tool: String, gesture: String?, points: [CGPoint], color: String?, lineWidth: Double, opacity: Double, canvasID: String?)
+    case canvasOperation(op: String, canvasID: String?, title: String?, originX: Double?, originY: Double?, width: Double?, height: Double?)
+    case taskActivate(taskID: String)
+    case taskDismiss(taskID: String)
     case drawBadge(x: Double, y: Double, number: Int?, color: String?, size: Int, opacity: Double)
     case spotlight(x: Double, y: Double, width: Double, height: Double, opacity: Double)
     case dimScreen(x: Double?, y: Double?, width: Double?, height: Double?, opacity: Double)
@@ -43,6 +52,7 @@ public enum Action: Equatable, Sendable {
     case redoAnnotation
     case removeAnnotation(id: String)
     case clearAnnotations
+    case clearAnnotationsOn(canvasID: String)
     case invertScreen(x: Double?, y: Double?, width: Double?, height: Double?)
     case noteList(query: String?)
     case noteRead(target: String)
@@ -58,6 +68,7 @@ public enum Action: Equatable, Sendable {
     case axShowMenu(target: AXTargetSpec)
     case axConfirm(target: AXTargetSpec, allowFallback: Bool)
     case axRaiseWindow(title: String?)
+    case taskStopped(reason: String)
     case done(message: String?)
 
     public var name: String {
@@ -67,6 +78,8 @@ public enum Action: Equatable, Sendable {
         case .rightClick: return "right_click"
         case .middleClick: return "middle_click"
         case .clickCount: return "click_count"
+        case .clickAtCursor: return "click_at_cursor"
+        case .dragFromCursor: return "drag_from_cursor"
         case .move: return "move"
         case .moveRelative: return "move_relative"
         case .drag: return "drag"
@@ -93,6 +106,13 @@ public enum Action: Equatable, Sendable {
         case .drawEllipse: return "draw_ellipse"
         case .drawHighlight: return "draw_highlight"
         case .drawPath: return "draw_path"
+        case .drawPlatter: return "draw_platter"
+        case .drawArc: return "draw_arc"
+        case .drawAngle: return "draw_angle"
+        case .drawInk: return "draw_ink"
+        case .canvasOperation: return "canvas"
+        case .taskActivate: return "task_activate"
+        case .taskDismiss: return "task_dismiss"
         case .drawBadge: return "draw_badge"
         case .spotlight: return "spotlight"
         case .dimScreen: return "dim_screen"
@@ -100,6 +120,7 @@ public enum Action: Equatable, Sendable {
         case .redoAnnotation: return "redo_annotation"
         case .removeAnnotation: return "remove_annotation"
         case .clearAnnotations: return "clear_annotations"
+        case .clearAnnotationsOn: return "clear_annotations_on"
         case .invertScreen: return "invert_screen"
         case .noteList: return "note_list"
         case .noteRead: return "note_read"
@@ -115,6 +136,7 @@ public enum Action: Equatable, Sendable {
         case .axShowMenu: return "ax_show_menu"
         case .axConfirm: return "ax_confirm"
         case .axRaiseWindow: return "ax_raise_window"
+        case .taskStopped: return "task_stopped"
         case .done: return "done"
         }
     }
@@ -131,6 +153,14 @@ public enum Action: Equatable, Sendable {
             return "middle_click(x: \(fmt(x)), y: \(fmt(y)))"
         case .clickCount(let x, let y, let count, let button, let pressMs):
             return "click_count(x: \(fmt(x)), y: \(fmt(y)), count: \(count), button: \(button), pressMs: \(pressMs))"
+        case .clickAtCursor(let button, let count, let pressMs):
+            return "click_at_cursor(button: \(button), count: \(count), pressMs: \(pressMs))"
+        case .dragFromCursor(let toX, let toY, let dx, let dy, let button):
+            let target: String
+            if let toX, let toY { target = "to: (\(fmt(toX)), \(fmt(toY)))" }
+            else if let dx, let dy { target = "delta: (\(fmt(dx)), \(fmt(dy)))" }
+            else { target = "to: none" }
+            return "drag_from_cursor(\(target), button: \(button))"
         case .move(let x, let y):
             return "move(x: \(fmt(x)), y: \(fmt(y)))"
         case .moveRelative(let dx, let dy):
@@ -189,6 +219,22 @@ public enum Action: Equatable, Sendable {
         case .drawPath(let points, let color, let lineWidth, let opacity):
             let path = points.map { "(\(fmt($0.x)), \(fmt($0.y)))" }.joined(separator: " -> ")
             return "draw_path(\(path), color: \(quote(color ?? "blue")), width: \(fmt(lineWidth)), opacity: \(fmt(opacity)))"
+        case .drawPlatter(let x, let y, let width, let height, let color, let opacity, let cornerRadius):
+            return "draw_platter(x: \(fmt(x)), y: \(fmt(y)), w: \(fmt(width)), h: \(fmt(height)), color: \(quote(color ?? "black")), opacity: \(fmt(opacity)), cornerRadius: \(cornerRadius.map(fmt) ?? "auto"))"
+        case .drawArc(let centerX, let centerY, let radius, let startDegrees, let endDegrees, let color, let lineWidth, let opacity):
+            return "draw_arc(center: (\(fmt(centerX)), \(fmt(centerY))), radius: \(fmt(radius)), start: \(fmt(startDegrees)), end: \(fmt(endDegrees)), color: \(quote(color ?? "blue")), width: \(fmt(lineWidth)), opacity: \(fmt(opacity)))"
+        case .drawAngle(let vertexX, let vertexY, let degrees, let radius, let color, let lineWidth, let opacity):
+            let vertex = vertexX.flatMap { x in vertexY.map { y in "(\(fmt(x)), \(fmt(y)))" } } ?? "cursor"
+            return "draw_angle(vertex: \(vertex), degrees: \(fmt(degrees)), radius: \(radius.map(fmt) ?? "auto"), color: \(quote(color ?? "orange")), width: \(fmt(lineWidth)), opacity: \(fmt(opacity)))"
+        case .drawInk(let tool, let gesture, let points, let color, let lineWidth, let opacity, let canvasID):
+            return "draw_ink(tool: \(quote(tool)), gesture: \(quote(gesture ?? "stroke")), points: \(points.count), color: \(quote(color ?? "")), width: \(fmt(lineWidth)), opacity: \(fmt(opacity)), canvas: \(quote(canvasID ?? "current")))"
+        case .canvasOperation(let op, let canvasID, let title, let originX, let originY, let width, let height):
+            let geometryText = [originX, originY, width, height].contains(where: { $0 != nil }) ? "geometry: (\(originX.map(fmt) ?? "-"), \(originY.map(fmt) ?? "-"), \(width.map(fmt) ?? "-"), \(height.map(fmt) ?? "-"))" : "geometry: full-screen"
+            return "canvas(op: \(quote(op)), id: \(quote(canvasID ?? "current")), title: \(quote(title ?? "")), \(geometryText))"
+        case .taskActivate(let taskID):
+            return "task_activate(task_id: \(quote(taskID)))"
+        case .taskDismiss(let taskID):
+            return "task_dismiss(task_id: \(quote(taskID)))"
         case .drawBadge(let x, let y, let number, let color, let size, let opacity):
             return "draw_badge(x: \(fmt(x)), y: \(fmt(y)), number: \(number.map(String.init) ?? "auto"), color: \(quote(color ?? "red")), size: \(size), opacity: \(fmt(opacity)))"
         case .spotlight(let x, let y, let width, let height, let opacity):
@@ -206,6 +252,8 @@ public enum Action: Equatable, Sendable {
             return "remove_annotation(\(quote(id)))"
         case .clearAnnotations:
             return "clear_annotations()"
+        case .clearAnnotationsOn(let canvasID):
+            return "clear_annotations_on(canvas: \(quote(canvasID)))"
         case .invertScreen(let x, let y, let width, let height):
             if let x, let y, let width, let height {
                 return "invert_screen(x: \(fmt(x)), y: \(fmt(y)), w: \(fmt(width)), h: \(fmt(height)))"
@@ -239,6 +287,8 @@ public enum Action: Equatable, Sendable {
             return "ax_confirm(target: \(quote(target.summary)), allowFallback: \(allowFallback))"
         case .axRaiseWindow(let title):
             return "ax_raise_window(title: \(quote(title ?? "")))"
+        case .taskStopped(let reason):
+            return "task_stopped(reason: \(quote(reason)))"
         case .done(let message):
             return "done(message: \(quote(message ?? "")))"
         }
@@ -256,6 +306,13 @@ public enum Action: Equatable, Sendable {
             return ["action": "middle_click", "x": x, "y": y]
         case .clickCount(let x, let y, let count, let button, let pressMs):
             return ["action": "click", "x": x, "y": y, "count": count, "button": button, "press_ms": pressMs]
+        case .clickAtCursor(let button, let count, let pressMs):
+            return ["action": "click_at_cursor", "button": button, "count": count, "press_ms": pressMs]
+        case .dragFromCursor(let toX, let toY, let dx, let dy, let button):
+            var obj: [String: Any] = ["action": "drag_from_cursor", "button": button]
+            if let toX, let toY { obj["to_x"] = toX; obj["to_y"] = toY }
+            if let dx, let dy { obj["dx"] = dx; obj["dy"] = dy }
+            return obj
         case .move(let x, let y):
             return ["action": "move", "x": x, "y": y]
         case .moveRelative(let dx, let dy):
@@ -341,6 +398,40 @@ public enum Action: Equatable, Sendable {
             var obj: [String: Any] = ["action": "draw_path", "points": points.map { ["x": $0.x, "y": $0.y] }, "line_width": lineWidth, "opacity": opacity]
             if let color { obj["color"] = color }
             return obj
+        case .drawPlatter(let x, let y, let width, let height, let color, let opacity, let cornerRadius):
+            var obj: [String: Any] = ["action": "draw_platter", "x": x, "y": y, "width": width, "height": height, "opacity": opacity]
+            if let color { obj["color"] = color }
+            if let cornerRadius { obj["radius"] = cornerRadius }
+            return obj
+        case .drawArc(let centerX, let centerY, let radius, let startDegrees, let endDegrees, let color, let lineWidth, let opacity):
+            var obj: [String: Any] = ["action": "draw_arc", "center_x": centerX, "center_y": centerY, "radius": radius, "start_degrees": startDegrees, "end_degrees": endDegrees, "line_width": lineWidth, "opacity": opacity]
+            if let color { obj["color"] = color }
+            return obj
+        case .drawAngle(let vertexX, let vertexY, let degrees, let radius, let color, let lineWidth, let opacity):
+            var obj: [String: Any] = ["action": "draw_angle", "degrees": degrees, "line_width": lineWidth, "opacity": opacity]
+            if let vertexX, let vertexY { obj["x"] = vertexX; obj["y"] = vertexY }
+            if let radius { obj["radius"] = radius }
+            if let color { obj["color"] = color }
+            return obj
+        case .drawInk(let tool, let gesture, let points, let color, let lineWidth, let opacity, let canvasID):
+            var obj: [String: Any] = ["action": "draw_ink", "tool": tool, "points": points.map { ["x": $0.x, "y": $0.y] }, "line_width": lineWidth, "opacity": opacity]
+            if let gesture { obj["gesture"] = gesture }
+            if let color { obj["color"] = color }
+            if let canvasID { obj["canvas_id"] = canvasID }
+            return obj
+        case .canvasOperation(let op, let canvasID, let title, let originX, let originY, let width, let height):
+            var obj: [String: Any] = ["action": "canvas", "op": op]
+            if let canvasID { obj["canvas_id"] = canvasID }
+            if let title { obj["title"] = title }
+            if let originX { obj["origin_x"] = originX }
+            if let originY { obj["origin_y"] = originY }
+            if let width { obj["width"] = width }
+            if let height { obj["height"] = height }
+            return obj
+        case .taskActivate(let taskID):
+            return ["action": "task_activate", "task_id": taskID]
+        case .taskDismiss(let taskID):
+            return ["action": "task_dismiss", "task_id": taskID]
         case .drawBadge(let x, let y, let number, let color, let size, let opacity):
             var obj: [String: Any] = ["action": "draw_badge", "x": x, "y": y, "size": size, "opacity": opacity]
             if let number { obj["number"] = number }
@@ -362,6 +453,8 @@ public enum Action: Equatable, Sendable {
             return ["action": "remove_annotation", "id": id]
         case .clearAnnotations:
             return ["action": "clear_annotations"]
+        case .clearAnnotationsOn(let canvasID):
+            return ["action": "clear_annotations", "canvas_id": canvasID]
         case .invertScreen(let x, let y, let width, let height):
             var obj: [String: Any] = ["action": "invert_screen"]
             if let x, let y, let width, let height {
@@ -415,6 +508,8 @@ public enum Action: Equatable, Sendable {
             var obj: [String: Any] = ["action": "ax_raise_window"]
             if let title { obj["title"] = title }
             return obj
+        case .taskStopped(let reason):
+            return ["action": "task_stopped", "reason": reason]
         case .done(let message):
             var obj: [String: Any] = ["action": "done"]
             if let message { obj["message"] = message }
@@ -476,7 +571,7 @@ public enum ActionParser {
     /// 给模型的系统提示：优先输出极简行命令（每行一条），同时保留 JSON 动作兼容。
     public static let formatPrompt = """
     你是 macOS 桌面操作代理。每轮会收到当前选中显示器的截图（最长边 1280 px 的 JPEG，多屏时只抓其中一块）和用户任务。
-    坐标：原点在截图左上角，x 向右，y 向下，单位是截图像素（宽高在输入中给出）；程序会映射到显示器的全局屏幕点。
+    坐标：只按本轮输入图片的真实像素宽高读取（输入中会给出实际 JPEG 尺寸）。原点在截图左上角，x 向右，y 向下，单位是截图像素；不要把显示器逻辑点尺寸、原生像素或缩放倍率当作模型坐标空间，也不要自行乘缩放倍率；程序会按截图真实像素自动映射到显示器全局屏幕点。
     输出格式（优先）：纯文本行命令，每行一条，行内不要编号、不要解释、不要复述计划、不要 markdown 代码块。可以一次输出多条互不依赖的必要动作，程序会按到达顺序逐条执行，并在你本轮结束后回传执行结果与下一张截图；依赖上一步结果的动作请等下一轮。
     行命令写法（参数用逗号或空格分隔，坐标 x,y）：
     click x,y [count=2] [button=left] [press_ms=80]    左键单击；count>1 或多键/长按可写 click_count 参数
@@ -521,8 +616,22 @@ public enum ActionParser {
     ax_set_value id=3 value=文本                                  写入文本框并回读校验；密码/安全输入框会被拒绝
     ax_select id=3 / ax_show_menu id=3 / ax_confirm id=3         选中、弹出菜单、确认对话框按钮
     ax_raise_window title=窗口标题                                 抬起窗口
-    完成：
-    done 简要结果                                                  任务完成或无法继续时输出；若只是问答/描述，直接 done 给出答案，不要点击
+    完成与回答（动作 vs 回复气泡，严格区分）：
+    done 简短回答                                                  任务完成或无法继续时的唯一用户可见回答；若只是问答/描述，必须直接输出一行 `done <简短回答>` 给出答案，不要点击，也不要只输出裸文字；格式见下方“回复气泡要求”
+    回复气泡要求（系统级，必须遵守；回复气泡是黑色多行胶囊，宽度随 Composer 面板自适应，文案较长时会自动换行并按内容增高，完整显示）：
+    1. 每行界面命令（click/type/scroll/draw_*/ax_*/wait 等）只负责执行界面操作，命令本身和参数绝不显示给用户；例如 `type 你好` 只是把“你好”输入到目标应用，`draw_text 100,100,标注` 只是画在屏幕上，这些都不是给用户的回答。只有显式 done 后的文本会进入回复气泡。
+    2. 给用户的唯一回答必须放在显式 `done <简短回答>` 中；任务完成、无法继续或需要用户处理时，最终必须输出一行 `done <简短回答>`；纯问答/描述任务也必须用 `done <答案>`，不能只输出裸文字字段。done 后的文本是唯一给用户看的最终回答，会直接显示在回复气泡中。
+    3. 回答用一句自然语言说明结果、做了什么或原因（例如 `done 已打开 Safari`、`done 未找到按钮：当前页面没有该选项`）；建议保持简短，不超过约 \(FinalReplyText.recommendedMaxCJKCharacters) 个汉字（英文/数字约 \(FinalReplyText.recommendedMaxASCIICharacters) 个字符，按显示宽度折算）；较长时界面会自动换行完整显示。不要换行、不要 emoji、不要 Markdown、不要引号或编号，不要复述任务或内部推理。
+    4. 不要输出计划、思考、解释或“我将要…”等无标记文字；所有计划/思考/解释等无标记文字会被忽略，不会显示给用户也不会执行。程序只把 done 后的文本当作回答，done 无文本时不会采集相邻文字；不要靠裸文字回答。
+    5. 命令与回答示例（type 的内容只是输入到别的应用，done 后才是给用户的回答）：
+       click x=10 y=20
+       type 内容
+       done 已输入内容
+    6. 不要用内部思考代替给用户的回答；自定义风格或长度要求与上述回复气泡要求冲突时，以本条回复气泡要求为准。
+    7. 同一轮只要执行了任何会改变界面的动作（click/double_click/right_click/scroll/drag/type/press/hotkey/text/ax_press/ax_set_value/ax_select/ax_show_menu/ax_confirm/focus 等），禁止在同一轮输出 done 结束任务；必须结束本轮，等程序抓取下一轮新截图并检查实际结果后，才能在后续轮输出 done。纯问答/描述且本轮没有任何界面动作时，才可以直接输出 done。
+    8. 不要凭动作意图或猜测声称“已打开/已完成”；必须看到下一轮截图中的实际结果后才能确认完成。点击/输入后的“正在打开浏览器”“正在处理”等进行时或计划性文字只是进度提示，不是完成确认。
+    9. 加载中、启动中、等待加载、正在进入、登录页、启动页或过场画面都还不是任务完成：禁止用 done 汇报这些进度，必须继续输出 wait/inspect 并结束本轮查看下一张截图，直到界面显示任务真正完成或确实需要用户操作。只做了 wait/inspect 也不能因为等待就输出 done 当作完成。
+    10. done 只能用于“任务真正完成”或“确实需要用户操作（手动登录、验证码、确认、信息不足等）”两种：需要用户处理时用 done 简短说明需要用户做什么并等待，程序会暂停并保存原任务断点，不要声称任务已完成；用户处理后应继续原任务。若任务目标是“每日任务/每日委托”等，必须看到完成提示、奖励领取或等价的实际完成证据后才能 done，不能凭刚进入游戏、加载页或登录页输出完成。
     复杂动作仍可兼容旧 JSON：只输出一个 JSON 数组（如 [{"action":"click","x":123,"y":456,"count":2}]），不要混在行命令里；程序会按旧 ActionParser 解析。旧的 JSON 动作名（double_click/right_click/middle_click/click_count/confirm/move/drag/drag_path/type/key/hold/release/mouse_button_hold/mouse_button_release/scroll/wait/inspect/ax_query/ax_actions/ax_press/ax_focus/ax_set_value/ax_select/ax_show_menu/ax_confirm/ax_raise_window/inspect_displays/clipboard_read/clipboard_write/clipboard_release/screenshot_region/focus/draw_arrow/draw_line/draw_rect/draw_ellipse/draw_text/draw_highlight/draw_path/draw_badge/spotlight/dim_screen/undo_annotation/redo_annotation/remove_annotation/clear_annotations/invert_screen/note_list/note_read/note_write/note_append/note_link/done）都必须符合系统提示；JSON 不是首选格式。
     规则：
     1. 坐标必须落在截图宽高范围内。一次可给多条无依赖的必要动作，按顺序执行；依赖上一步结果时先停下等下一轮截图。
@@ -957,6 +1066,9 @@ public enum ActionParser {
             let rawTitle = (dict["title"] as? String) ?? (dict["query"] as? String) ?? (dict["name"] as? String)
             let title = rawTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
             return .axRaiseWindow(title: (title?.isEmpty ?? true) ? nil : title)
+        case "stop", "hangup", "task_stop", "task_stopped":
+            let reason = (dict["reason"] as? String) ?? (dict["message"] as? String) ?? rawName
+            return .taskStopped(reason: reason)
         case "done", "finish", "complete":
             let message = (dict["message"] as? String) ?? (dict["text"] as? String) ?? (dict["summary"] as? String)
             return .done(message: message)
@@ -1245,6 +1357,13 @@ public struct CoordinateMapper: Equatable, Sendable {
         case .dragPath(let points, let durationMs):
             let mapped = points.map { map(x: Double($0.x), y: Double($0.y)) }
             return .dragPath(points: mapped, durationMs: durationMs)
+        case .dragFromCursor(let toX, let toY, let dx, let dy, let button):
+            // 绝对目标点按当前截图/屏幕映射；相对位移 dx/dy 保持屏幕点不变。
+            if let toX, let toY {
+                let p = map(x: toX, y: toY)
+                return .dragFromCursor(toX: Double(p.x), toY: Double(p.y), dx: nil, dy: nil, button: button)
+            }
+            return .dragFromCursor(toX: nil, toY: nil, dx: dx, dy: dy, button: button)
         case .screenshotRegion(let x, let y, let width, let height, let toClipboard, let out):
             let origin = map(x: x, y: y)
             let end = map(x: x + width, y: y + height)
@@ -1282,6 +1401,34 @@ public struct CoordinateMapper: Equatable, Sendable {
         case .drawPath(let points, let color, let lineWidth, let opacity):
             let mapped = points.map { map(x: Double($0.x), y: Double($0.y)) }
             return .drawPath(points: mapped, color: color, lineWidth: lineWidth, opacity: opacity)
+        case .drawPlatter(let x, let y, let width, let height, let color, let opacity, let cornerRadius):
+            let origin = map(x: x, y: y)
+            let end = map(x: x + width, y: y + height)
+            return .drawPlatter(x: origin.x, y: origin.y, width: end.x - origin.x, height: end.y - origin.y, color: color, opacity: opacity, cornerRadius: cornerRadius)
+        case .drawArc(let centerX, let centerY, let radius, let startDegrees, let endDegrees, let color, let lineWidth, let opacity):
+            let center = map(x: centerX, y: centerY)
+            // DPI/缩放：radius 按屏幕/像素比例映射（x/y 比例取平均）。
+            let sx = Double(screenBounds.width) / imageWidth
+            let sy = Double(screenBounds.height) / imageHeight
+            let mappedRadius = radius * ((abs(sx) + abs(sy)) / 2)
+            return .drawArc(centerX: center.x, centerY: center.y, radius: mappedRadius, startDegrees: startDegrees, endDegrees: endDegrees, color: color, lineWidth: lineWidth, opacity: opacity)
+        case .drawAngle(let vertexX, let vertexY, let degrees, let radius, let color, let lineWidth, let opacity):
+            let mappedVertex: (Double?, Double?)
+            if let vertexX, let vertexY {
+                let p = map(x: vertexX, y: vertexY)
+                mappedVertex = (p.x, p.y)
+            } else {
+                mappedVertex = (nil, nil)
+            }
+            let mappedRadius = radius.map { value -> Double in
+                let sx = Double(screenBounds.width) / imageWidth
+                let sy = Double(screenBounds.height) / imageHeight
+                return value * ((abs(sx) + abs(sy)) / 2)
+            }
+            return .drawAngle(vertexX: mappedVertex.0, vertexY: mappedVertex.1, degrees: degrees, radius: mappedRadius, color: color, lineWidth: lineWidth, opacity: opacity)
+        case .drawInk(let tool, let gesture, let points, let color, let lineWidth, let opacity, let canvasID):
+            let mapped = points.map { map(x: Double($0.x), y: Double($0.y)) }
+            return .drawInk(tool: tool, gesture: gesture, points: mapped, color: color, lineWidth: lineWidth, opacity: opacity, canvasID: canvasID)
         case .drawBadge(let x, let y, let number, let color, let size, let opacity):
             let p = map(x: x, y: y)
             return .drawBadge(x: p.x, y: p.y, number: number, color: color, size: size, opacity: opacity)

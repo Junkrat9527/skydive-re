@@ -266,9 +266,13 @@ public final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @
     private var streamActive = false
     private var systemAudioChunkErrors = 0
     private var videoTimestampOrigin: CMTime?
+    private let screenCapturePermissionProvider: () -> Bool
     public var onLog: ((String) -> Void)?
 
-    public override init() { super.init() }
+    public init(screenCapturePermissionProvider: @escaping () -> Bool = { ScreenCaptureService.preflightPermission() }) {
+        self.screenCapturePermissionProvider = screenCapturePermissionProvider
+        super.init()
+    }
 
     public var recording: Bool {
         queue.sync { isRecording }
@@ -281,6 +285,11 @@ public final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @
     @discardableResult
     public func start(settings: SkydiveRESettings) -> URL? {
         guard settings.saveTaskRecordings else { return nil }
+        // 任务录制不能自动触发屏幕录制 TCC：未授权时直接跳过本次录制，并给出应用内日志说明。
+        guard screenCapturePermissionProvider() else {
+            onLog?("屏幕录制未授权：跳过本次录制（不会触发系统权限弹窗）；请到权限引导手动开启后重试")
+            return nil
+        }
         return queue.sync {
             guard !isRecording else { return plan?.sessionDirectory }
             self.settings = settings
@@ -316,6 +325,10 @@ public final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @
                 guard let self else { return }
                 self.queue.async {
                     guard self.isRecording, !ok else { return }
+                    guard self.screenCapturePermissionProvider() else {
+                        self.onLog?("屏幕录制权限在录制启动期间不可用，跳过定时抓帧回退（不触发系统弹窗）")
+                        return
+                    }
                     self.disableSystemAudioLocked()
                     self.startScreenshotTimerLocked(plan: plan)
                 }
@@ -361,6 +374,11 @@ public final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @
     private func startSCStream(plan: RecordingPlan, completion: @escaping (Bool) -> Void) {
         Task.detached { [weak self] in
             guard let self else { return }
+            guard self.screenCapturePermissionProvider() else {
+                self.onLog?("屏幕录制未授权：跳过 SCStream（不会触发系统权限弹窗）")
+                completion(false)
+                return
+            }
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
                 guard let first = content.displays.first else {
@@ -763,6 +781,13 @@ public final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @
     }
 
     private func startMicrophoneLocked(plan: RecordingPlan) {
+        // 后台任务录制不主动请求麦克风权限；未授权/未决定时仅跳过麦克风，避免触发 TCC 弹窗。
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            microphoneAvailable = false
+            disableMicrophoneAudioLocked()
+            onLog?("麦克风录制跳过：未授权或尚未请求（不触发系统权限弹窗；可在语音输入时按需授权，或到权限引导手动开启）")
+            return
+        }
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
         let format = inputNode.outputFormat(forBus: 0)

@@ -150,25 +150,67 @@ public struct AppConfig: Equatable, Sendable {
     public var apiKey: String?
     public var timeoutSeconds: TimeInterval
     public var maxRetries: Int
+    /// DeepSeek 系列默认关闭思考输出，避免上游只输出 reasoning 而 content 为空。
+    public var disableThinking: Bool
+    /// 可选兜底端点/模型/Key；fallbackModel 非空时生效。
+    public var fallbackApiBase: String?
+    public var fallbackModel: String?
+    public var fallbackAPIKey: String?
 
     public init(
         apiBase: String = AppConfig.defaultBase,
         model: String = AppConfig.defaultModel,
         apiKey: String? = nil,
         timeoutSeconds: TimeInterval = AppConfig.defaultTimeoutSeconds,
-        maxRetries: Int = AppConfig.defaultMaxRetries
+        maxRetries: Int = AppConfig.defaultMaxRetries,
+        disableThinking: Bool = true,
+        fallbackApiBase: String? = nil,
+        fallbackModel: String? = nil,
+        fallbackAPIKey: String? = nil
     ) {
         self.apiBase = AppConfig.normalizedBase(apiBase)
         self.model = model
         self.apiKey = apiKey
         self.timeoutSeconds = timeoutSeconds
         self.maxRetries = maxRetries
+        self.disableThinking = disableThinking
+        self.fallbackApiBase = fallbackApiBase.map(AppConfig.normalizedBase)
+        self.fallbackModel = fallbackModel
+        self.fallbackAPIKey = fallbackAPIKey
     }
 
     /// 日志/终端输出用：永不返回 Key 明文。
     public var redactedSummary: String {
         let keyState = (apiKey?.isEmpty == false) ? "已配置（已隐藏）" : "未配置"
-        return "base=\(apiBase) model=\(model) key=\(keyState) timeout=\(Int(timeoutSeconds))s retries=\(maxRetries)"
+        let fallbackState: String
+        if let fallbackModel, !fallbackModel.isEmpty {
+            let fallbackBaseText = (fallbackApiBase?.isEmpty == false ? fallbackApiBase! : apiBase)
+            let fallbackKeyState = (fallbackAPIKey?.isEmpty == false || apiKey?.isEmpty == false) ? "已配置（已隐藏）" : "未配置"
+            fallbackState = " fallback=\(fallbackModel)@\(fallbackBaseText)(key=\(fallbackKeyState))"
+        } else {
+            fallbackState = ""
+        }
+        return "base=\(apiBase) model=\(model) key=\(keyState) timeout=\(Int(timeoutSeconds))s retries=\(maxRetries) thinking=\(disableThinking ? "disabled" : "default")\(fallbackState)"
+    }
+
+    /// 主模型所有空正文变体耗尽后使用的兜底配置；未配置 fallbackModel 时返回 nil。
+    public var fallbackConfiguration: AppConfig? {
+        guard let rawModel = fallbackModel?.trimmingCharacters(in: .whitespacesAndNewlines), !rawModel.isEmpty else {
+            return nil
+        }
+        let rawBase = fallbackApiBase?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedBase = rawBase.isEmpty ? apiBase : AppConfig.normalizedBase(rawBase)
+        guard (try? AppConfig.validateBaseURL(resolvedBase)) != nil else { return nil }
+        let rawFallbackKey = fallbackAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedKey = rawFallbackKey.isEmpty ? apiKey : rawFallbackKey
+        return AppConfig(
+            apiBase: resolvedBase,
+            model: rawModel,
+            apiKey: resolvedKey,
+            timeoutSeconds: timeoutSeconds,
+            maxRetries: maxRetries,
+            disableThinking: disableThinking
+        )
     }
 
     public static func normalizedBase(_ raw: String) -> String {
@@ -260,13 +302,34 @@ public struct AppConfig: Equatable, Sendable {
         if let settings, settings.modelMaxRetries != defaultMaxRetries {
             retries = settings.modelMaxRetries
         }
+        let disableThinking: Bool
+        if let settings {
+            disableThinking = settings.modelDisableThinking
+        } else if let raw = env["SKYDIVE_DISABLE_THINKING"] {
+            disableThinking = !["0", "false", "no", "off"].contains(raw.lowercased())
+        } else {
+            disableThinking = true
+        }
+        let fallbackBaseRaw = nonEmpty(settings?.fallbackBaseURL) ?? nonEmpty(env["SKYDIVE_FALLBACK_API_BASE"])
+        let fallbackBase: String?
+        if let fallbackBaseRaw, (try? AppConfig.validateBaseURL(fallbackBaseRaw)) != nil {
+            fallbackBase = AppConfig.normalizedBase(fallbackBaseRaw)
+        } else {
+            fallbackBase = nil
+        }
+        let fallbackModel = nonEmpty(settings?.fallbackModel) ?? nonEmpty(env["SKYDIVE_FALLBACK_MODEL"])
+        let fallbackKey = nonEmpty(settings?.fallbackAPIKey) ?? nonEmpty(env["SKYDIVE_FALLBACK_API_KEY"])
 
         return AppConfig(
             apiBase: base,
             model: model,
             apiKey: key,
             timeoutSeconds: timeout,
-            maxRetries: max(0, min(retries, 5))
+            maxRetries: max(0, min(retries, 5)),
+            disableThinking: disableThinking,
+            fallbackApiBase: fallbackBase,
+            fallbackModel: fallbackModel,
+            fallbackAPIKey: fallbackKey
         )
     }
 

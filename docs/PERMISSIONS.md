@@ -9,7 +9,7 @@ Skydive RE 仅使用 macOS 公开 API 与标准 TCC 授权流程，不绕过、�
 | 屏幕录制（Screen Recording） | 截图、连续采集、录制 | 使用屏幕理解/录制时必需 |
 | 辅助功能（Accessibility） | AX 元素树查询、点击/输入/窗口聚焦 | 使用桌面操作时必需 |
 | 麦克风（Microphone） | 语音输入、可选录制混音 | 仅语音/录制时需要 |
-| 输入监控（Input Monitoring） | 检测物理键鼠输入并自动暂停任务 | 可选 |
+| 输入监控（Input Monitoring） | 旧版物理输入暂停兼容/全局快捷键；新默认不因物理输入自动暂停 | 可选（一般不需要） |
 | 通知（Notifications） | 任务状态与确认提示 | 可选 |
 | Apple 事件（Automation） | 用户主动触发的系统设置跳转 | 可选 |
 | 语音识别（Speech Recognition） | 仅“macOS 系统语音识别”模式用于系统 Speech 转写 | 仅选择系统语音识别并使用语音时按需请求 |
@@ -46,7 +46,7 @@ skydive-re permissions
 
 - 不修改 `/Applications` 下的其他应用，不修改系统设置文件。
 - 不打印、不记录 API Key 明文；设置文件权限收紧为 `0600`。
-- 默认支持 dry-run、确认气泡与紧急停止；高风险动作需用户确认。
+- 默认支持 dry-run 与紧急停止；普通点击/输入/游戏不逐次确认，默认不因物理键鼠输入自动暂停。Guardian 只对真正不可逆/破坏性操作（格式化磁盘、rm -rf、dd、关闭 SIP/Gatekeeper、关机重启等）阻断或必要确认；受保护应用/密码框/Secure Input 与危险系统快捷键仍会被拒绝。
 - 不连接 OpenAI 官方端点，不实现账号/登录/订阅逻辑。
 
 ## 5. 未实测项

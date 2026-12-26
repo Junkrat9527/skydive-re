@@ -300,7 +300,7 @@ public final class ActionSafetyReviewer {
             }
             return .allow
         case .click, .doubleClick, .rightClick, .middleClick, .clickCount, .clickAtCursor, .confirmAction,
-             .drag, .dragPath, .dragFromCursor, .focus, .scroll, .move, .moveRelative,
+             .drag, .dragWithButton, .dragPath, .dragFromCursor, .focus, .scroll, .move, .moveRelative,
              .axPress, .axFocus, .axSelect, .axShowMenu, .axConfirm, .axRaiseWindow:
             // 切换到界面其他位置/操作后，旧的输入累积不再视为同一条命令。
             accumulatedTypedText = ""
@@ -434,10 +434,7 @@ public final class ActionSafetyReviewer {
             return SafetyReviewFinding(ruleID: "credential.keychain_access", category: .credentialAccess, severity: .requiresApproval, reason: "访问/导出钥匙串密码（security dump-keychain 等）")
         }
 
-        // 4) 其他 sudo 提权命令：需要允许一次。
-        if containsCommand("sudo\\s+\\S+", in: lowered) {
-            return SafetyReviewFinding(ruleID: "privileged.sudo", category: .privilegedCommand, severity: .requiresApproval, reason: "sudo 提权命令（\(trimmed.prefix(120))）")
-        }
+        // 4) 普通 sudo 提权不再逐条弹确认；真正不可逆/破坏性命令由上面的明确规则处理。
         return nil
     }
 

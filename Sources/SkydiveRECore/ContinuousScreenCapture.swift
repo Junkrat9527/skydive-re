@@ -720,9 +720,11 @@ public actor TaskFrameSampler {
     }
 
     /// 首轮/无缓存帧：取新鲜流帧 -> 等首帧 -> 回退单帧抓屏。
-    public func acquireInitialFrame(maxAge: TimeInterval = 1.0, timeout: TimeInterval = 0.75) async throws -> AcquiredFrame {
+    /// minSequence 非空时只接受序号严格更新的流帧（跳过等帧后的下一轮必须看到动作之后的新画面）。
+    public func acquireInitialFrame(maxAge: TimeInterval = 1.0, timeout: TimeInterval = 0.75, minSequence: UInt64? = nil) async throws -> AcquiredFrame {
         if continuousAvailable {
-            if let latest = await source.latestFrame(maxAge: maxAge) {
+            if let latest = await source.latestFrame(maxAge: maxAge),
+               minSequence == nil || latest.sequence > minSequence! {
                 lastStreamSequence = max(lastStreamSequence, latest.sequence)
                 return AcquiredFrame(
                     image: latest.image,
@@ -732,10 +734,11 @@ public actor TaskFrameSampler {
                     changeDifference: latest.changeDifference
                 )
             }
+            let nextCursor = max(lastStreamSequence, minSequence ?? 0)
             if timeout > 0,
-               let next = await source.nextFrame(after: lastStreamSequence, minTimestamp: nil, timeout: timeout),
-               next.sequence > lastStreamSequence {
-                lastStreamSequence = next.sequence
+               let next = await source.nextFrame(after: nextCursor, minTimestamp: nil, timeout: timeout),
+               next.sequence > nextCursor {
+                lastStreamSequence = max(lastStreamSequence, next.sequence)
                 return AcquiredFrame(
                     image: next.image,
                     source: .continuousStream,

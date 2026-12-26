@@ -3,7 +3,7 @@ import CoreGraphics
 import ApplicationServices
 import AppKit
 
-/// 物理输入自动暂停策略（纯逻辑，可离线自测）。
+/// 物理输入自动暂停策略（纯逻辑，可离线自测；新默认关闭，仅兼容旧配置/测试）。
 public struct PhysicalInputPausePolicy: Equatable, Sendable {
     public var debounceSeconds: Double
     public private(set) var lastTriggeredAt: Date?
@@ -56,8 +56,8 @@ public enum PhysicalInputPermission {
 
     public static var guidance: String {
         isListeningAuthorized
-            ? "Input Monitoring 已授权，可监听物理键鼠输入并自动暂停任务。"
-            : "未授权 Input Monitoring：请在 系统设置 → 隐私与安全性 → 输入监控 勾选 Skydive RE 后重开，才能启用物理输入自动暂停。"
+            ? "Input Monitoring 已授权（旧版物理输入暂停兼容，默认不再自动暂停任务）。"
+            : "未授权 Input Monitoring：仅旧版物理输入暂停兼容功能需要；新默认不再因物理输入自动暂停。"
     }
 }
 

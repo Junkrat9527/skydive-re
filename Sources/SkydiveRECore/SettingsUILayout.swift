@@ -10,11 +10,10 @@ public enum SettingsUILayout {
     public static let modelMenuTitle = "模型配置…"
     public static let asrSectionTitle = "语音识别（ASR）"
 
-    /// 实际 buildUI 的前置分区顺序（离线断言用，避免模型/ASR 配置被藏到长滚动区下方）。
+    /// 实际 buildUI 的分区顺序（极简设置只保留模型配置 + 可选语音识别模型）。
     public static let leadingSectionTitles: [String] = [
         modelSectionTitle,
-        asrSectionTitle,
-        "自定义指令"
+        asrSectionTitle
     ]
 
     public static var modelSectionIndex: Int {

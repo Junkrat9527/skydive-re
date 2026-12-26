@@ -317,14 +317,22 @@ public enum ComposerStatusPresentation {
     public static let listening = "正在聆听"
     public static let working = "正在处理"
     public static let connecting = "正在连接…"
+    public static let waitingModel = "等待模型响应…"
+    public static let thinking = "正在思考…"
+    public static let generating = "正在生成…"
+    public static let executing = "执行中"
+    public static let retrying = "等待重试…"
 
     /// 内部 raw status 键 → 中文展示文案（不改变内部状态键）。
     public static func displayStatus(_ rawStatus: String) -> String {
         switch rawStatus {
         case "", "Ready": return "就绪"
-        case "Execution", "Executing": return "执行中"
+        case "Connecting": return connecting
+        case "Execution", "Executing": return executing
         case "Generating": return "生成中"
+        case "Thinking": return thinking
         case "Waiting": return "等待模型响应"
+        case "Retrying": return retrying
         case "Dropped": return "已忽略"
         case "Starting voice": return "正在启动语音"
         case "Speak to Skydive RE": return listening
@@ -344,7 +352,7 @@ public enum ComposerStatusPresentation {
     public static func shouldApplyStatus(_ rawStatus: String, running: Bool, paused: Bool) -> Bool {
         guard running, paused else { return true }
         switch rawStatus {
-        case "Ready", "Execution", "Executing", "Generating", "Waiting", runningPrimary:
+        case "Ready", "Connecting", "Execution", "Executing", "Generating", "Thinking", "Waiting", "Retrying", runningPrimary:
             return false
         default:
             return true
@@ -362,12 +370,20 @@ public enum ComposerStatusPresentation {
         if voiceBusy { return connecting }
         if running {
             switch rawStatus {
-            case "", "Ready", "Execution", "Generating", "Executing":
+            case "", "Ready":
                 return working
+            case "Connecting", "Starting voice":
+                return connecting
             case "Waiting":
-                return connecting
-            case "Starting voice":
-                return connecting
+                return waitingModel
+            case "Thinking":
+                return thinking
+            case "Generating":
+                return generating
+            case "Execution", "Executing":
+                return executing
+            case "Retrying":
+                return retrying
             case "Speak to Skydive RE":
                 return listening
             default:
@@ -377,8 +393,12 @@ public enum ComposerStatusPresentation {
         switch rawStatus {
         case "Speak to Skydive RE":
             return listening
-        case "Starting voice":
+        case "Starting voice", "Connecting":
             return connecting
+        case "Thinking":
+            return thinking
+        case "Retrying":
+            return retrying
         default:
             return displayStatus(rawStatus)
         }
@@ -406,6 +426,53 @@ public enum ComposerStatusPresentation {
             return primaryText(rawStatus: rawStatus, running: running, voiceBusy: voiceBusy, voiceIsListening: voiceIsListening)
         }
         return idlePlaceholder
+    }
+}
+
+/// 模型请求生命周期事件 → UI 状态文案（纯逻辑，供 OverlayUI 与离线自测共用）。
+/// 阶段区分：Connecting（实际建立/发送请求）→ Waiting（已连接，等模型首字）→ Thinking（收到 reasoning）→ Generating（收到 content）；
+/// 重试/切换兜底模型保留真实原因，避免长时间停在「正在连接…」。
+public enum ModelRequestStatusPresentation {
+    public static func rawStatus(for event: ModelRequestEvent) -> String? {
+        switch event {
+        case .attemptStarted:
+            return "Connecting"
+        case .streamConnected:
+            return "Waiting"
+        case .reasoningProgress:
+            return "Thinking"
+        case .contentStarted:
+            return "Generating"
+        case .retrying:
+            return "Retrying"
+        case .fallbackStarted:
+            return "Waiting"
+        }
+    }
+
+    public static func hint(for event: ModelRequestEvent, model: String, step: Int) -> String? {
+        switch event {
+        case .attemptStarted(let attempt, let maxAttempts):
+            if attempt > 1 {
+                return "\(model) · 第\(step)轮 · 正在连接模型（第 \(attempt)/\(maxAttempts) 次请求）"
+            }
+            return "\(model) · 第\(step)轮 · 正在连接模型…"
+        case .streamConnected(let attempt, let maxAttempts):
+            if attempt > 1 {
+                return "\(model) · 第\(step)轮 · 已连接，等待模型响应（第 \(attempt)/\(maxAttempts) 次请求）"
+            }
+            return "\(model) · 第\(step)轮 · 已连接，等待模型响应…"
+        case .reasoningProgress(let characters, let elapsedMs):
+            let seconds = String(format: "%.1f", Double(elapsedMs) / 1000.0)
+            return "\(model) · 第\(step)轮 · 模型思考中，已思考 \(characters) 字（\(seconds)s）"
+        case .contentStarted:
+            return "\(model) · 第\(step)轮 · 开始生成输出…"
+        case .retrying(let attempt, let maxAttempts, let reason, let delayMs):
+            let delayText = String(format: "%.1f", Double(delayMs) / 1000.0)
+            return "\(model) · 第\(step)轮 · \(delayText)s 后重试（第 \(attempt + 1)/\(maxAttempts) 次）：\(reason)"
+        case .fallbackStarted(let fromModel, let toModel):
+            return "\(toModel) · 第\(step)轮 · \(fromModel) 未返回正文，已切换兜底模型…"
+        }
     }
 }
 
@@ -437,11 +504,16 @@ public enum FinalReplyText {
 
 /// 任务结束后的状态胶囊与回复气泡展示规则（纯逻辑，供 UI 与离线自测共用）。
 public enum TaskEndPresentation {
-    /// 顶部状态胶囊文案。
-    public static func statusLabel(for taskStatus: String) -> String {
+    /// 顶部状态胶囊文案。endReason 用于区分“用户停止/取消”与真正的安全停止，避免用户主动停止被误显示为安全原因。
+    public static func statusLabel(for taskStatus: String, endReason: String? = nil) -> String {
         switch taskStatus {
         case TaskCheckpoint.statusCompleted: return "Ready"
-        case TaskCheckpoint.statusStopped: return "因安全原因已停止"
+        case TaskCheckpoint.statusStopped:
+            let reason = endReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if reason == "用户停止" || reason == "已取消" || reason == "停止" {
+                return "已停止"
+            }
+            return "因安全原因已停止"
         case TaskCheckpoint.statusPaused: return "已暂停 · 已保存断点"
         case TaskCheckpoint.statusMaxSteps: return "达到最大轮数 · 已保存断点"
         case TaskCheckpoint.statusBlocked: return "被安全复核阻断"
@@ -469,11 +541,20 @@ public enum TaskEndPresentation {
 /// 模型服务连续空正文（主模型与兜底模型都未返回有效内容）时的优雅暂停展示。
 public enum TaskFailurePresentation {
     public static let emptyContentPauseMessage = "模型服务多次未返回有效正文，已暂停任务并保存断点；请稍后点击继续，或检查设置中的模型与兜底配置。"
+    public static let missingDonePauseMessage = "模型只返回了文字，没有按协议输出 done <回答>；为遵守“只有显式 done 才进入回复气泡”的约定，这段文字未作为结果展示。请重试，或让模型用 done <简短回答> 汇报结果或说明下一步。"
 
     /// 返回非 nil 表示应暂停任务并展示该提示，而不是把底层技术错误直接当普通失败弹给用户。
     public static func gracefulPauseMessage(for error: Error) -> String? {
         guard let modelError = error as? ModelError, case .emptyContent = modelError else { return nil }
         return emptyContentPauseMessage
+    }
+
+    /// 模型只输出未标记纯文本、没有显式 done/动作时，不把原文塞进气泡；返回暂停提示，避免任务停在“响应中”或只给技术报错。
+    public static func proseWithoutDonePauseMessage(for parseError: String) -> String? {
+        if parseError.contains("未标记文字") || parseError.contains("可执行命令或显式 done") {
+            return missingDonePauseMessage
+        }
+        return nil
     }
 }
 

@@ -12,6 +12,69 @@ public struct FrameWaitPlan: Equatable, Sendable {
     }
 }
 
+/// 流式动作失败恢复策略（纯状态机）：
+/// - 单条动作执行/解析失败在达到上限前转为反馈，允许同轮流后续命令或下一轮纠正；
+/// - 成功动作清零连续失败计数；
+/// - 安全阻断/模型安全停止直接返回停止结论，不进入可恢复计数；
+/// - 连续失败达到上限才返回 exhausted，由上层结束任务。
+public struct StreamActionFailureRecovery: Equatable, Sendable {
+    public static let defaultMaxConsecutiveFailures = 3
+
+    public enum Decision: Equatable, Sendable {
+        case succeeded
+        case recoverable(feedback: String, consecutiveFailures: Int)
+        case exhausted(feedback: String, consecutiveFailures: Int)
+        case blocked(String)
+        case stopped(String)
+    }
+
+    public let maxConsecutiveFailures: Int
+    public private(set) var consecutiveFailures: Int
+
+    public init(maxConsecutiveFailures: Int = defaultMaxConsecutiveFailures) {
+        self.maxConsecutiveFailures = max(1, maxConsecutiveFailures)
+        self.consecutiveFailures = 0
+    }
+
+    public mutating func record(_ outcome: ExecutionOutcome, action: Action, step: Int) -> Decision {
+        switch outcome {
+        case .failed(let reason):
+            return recordFailure(subject: action.name, reason: reason, step: step)
+        case .blocked(let reason):
+            return .blocked(reason)
+        case .stopped(let reason):
+            return .stopped(reason)
+        case .executed, .dryRun, .done:
+            consecutiveFailures = 0
+            return .succeeded
+        }
+    }
+
+    public mutating func recordParseError(message: String, step: Int) -> Decision {
+        recordFailure(subject: "命令解析", reason: message, step: step)
+    }
+
+    public mutating func reset() {
+        consecutiveFailures = 0
+    }
+
+    private mutating func recordFailure(subject: String, reason: String, step: Int) -> Decision {
+        consecutiveFailures += 1
+        let singleLine = reason
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let limitedReason = singleLine.count > 200 ? String(singleLine.prefix(200)) + "…" : singleLine
+        let detail = limitedReason.isEmpty ? subject : "\(subject)：\(limitedReason)"
+        if consecutiveFailures >= maxConsecutiveFailures {
+            let feedback = "第\(step)轮动作连续失败 \(consecutiveFailures)/\(maxConsecutiveFailures) 次，已停止任务：\(detail)。请检查命令格式、按键名和坐标后重新发起任务。"
+            return .exhausted(feedback: feedback, consecutiveFailures: consecutiveFailures)
+        }
+        let feedback = "第\(step)轮\(detail)（连续失败 \(consecutiveFailures)/\(maxConsecutiveFailures)）。请根据错误纠正命令格式、按键名或坐标后再试，不要重复同一错误。"
+        return .recoverable(feedback: feedback, consecutiveFailures: consecutiveFailures)
+    }
+}
+
 /// 任务循环的等待/抓取策略（纯函数，便于离线测试）。
 public enum TaskLoopPolicy {
     public static let axCaptureTimeoutMilliseconds = 600
@@ -33,7 +96,7 @@ public enum TaskLoopPolicy {
     public static func needsFrameChange(_ action: Action) -> Bool {
         switch action {
         case .click, .doubleClick, .rightClick, .middleClick, .clickCount, .clickAtCursor,
-             .drag, .dragPath, .dragFromCursor, .scroll,
+             .drag, .dragWithButton, .dragPath, .dragFromCursor, .scroll,
              .type, .key, .hold, .holdMouse,
              .confirmAction, .focus,
              .axPress, .axFocus, .axSetValue, .axSelect, .axShowMenu, .axConfirm, .axRaiseWindow:
@@ -73,8 +136,9 @@ public enum TaskLoopPolicy {
         }
     }
 
-    /// 连续加载/等待进度 done 的最大轮数：超过后转为等待用户处理，既避免无限死等，也不伪装成完成。
-    public static let maxProgressWaitRounds = 24
+    /// 加载/等待进度提示不再按轮数自动转“等待用户”：保留常量仅为旧调用/断点兼容。
+    /// 进度提示会持续 defer 观察，直到画面出现完成证据、模型明确需要用户处理或用户停止。
+    public static let maxProgressWaitRounds = Int.max
     public static let progressWaitTimeoutReason = "等待加载或启动时间较长，请确认当前界面状态后继续原任务"
     public static let waitForUserFallbackMessage = "等待您处理：请确认后继续原任务"
 
@@ -192,34 +256,44 @@ public enum TaskLoopPolicy {
             return .waitForUser(reason: cleaned.isEmpty ? "需要您处理后再继续" : cleaned)
         }
         if isProgressMessage(message, task: task) {
-            if consecutiveProgressRounds >= maxProgressWaitRounds {
-                return .waitForUser(reason: progressWaitTimeoutReason)
-            }
+            // 默认不因加载/启动轮数打断任务；仅保留真正需要用户介入的 waitForUser 分支。
             return .deferUntilVerified(progress: message)
         }
         return .complete
     }
 
-    /// 连续“等待新帧后仍无变化”多少轮才暂停：无上限任务放宽到 3 轮，有限任务 2 轮。
-    /// 单轮无变化可能只是网页/云游戏加载、转场或等待页面响应，不应立即结束；同时保留多轮无变化的死循环保护。
+    /// 已取消“连续画面无变化自动暂停”。保留函数仅为旧调用/测试兼容，始终返回 Int.max。
     public static func unchangedRoundsBeforePause(maxSteps: Int) -> Int {
-        TaskStepBudget.isUnlimited(maxSteps) ? 3 : 2
+        Int.max
     }
 
-    /// 是否已达到连续无变化暂停阈值；加载/启动/等待进度期间不因画面暂时不变而中断任务。
+    /// 已取消“连续画面无变化自动暂停”：无论连续多少轮无变化都继续观察，不因画面暂时不变中断任务。
     public static func shouldPauseAfterUnchanged(
         consecutiveUnchangedRounds: Int,
         maxSteps: Int,
         progressWaitActive: Bool = false
     ) -> Bool {
-        if progressWaitActive { return false }
-        return consecutiveUnchangedRounds >= unchangedRoundsBeforePause(maxSteps: maxSteps)
+        false
     }
+
+    /// 交互动作之后显式 wait 达到该时长，已为界面刷新留出稳定时间，不再额外阻塞等帧。
+    public static let explicitWaitSkipFrameWaitMs = 500
 
     public static func frameWaitPlan(for actions: [Action], maxSteps: Int = 1) -> FrameWaitPlan {
         let uiActions = actions.filter { needsFrameChange($0) }
         guard !uiActions.isEmpty else {
             return FrameWaitPlan(shouldWait: false, settle: 0, timeout: 0)
+        }
+        // 模型已在本轮动作之后显式 wait（如 click + wait 800ms/1500ms）：下一轮直接取新鲜帧，避免再空等 1.5s。
+        if let lastUIIndex = actions.lastIndex(where: { needsFrameChange($0) }) {
+            let after = actions[actions.index(after: lastUIIndex)...]
+            let waitedMs = after.reduce(0) { sum, action in
+                if case .wait(let ms) = action { return sum + max(0, ms) }
+                return sum
+            }
+            if waitedMs >= explicitWaitSkipFrameWaitMs {
+                return FrameWaitPlan(shouldWait: false, settle: 0, timeout: 0)
+            }
         }
         let slow: Set<String> = ["drag_path", "confirm", "focus", "ax_show_menu", "ax_raise_window"]
         let hasSlow = uiActions.contains { slow.contains($0.name) }
@@ -228,6 +302,12 @@ public enum TaskLoopPolicy {
             return FrameWaitPlan(shouldWait: true, settle: 0.18, timeout: unlimited ? 2.0 : 1.2)
         }
         return FrameWaitPlan(shouldWait: true, settle: 0.12, timeout: unlimited ? 1.5 : 0.8)
+    }
+
+    /// 因“动作后显式 wait>=500ms”而跳过等帧时，下一轮必须要求流序号严格更新，避免低 fps 下复用动作前旧帧。
+    public static func requiresNewerFrameAfterSkipFrameWait(for actions: [Action]) -> Bool {
+        guard hasInterfaceAction(actions) else { return false }
+        return !frameWaitPlan(for: actions).shouldWait
     }
 
     /// 不等待界面变化时，下一轮取帧要求更新的画面，避免复用旧帧；stream 不可用时仍会回退单帧抓屏。

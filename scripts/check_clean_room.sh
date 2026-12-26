@@ -5,6 +5,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# 本地 agent 任务输入/报告目录（.agent-tasks/ 已列入 .gitignore）不属于公开产品文件，
+# 其中可能引用本机绝对路径；排除它避免误报，但不放宽任何公开文件匹配规则。
 PATTERN='0x100e|内部 REA|1002552|Ghidra|/Users/[A-Za-z0-9._-]+|26\.1214'
 MATCHES=$(grep -RInE "$PATTERN" . \
   --exclude-dir=.git \
@@ -15,6 +17,7 @@ MATCHES=$(grep -RInE "$PATTERN" . \
   --exclude-dir=TestResults \
   --exclude-dir=DerivedData \
   --exclude-dir=项目认知 \
+  --exclude-dir=.agent-tasks \
   --exclude='check_clean_room.sh' 2>/dev/null || true)
 
 if [ -n "$MATCHES" ]; then

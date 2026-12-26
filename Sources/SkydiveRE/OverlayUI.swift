@@ -4,15 +4,52 @@ import AVFoundation
 import SkydiveRECore
 import QuartzCore
 
-/// 速度档位胶囊（自绘 gauge + 名称），点击循环切换。
+/// 把模型流事件转换成 OverlayUI 的审计/状态更新；独立成可测试 bridge，避免首轮事件被 early return 吞掉。
+struct ModelRequestEventUIUpdate: Equatable {
+    let rawStatus: String?
+    let hint: String?
+    let auditMessage: String?
+    let nextModel: String?
+}
+
+enum ModelRequestEventUIBridge {
+    static func apply(_ event: ModelRequestEvent, model: String, step: Int) -> ModelRequestEventUIUpdate {
+        var auditMessage: String?
+        var nextModel: String?
+        var effectiveModel = model
+        switch event {
+        case .attemptStarted(let attempt, let maxAttempts):
+            if attempt > 1 {
+                auditMessage = "第\(step)轮模型流式请求：第 \(attempt)/\(maxAttempts) 次尝试"
+            }
+        case .retrying(let attempt, let maxAttempts, let reason, let delayMs):
+            auditMessage = "第\(step)轮模型请求失败（第 \(attempt)/\(maxAttempts) 次）：\(reason)；\(delayMs)ms 后重试"
+        case .fallbackStarted(let fromModel, let toModel):
+            nextModel = toModel
+            effectiveModel = toModel
+            auditMessage = "第\(step)轮主模型 \(fromModel) 多次未返回有效正文，自动切换兜底模型 \(toModel)"
+        case .streamConnected, .reasoningProgress, .contentStarted:
+            break
+        }
+        return ModelRequestEventUIUpdate(
+            rawStatus: ModelRequestStatusPresentation.rawStatus(for: event),
+            hint: ModelRequestStatusPresentation.hint(for: event, model: effectiveModel, step: step),
+            auditMessage: auditMessage,
+            nextModel: nextModel
+        )
+    }
+}
+
+/// 速度档位胶囊（自绘 gauge + 名称），点击固定为无上限（不再降级为有限轮数）。
 final class SpeedPillControl: NSControl {
     private let gauge = SpeedGaugeView()
     private let label = NSTextField(labelWithString: "")
-    var speed: ModelSpeed = .high {
+    var speed: ModelSpeed = .unlimited {
         didSet {
             gauge.level = speed.gaugeLevel
             label.stringValue = speed.displayName
-            toolTip = "模型速度：\(speed.displayName)"
+            toolTip = speed.composerHint
+            setAccessibilityLabel(speed.composerHint)
         }
     }
 
@@ -230,8 +267,8 @@ final class ReasoningPillControl: NSControl {
 
     private func updatePresentation() {
         label.stringValue = "推理·\(reasoning.chineseShortName)"
-        toolTip = "推理档位：\(reasoning.chineseDisplayName)。点击切换；默认不发送额外参数。"
-        setAccessibilityLabel("推理档位：\(reasoning.chineseDisplayName)")
+        toolTip = reasoning.pillTooltip
+        setAccessibilityLabel("推理档位：\(reasoning.chineseShortName)，\(reasoning.requestBehaviorDescription)")
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -399,7 +436,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             },
             onNewTask: { [weak self] in self?.newTaskFromUI() },
             onOpenVoice: { [weak self] in self?.toggleVoice() },
-            onStopTask: { [weak self] in self?.stopCurrentTask() },
+            onStopTask: { [weak self] in self?.stopCurrentTask(source: .button) },
             onResumeTask: { [weak self] taskID in self?.resumeTaskFromHistory(taskID: taskID) },
             currentTaskIDProvider: { [weak self] in
                 guard let self else { return nil }
@@ -521,7 +558,9 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         }
         physicalInputMonitor.stop()
         stopController.removeMonitors()
-        stopController.requestStop()
+        if stopController.requestStop(source: .appQuit) {
+            appendStopAudit("停止请求 source=\(StopController.StopSource.appQuit.rawValue)")
+        }
         pauseController.requestStop()
         recorder.stopNow()
         if let monitor = confirmEscapeMonitor {
@@ -635,7 +674,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         case .toggleVoice: toggleVoice()
         case .pauseTask: pauseTask()
         case .resumeTask: resumeTask()
-        case .stopTask: stopCurrentTask()
+        case .stopTask: stopCurrentTask(source: .menu)
         case .toggleRecording: toggleRecordingAction()
         case .toggleInkCapture: toggleInkCaptureAction()
         case .openHistory: auxiliaries.showHistory()
@@ -646,7 +685,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         case .openFeedback: auxiliaries.showFeedback()
         case .openDiagnostics: auxiliaries.showDiagnostics()
         case .quit:
-            stopCurrentTask()
+            stopCurrentTask(source: .appQuit)
             NSApp.terminate(nil)
         }
     }
@@ -1338,7 +1377,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
 
     @objc private func primaryStopClicked() {
         if running {
-            stopCurrentTask()
+            stopCurrentTask(source: .button)
             return
         }
         if let controller = voiceController, voiceBusy || voiceIsListening {
@@ -1596,7 +1635,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
 
     private func hidePanel() {
         if running && !settings.keepSessionsActiveWhenHidden {
-            stopCurrentTask()
+            stopCurrentTask(source: .hidePanel)
         }
         if !running {
             flushDraftNow()
@@ -1695,7 +1734,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         }
         if settings.stopShortcutEnabled {
             if stopHotKey == nil {
-                stopHotKey = GlobalHotKey(keyCode: stop.keyCode, modifiers: stop.modifiers) { [weak self] in self?.stopCurrentTask() }
+                stopHotKey = GlobalHotKey(keyCode: stop.keyCode, modifiers: stop.modifiers) { [weak self] in self?.stopCurrentTask(source: .hotkey) }
             }
         } else {
             stopHotKey?.unregister()
@@ -1719,7 +1758,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 self.pauseTask()
                 self.physicalInputAutoPaused = true
                 self.setStatus("Paused", color: .systemOrange, hint: "被用户输入阻止或打断。")
-                self.workspace.appendAudit(kind: "input", message: "物理\(kind)输入，自动暂停任务")
+                self.workspace.appendAudit(kind: "input", message: "物理\(kind)输入（旧版兼容自动暂停）")
             }
         }
         physicalInputMonitor.onStateChange = { [weak self] message in
@@ -1810,7 +1849,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     private func enqueuePrompt(_ rawPrompt: String, dryRun: Bool, title: String? = nil) -> QueuedTask? {
         let prompt = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return nil }
-        let maxSteps = dryRun ? 1 : max(1, settings.modelSpeed.defaultMaxSteps)
+        let maxSteps = dryRun ? 1 : TaskStepBudget.unlimited
         let canvasSnapshot = currentCanvasSnapshot()
         queueLock.lock()
         let item = taskQueue.enqueue(
@@ -2096,7 +2135,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             workspace.appendAudit(kind: "queue", message: line)
             localStore?.saveAudit(kind: "queue", message: line)
             // 停止当前任务循环；收尾主线程再启动目标任务，保证不会两个任务同时抢键鼠。
-            stopController.requestStop()
+            requestTaskStop(source: .queueSwitch)
         } else {
             line = "激活队列任务「\(activated.title)」（安全单执行）"
             workspace.appendAudit(kind: "queue", message: line)
@@ -2131,7 +2170,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             : "关闭队列任务「\(target.title)」：状态 -> \(dismissed.status.rawValue)"
         workspace.appendAudit(kind: "queue", message: line)
         localStore?.saveAudit(kind: "queue", message: line)
-        if isCurrentRun { stopController.requestStop() }
+        if isCurrentRun { requestTaskStop(source: .queueDismiss) }
         refreshQueueUI()
         return TaskQueueActionResult(ok: true, message: line, task: dismissed)
     }
@@ -2356,12 +2395,13 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
 
     @objc private func cycleSpeed() {
         let next = settings.modelSpeed.next
-        settingsStore.update { $0.modelSpeed = next }
-        settings = settingsStore.settings
-        speedControl.speed = next
-        workspace.appendAudit(kind: "settings", message: "模型速度 -> \(next.displayName)")
-        statusHint.stringValue = "模型速度：\(next.displayName)（\(next.limitSummary)）"
-        statusHint.toolTip = statusHint.stringValue
+        let saved = settingsStore.update { $0.modelSpeed = next }
+        settings = saved
+        speedControl.speed = saved.modelSpeed
+        workspace.appendAudit(kind: "settings", message: "模型速度 -> \(saved.modelSpeed.displayName)")
+        let hint = saved.modelSpeed.composerHint
+        statusHint.stringValue = hint
+        statusHint.toolTip = hint
     }
 
     @objc private func cycleReasoning() {
@@ -2370,9 +2410,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         settings = settingsStore.settings
         reasoningControl.reasoning = next
         workspace.appendAudit(kind: "settings", message: "推理档位 -> \(next.chineseShortName)")
-        let hint = next == .default
-            ? "推理档位：默认（不发送 reasoning_effort）"
-            : "推理档位：\(next.chineseDisplayName)（请求附带 reasoning_effort=\(next.rawValue)）"
+        let hint = next.switchStatusHint
         statusHint.stringValue = hint
         statusHint.toolTip = hint
         enforceComposerSize()
@@ -2384,7 +2422,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     @objc private func sendClicked() {
         let trimmed = ComposerInputRules.trimmed(composerText)
         if running && (trimmed.isEmpty || !settings.typeToSkydiveWhileRunning) {
-            stopCurrentTask()
+            stopCurrentTask(source: .sendButton)
             return
         }
         startTaskFromUI()
@@ -2430,7 +2468,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     }
 
     @objc private func stopClicked() {
-        stopCurrentTask()
+        stopCurrentTask(source: .button)
     }
 
     func textDidChange(_ notification: Notification) {
@@ -2763,12 +2801,31 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
 
     // MARK: - 任务执行
 
-    private func stopCurrentTask() {
+    /// 停止审计只记录来源枚举名（脱敏，不含快捷键/配置/任务文本）。
+    private func appendStopAudit(_ line: String) {
+        workspace.appendAudit(kind: "stop", message: line)
+        localStore?.saveAudit(kind: "stop", message: line)
+    }
+
+    /// 请求停止并记录首次来源；返回 true 表示本次调用新触发停止。
+    @discardableResult
+    private func requestTaskStop(source: StopController.StopSource) -> Bool {
+        let isNew = stopController.requestStop(source: source)
+        if isNew {
+            appendStopAudit("停止请求 source=\(source.rawValue)")
+        }
+        return isNew
+    }
+
+    private func stopCurrentTask(source: StopController.StopSource) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.cancelWaitingUserAutoResume()
             self.speechOutput.stop(reason: "task_stop")
-            self.stopController.requestStop()
+            let isNew = self.stopController.requestStop(source: source)
+            if isNew && self.running {
+                self.appendStopAudit("停止请求 source=\(source.rawValue)")
+            }
             self.pauseController.requestStop()
             self.finishConfirmation(.cancel("用户停止"))
             if self.running {
@@ -2912,16 +2969,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             displayUUID: snapshot.displayUUID,
             showsCursor: snapshot.compositeVideoCursor
         )
-        // 保留原有各速度档位的轮数预算；仅 Unlimited 档不设上限，直到任务完成。
-        let defaultMaxSteps = effectiveDryRun ? 1 : max(1, snapshot.modelSpeed.defaultMaxSteps)
-        let maxSteps: Int
-        if effectiveDryRun {
-            maxSteps = 1
-        } else if snapshot.modelSpeed == .unlimited {
-            maxSteps = TaskStepBudget.unlimited
-        } else {
-            maxSteps = max(1, resumed?.totalSteps ?? defaultMaxSteps)
-        }
+        // 默认不设轮数上限，直到任务完成、模型停止或用户停止；dry-run 固定 1 轮。
+        let maxSteps: Int = effectiveDryRun ? 1 : TaskStepBudget.unlimited
         let startStep = max(1, resumed?.nextStartStep ?? 1)
         let existingTask: TaskRecord? = resumed?.taskID.flatMap { workspace.task(id: $0) }
         let record: TaskRecord
@@ -3068,6 +3117,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             var roundTaskPrompt = prompt
             var lastFrameFingerprint: FrameFingerprint?
             var previousRoundActions: [Action] = []
+            var minSequenceForNextFrame: UInt64?
+            var actionFailureRecovery = StreamActionFailureRecovery()
             var taskStatus = "completed"
             var streamFramesUsed = 0
             var fallbackFramesUsed = 0
@@ -3122,6 +3173,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     }
                     self.setStatus("Ready", color: UITheme.accentBlue, spinning: true, hint: TaskStepBudget.progressText(step: step, maxSteps: maxSteps))
                     let reusedFrame = pendingFrame != nil
+                    let roundPrepStart = Date()
                     let frameAcquireStart = Date()
                     let acquired: AcquiredFrame
                     if let pending = pendingFrame {
@@ -3129,8 +3181,13 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         pendingFrame = nil
                     } else {
                         let acquisition = TaskLoopPolicy.frameAcquisitionPlan(for: previousRoundActions, config: captureConfig)
-                        acquired = try await frameSampler.acquireInitialFrame(maxAge: acquisition.maxAge, timeout: acquisition.timeout)
+                        acquired = try await frameSampler.acquireInitialFrame(
+                            maxAge: acquisition.maxAge,
+                            timeout: acquisition.timeout,
+                            minSequence: minSequenceForNextFrame
+                        )
                     }
+                    minSequenceForNextFrame = nil
                     let roundFrameCaptureMs = reusedFrame ? nil : LocalTelemetrySample.ms(since: frameAcquireStart)
                     let frame = acquired.image
                     lastFrameFingerprint = frame.fingerprint
@@ -3198,7 +3255,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     }
                     let screenshotDescription = "第\(step)轮截图：displayID=\(frame.displayID)，像素=\(frame.pixelWidth)x\(frame.pixelHeight)，来源=\(acquired.source.rawValue)，帧序号=\(acquired.sequence)，变化=\(acquired.changed)，光标=\(frame.cursorLocation.map { "(\(Int($0.x)),\(Int($0.y)))" } ?? "-")"
                     let roundObservationText = "第\(step)轮观察：任务=\(effectivePrompt)；截图=\(screenshotDescription)；\(displayContext.promptText)" + (axPayload?.text.isEmpty == false ? "；已注入 AX 界面数据" : "") + (notesPayload?.text.isEmpty == false ? "；已注入笔记数据" : "")
-                    self.setStatus("Waiting", color: UITheme.accentBlue, spinning: true, hint: "\(config.model) · 第\(step)轮 · 等待模型响应…")
+                    self.setStatus("Waiting", color: UITheme.accentBlue, spinning: true, hint: "\(config.model) · 第\(step)轮 · 准备请求模型…")
                     let mapper = CoordinateMapper(
                         imageWidth: Double(frame.pixelWidth),
                         imageHeight: Double(frame.pixelHeight),
@@ -3215,9 +3272,10 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         ),
                         modelReviewer: safetyModelReviewer
                     )
+                    let safetyGate = SafetyGate()
                     let executor = InputExecutor(
                         dryRun: effectiveDryRun,
-                        safetyGate: SafetyGate(),
+                        safetyGate: safetyGate,
                         mapper: mapper,
                         confirmationProvider: self,
                         confirmationTimeout: snapshot.confirmationTimeoutSeconds,
@@ -3304,6 +3362,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     var modelTelemetryEmitted = false
                     var roundActionDurationMs = 0.0
                     var roundModelRoundTripMs: Double?
+                    var roundContinuationNote: String?
 
                     func applyPreviewUpdate(_ update: OfficialCommandUpdate) {
                         if let change = officialPreviewTracker.apply(update) {
@@ -3339,7 +3398,28 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         if let message { finalMessage = message }
                     }
 
+                    func appendContinuationNote(_ note: String) {
+                        let cleaned = note.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !cleaned.isEmpty else { return }
+                        if let existing = roundContinuationNote, !existing.isEmpty {
+                            roundContinuationNote = existing + "\n" + cleaned
+                        } else {
+                            roundContinuationNote = cleaned
+                        }
+                    }
+
+                    func recordRecoverableFailureFeedback(_ feedback: String, action: Action? = nil) {
+                        roundActionResults.append(feedback)
+                        let safeNote = action.map { "动作 \($0.name) 失败，已反馈纠错" } ?? "命令解析失败，已反馈纠错"
+                        roundSafeOutcomeSummaries.append(safeNote)
+                        history.append(feedback)
+                        appendContinuationNote(feedback)
+                        self.workspace.appendAudit(kind: "execution", message: feedback)
+                    }
+
                     func executeStreamedAction(_ action: Action, rawLine: String) -> Bool {
+                        // 超时/用户停止已经发出：忽略缓冲队列里剩余的模型动作，避免继续执行。
+                        if streamAbortReason != nil { return true }
                         if token != self.runToken {
                             recordStreamAbort("userStop", stopReason: "已取消", status: TaskCheckpoint.statusStopped)
                             return true
@@ -3375,7 +3455,9 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                                     : "界面动作后的 done 仅作为进度提示（未确认完成）")
                                 history.append(line)
                                 self.workspace.appendAudit(kind: "model", message: line)
-                                return false
+                                // done 只作为进度提示：本轮不再执行 done，直接结束流式消费，下一轮抓新截图确认。
+                                streamAbortReason = "deferredDone"
+                                return true
                             case .waitForUser(let reason):
                                 let waitMessage = TaskLoopPolicy.waitForUserDisplayMessage(for: reason)
                                 roundVisibleAnswer = waitMessage
@@ -3395,6 +3477,17 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                             }
                         }
                         let index = executedActionCount
+                        if safetyGate.wouldExceedActionLimit(action, index: index) {
+                            // 安全软截断：达到单轮动作上限后不再执行本轮剩余命令，也不把任务判成阻断/失败；
+                            // 已执行动作保留，程序结束本轮抓新截图，下一轮由模型基于实际画面继续。
+                            let line = "第\(step)轮动作过多（超过极端防失控软上限 \(safetyGate.maxActionsPerStep)）：剩余动作留到下一轮继续，不影响任务"
+                            roundActionResults.append(line)
+                            roundSafeOutcomeSummaries.append("本轮动作较多，剩余动作留到下一轮继续")
+                            history.append(line)
+                            self.workspace.appendAudit(kind: "execution", message: line)
+                            streamAbortReason = "actionLimit"
+                            return true
+                        }
                         executedActionCount += 1
                         self.setStatus("Execution", color: UITheme.accentBlue, spinning: true, hint: "\(index + 1) · \(action.summary)")
                         let actionStart = Date()
@@ -3447,9 +3540,26 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                             recordStreamAbort("blocked", stopReason: "安全阻断", status: TaskCheckpoint.statusBlocked, message: "被安全策略阻断：\(reason)")
                             return true
                         case .failed(let reason):
-                            recordStreamAbort("failed", stopReason: "动作失败", status: TaskCheckpoint.statusFailed, message: "动作失败：\(reason)")
-                            return true
+                            switch actionFailureRecovery.record(outcome.outcome, action: action, step: step) {
+                            case .recoverable(let feedback, _):
+                                recordRecoverableFailureFeedback(feedback, action: action)
+                                return false
+                            case .exhausted(let feedback, _):
+                                recordRecoverableFailureFeedback(feedback, action: action)
+                                recordStreamAbort("failed", stopReason: "动作失败", status: TaskCheckpoint.statusFailed, message: "动作失败：\(reason)")
+                                return true
+                            case .blocked(let blockReason):
+                                recordStreamAbort("blocked", stopReason: "安全阻断", status: TaskCheckpoint.statusBlocked, message: "被安全策略阻断：\(blockReason)")
+                                return true
+                            case .stopped(let stopReason):
+                                finalMessage = ""
+                                recordStreamAbort("modelStop", stopReason: "模型安全停止", status: TaskCheckpoint.statusStopped, message: stopReason)
+                                return true
+                            case .succeeded:
+                                return false
+                            }
                         default:
+                            _ = actionFailureRecovery.record(outcome.outcome, action: action, step: step)
                             return false
                         }
                     }
@@ -3494,7 +3604,26 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                                 self.workspace.appendAudit(kind: "model", message: line)
                             case .parseError(let message):
                                 streamParseError = message
-                                recordStreamAbort("parseError", stopReason: "模型输出解析失败", status: TaskCheckpoint.statusFailed, message: "模型输出解析失败：\(message)")
+                                if let proseHint = TaskFailurePresentation.proseWithoutDonePauseMessage(for: message) {
+                                    // 模型只给了纯文字没有显式 done：不把原文放入气泡，也不让任务停在“响应中”；暂停并给出明确重试提示。
+                                    recordStreamAbort("parseError", stopReason: "模型未按 done 协议回复", status: TaskCheckpoint.statusPaused, message: proseHint)
+                                } else {
+                                    switch actionFailureRecovery.recordParseError(message: message, step: step) {
+                                    case .recoverable(let feedback, _):
+                                        recordRecoverableFailureFeedback(feedback)
+                                        // 解析错误会终止本回复剩余行，但不终止任务；结束本轮并让下一轮携带纠错反馈继续。
+                                        streamAbortReason = "recoverableParseError"
+                                    case .exhausted(let feedback, _):
+                                        recordRecoverableFailureFeedback(feedback)
+                                        recordStreamAbort("parseError", stopReason: "模型输出解析失败", status: TaskCheckpoint.statusFailed, message: "模型输出解析失败：\(message)")
+                                    case .blocked(let reason):
+                                        recordStreamAbort("blocked", stopReason: "安全阻断", status: TaskCheckpoint.statusBlocked, message: "被安全策略阻断：\(reason)")
+                                    case .stopped(let reason):
+                                        recordStreamAbort("modelStop", stopReason: "模型安全停止", status: TaskCheckpoint.statusStopped, message: reason)
+                                    case .succeeded:
+                                        break
+                                    }
+                                }
                             case .update:
                                 break
                             }
@@ -3503,11 +3632,23 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
 
                     /// 所有终止路径（用户停止/任务切换/取消/解析失败/截断/正常结束）统一收尾适配器，
                     /// 取消未 ready 预览并处理 cancelled 事件，清理界面临时预览；确保只执行一次。
-                    func finalizeAdapter(truncated: Bool = false) {
+                    func finalizeAdapter(truncated: Bool = false, forceCancel: Bool = false) {
                         guard !adapterFinalized else { return }
                         adapterFinalized = true
                         let tail: [OfficialAdapterEvent]
-                        if truncated {
+                        if forceCancel {
+                            // 错误/取消/超时路径：丢弃尚未成行的半截命令与未消费事件，避免超时后仍执行尾部动作。
+                            tail = officialAdapter.cancel()
+                        } else if truncated {
+                            if executedActionCount > 0 {
+                                // 已经执行的批量动作保留；达到 max_tokens/过滤上限时只丢弃不完整尾部并继续下一轮新截图，不把整个任务判失败。
+                                let line = "第\(step)轮模型输出达到长度/过滤上限被截断：已执行 \(executedActionCount) 个动作，停止执行不完整尾部并抓取新截图继续"
+                                roundActionResults.append(line)
+                                roundSafeOutcomeSummaries.append("模型输出被截断，已执行动作保留，下一轮抓新截图继续")
+                                history.append(line)
+                                self.workspace.appendAudit(kind: "model", message: line)
+                                streamAbortReason = "truncated"
+                            }
                             tail = officialAdapter.finish(truncated: true)
                         } else if streamAbortReason == nil {
                             tail = officialAdapter.finish(truncated: false)
@@ -3534,6 +3675,11 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     self.workspace.appendAudit(
                         kind: "model",
                         message: "第\(step)轮逐帧上下文：date=\(frameContext.date) time=\(frameContext.time) monotonic=\(frameContext.monotonicTime.map { String(format: "%.3f", $0) } ?? "absent") frame=\(frameContext.frameTime.map { String(format: "%.3f", $0) } ?? "absent") rtt=\(frameContext.roundTripTimeMs.map { String(format: "%.3fms", $0) } ?? "absent") local_telemetry=\(frameContext.localTelemetry?.summaryLine ?? "absent") held=[\(frameContext.heldModifiers.joined(separator: ","))] confirmed=\(frameContext.confirmedCommands.count)"
+                    )
+                    let prepMs = LocalTelemetrySample.ms(since: roundPrepStart) ?? 0
+                    self.workspace.appendAudit(
+                        kind: "model",
+                        message: "第\(step)轮请求准备耗时：\(String(format: "%.1f", prepMs))ms（抓屏/上下文/请求体，不含模型调用）"
                     )
                     let modelRoundTripStart = Date()
                     var activeModel = config.model
@@ -3562,7 +3708,11 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                                 modelReplyContent += delta
                                 if !didReceiveModelDelta {
                                     didReceiveModelDelta = true
-                                    self.setStatus("Generating", color: UITheme.accentBlue, spinning: true, hint: "\(config.model) · 第\(step)轮 · 生成中…")
+                                    self.setStatus("Generating", color: UITheme.accentBlue, spinning: true, hint: ModelRequestStatusPresentation.hint(
+                                        for: .contentStarted(attempt: 1, maxAttempts: max(1, config.maxRetries + 1)),
+                                        model: activeModel,
+                                        step: step
+                                    ))
                                 }
                                 if stopRound || streamAbortReason != nil { return }
                                 let events = officialAdapter.consume(delta)
@@ -3573,19 +3723,15 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                             },
                             onEvent: { [weak self] event in
                                 guard let self else { return }
-                                switch event {
-                                case .attemptStarted(let attempt, let maxAttempts):
-                                    guard attempt > 1 else { return }
-                                    self.workspace.appendAudit(kind: "model", message: "第\(step)轮模型流式请求：第 \(attempt)/\(maxAttempts) 次尝试")
-                                    self.setStatus("Waiting", color: UITheme.accentBlue, spinning: true, hint: "\(activeModel) · 第\(step)轮 · 第 \(attempt)/\(maxAttempts) 次请求")
-                                case .retrying(let attempt, let maxAttempts, let reason, let delayMs):
-                                    let delayText = String(format: "%.1f", Double(delayMs) / 1000.0)
-                                    self.workspace.appendAudit(kind: "model", message: "第\(step)轮模型请求失败（第 \(attempt)/\(maxAttempts) 次）：\(reason)；\(delayMs)ms 后重试")
-                                    self.setStatus("Waiting", color: UITheme.accentBlue, spinning: true, hint: "\(activeModel) · 第\(step)轮 · \(delayText)s 后重试（第 \(attempt + 1)/\(maxAttempts) 次）：\(reason)")
-                                case .fallbackStarted(let fromModel, let toModel):
-                                    activeModel = toModel
-                                    self.workspace.appendAudit(kind: "model", message: "第\(step)轮主模型 \(fromModel) 多次未返回有效正文，自动切换兜底模型 \(toModel)")
-                                    self.setStatus("Waiting", color: UITheme.accentBlue, spinning: true, hint: "\(activeModel) · 第\(step)轮 · 主模型未返回正文，已切换兜底模型…")
+                                let update = ModelRequestEventUIBridge.apply(event, model: activeModel, step: step)
+                                if let nextModel = update.nextModel {
+                                    activeModel = nextModel
+                                }
+                                if let auditMessage = update.auditMessage {
+                                    self.workspace.appendAudit(kind: "model", message: auditMessage)
+                                }
+                                if let rawStatus = update.rawStatus, let hint = update.hint {
+                                    self.setStatus(rawStatus, color: UITheme.accentBlue, spinning: true, hint: hint)
                                 }
                             }
                         )
@@ -3594,18 +3740,34 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         modelElapsedSeconds = streamReply.elapsed
                         modelFinishReason = streamReply.finishReason
                         reasoningCharacters = streamReply.reasoningCharacters
+                        let firstResponseText = streamReply.timeToResponse.map { String(format: "%.2f", $0) + "s" } ?? "-"
+                        let firstOutputText = streamReply.timeToFirstOutput.map { String(format: "%.2f", $0) + "s" } ?? "-"
+                        let firstContentText = streamReply.timeToFirstContent.map { String(format: "%.2f", $0) + "s" } ?? "-"
                         self.workspace.appendAudit(
                             kind: "model",
-                            message: "第\(step)轮流式结束：耗时 \(String(format: "%.2f", streamReply.elapsed))s finish=\(streamReply.finishReason ?? "-") reasoning_chars=\(streamReply.reasoningCharacters) content_chars=\(streamReply.content.count) actions=\(executedActionCount)"
+                            message: "第\(step)轮流式结束：耗时 \(String(format: "%.2f", streamReply.elapsed))s finish=\(streamReply.finishReason ?? "-") reasoning_chars=\(streamReply.reasoningCharacters) content_chars=\(streamReply.content.count) actions=\(executedActionCount) 首包=\(firstResponseText) 首字=\(firstOutputText) 首内容=\(firstContentText)"
                         )
                         let finish = streamReply.finishReason?.lowercased()
                         let truncated = streamAbortReason == nil && (finish == "length" || finish == "content_filter")
                         finalizeAdapter(truncated: truncated)
                     } catch {
-                        finalizeAdapter(truncated: false)
+                        finalizeAdapter(forceCancel: true)
                         if let abort = streamAbortReason, abort != "userStop" {
-                            // done/blocked/failed/parseError 是我们主动中止剩余流，属于本轮正常收尾。
+                            // done/blocked/failed/parseError/actionLimit/truncated/deferredDone 是我们主动中止剩余流，属于本轮正常收尾。
+                            roundModelRoundTripMs = LocalTelemetrySample.ms(since: modelRoundTripStart)
+                            modelElapsedSeconds = Date().timeIntervalSince(modelRoundTripStart)
                             self.workspace.appendAudit(kind: "model", message: "第\(step)轮流式提前中止（\(abort)），已执行动作不重放")
+                        } else if let modelError = error as? ModelError, case .streamTimeout(let detail) = modelError, executedActionCount > 0 {
+                            // 流式读取空闲/总时长超时且已有动作执行：保留已执行动作，结束本轮抓新截图继续，避免任务卡死或失败。
+                            roundModelRoundTripMs = LocalTelemetrySample.ms(since: modelRoundTripStart)
+                            modelElapsedSeconds = Date().timeIntervalSince(modelRoundTripStart)
+                            let line = "第\(step)轮流式响应超时（\(detail)，已执行 \(executedActionCount) 个动作）：结束本轮并抓取新截图继续"
+                            roundActionResults.append(line)
+                            roundSafeOutcomeSummaries.append("模型流式响应超时，已执行动作保留，下一轮抓新截图继续")
+                            history.append(line)
+                            self.workspace.appendAudit(kind: "model", message: line)
+                            streamAbortReason = "streamTimeout"
+                            appendContinuationNote("上一轮模型流式响应超过时长上限被中止（已执行 \(executedActionCount) 个动作），未执行的剩余命令已丢弃。下一轮请先核对最新截图，只输出当前截图能确定的少量必要动作（通常 1~3 条），需要观察变化时及时停止输出、等待下一轮新截图，不要一次输出几十上百条重复动作或长串等待。")
                         } else if token != self.runToken || self.stopController.shouldStop || streamAbortReason == "userStop" {
                             stopRound = true
                             roundReason = "用户停止"
@@ -3642,9 +3804,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         executedActionNames: executedActions.map(\.name)
                     )
                     self.recordLocalTelemetry(localSample)
-                    if let parseError = streamParseError, streamAbortReason == nil {
-                        recordStreamAbort("parseError", stopReason: "模型输出解析失败", status: TaskCheckpoint.statusFailed, message: "模型输出解析失败：\(parseError)")
-                    }
+                    // 可恢复解析错误已在 handleStreamEvents 转为反馈；这里不再把单次解析错误升级为整个任务失败。
                     conversation.appendUserObservation(roundObservationText, kind: "round_observation")
                     let roundSummary = ConversationRoundSummary(
                         actions: roundSafeActionSummaries,
@@ -3656,6 +3816,18 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         commandResult: roundSafeOutcomeSummaries.joined(separator: "；"),
                         visibleAnswer: roundVisibleAnswer
                     )
+                    if let continuationNote = roundContinuationNote {
+                        conversation.appendUserObservation(continuationNote, kind: "stream_continuation")
+                        self.recordRuntimeHistory(
+                            sessionID: historySessionID,
+                            taskID: runRecordID,
+                            checkpointID: cp.id,
+                            role: "user",
+                            kind: "stream_continuation",
+                            text: continuationNote,
+                            metadata: ["step": String(step)]
+                        )
+                    }
                     if let progress = roundDeferredProgressMessage {
                         let progressText = progress.trimmingCharacters(in: .whitespacesAndNewlines)
                         let isProgress = TaskLoopPolicy.isProgressMessage(progress, task: roundTaskPrompt)
@@ -3695,6 +3867,20 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     if reasoningCharacters > 0 {
                         self.workspace.appendAudit(kind: "model", message: "第\(step)轮模型思考字段字符数（不展示原文）：\(reasoningCharacters)")
                     }
+                    if !modelReplyContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        let diagnosticSecrets = [config.apiKey].compactMap { $0 }.filter { !$0.isEmpty }
+                        let sanitizedCommandLog = cp.appendRawCommandLog(
+                            step: step,
+                            rawContent: modelReplyContent,
+                            secrets: diagnosticSecrets
+                        )
+                        if !sanitizedCommandLog.isEmpty {
+                            self.workspace.appendAudit(
+                                kind: "model",
+                                message: "第\(step)轮原始命令（本地诊断，脱敏截断，最多 \(LocalRawCommandLog.defaultMaxChars) 字符）：\(LocalRawCommandLog.singleLine(sanitizedCommandLog))"
+                            )
+                        }
+                    }
                     cp.conversation = conversation.entries
                     stepsDone = step
                     cp.step = step
@@ -3710,7 +3896,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         endReason = roundReason ?? "对话已结束"
                         switch endReason {
                         case "模型完成": taskStatus = "completed"
-                        case "等待用户处理": taskStatus = TaskCheckpoint.statusPaused
+                        case "等待用户处理", "模型未按 done 协议回复", "模型流式响应超时，已暂停":
+                            taskStatus = TaskCheckpoint.statusPaused
                         case "安全阻断": taskStatus = "blocked"
                         case "动作失败", "模型输出解析失败": taskStatus = "failed"
                         default: taskStatus = "stopped"
@@ -3728,6 +3915,9 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         // 纯等待/只读/笔记/批注等不改变目标界面：不阻塞等画面，下一轮直接取新鲜帧。
                         self.workspace.appendAudit(kind: "capture", message: "第\(step)轮动作无需等待界面变化，跳过帧等待直接进入下一轮")
                         pendingFrame = nil
+                        if TaskLoopPolicy.requiresNewerFrameAfterSkipFrameWait(for: executedActions) {
+                            minSequenceForNextFrame = acquired.sequence
+                        }
                         self.setStatus("Execution", color: UITheme.accentBlue, spinning: true, hint: "准备下一轮…")
                         continue
                     }
@@ -3758,27 +3948,18 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         pendingFrame = next
                     case .unchanged(let latest):
                         consecutiveUnchangedRounds += 1
-                        let required = TaskLoopPolicy.unchangedRoundsBeforePause(maxSteps: maxSteps)
                         let progressWaitActive = roundDeferredProgressMessage.map {
                             TaskLoopPolicy.isProgressMessage($0, task: roundTaskPrompt)
                         } ?? false
                         let detail = latest.map { "source=\($0.source.rawValue) seq=\($0.sequence) diff=\(String(format: "%.2f", $0.changeDifference))" } ?? "none"
-                        if TaskLoopPolicy.shouldPauseAfterUnchanged(consecutiveUnchangedRounds: consecutiveUnchangedRounds, maxSteps: maxSteps, progressWaitActive: progressWaitActive) {
-                            self.workspace.appendAudit(kind: "capture", message: "第\(step)轮后连续 \(consecutiveUnchangedRounds)/\(required) 轮画面无变化（\(detail)），暂停任务保护")
-                            pendingFrame = nil
-                            endReason = "画面无变化"
-                            taskStatus = TaskCheckpoint.statusPaused
-                        } else {
-                            let reason = progressWaitActive ? "加载/等待进度中，画面暂未变化" : "画面暂时无变化"
-                            self.workspace.appendAudit(kind: "capture", message: "第\(step)轮后\(reason)（\(detail)；连续 \(consecutiveUnchangedRounds)/\(required) 轮），保留最新帧并继续下一轮")
-                            if progressWaitActive { consecutiveUnchangedRounds = 0 }
-                            pendingFrame = latest
-                            continue
-                        }
+                        let reason = progressWaitActive ? "加载/等待进度中，画面暂未变化" : "画面暂时无变化"
+                        self.workspace.appendAudit(kind: "capture", message: "第\(step)轮后\(reason)（\(detail)；连续 \(consecutiveUnchangedRounds) 轮），保留最新帧并继续下一轮")
+                        pendingFrame = latest
+                        continue
                     case .failed(let reason):
-                        self.workspace.appendAudit(kind: "capture", message: "第\(step)轮后等待新帧失败：\(reason)")
-                        endReason = "画面无变化"
-                        taskStatus = TaskCheckpoint.statusPaused
+                        self.workspace.appendAudit(kind: "capture", message: "第\(step)轮后等待新帧失败：\(reason)，下一轮重新抓取画面继续")
+                        pendingFrame = nil
+                        continue
                     case .interrupted:
                         continue
                     }
@@ -3820,6 +4001,10 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 self.recorder.stopAfterTask(trailingSeconds: snapshot.recordingTrailingSeconds)
             } else {
                 self.recorder.stopNow()
+            }
+            let finalStopSource = self.stopController.stopSource
+            if taskStatus == TaskCheckpoint.statusStopped, endReason == "用户停止" {
+                self.appendStopAudit("任务停止 source=\(finalStopSource?.rawValue ?? "unknown")")
             }
             self.workspace.updateTask(id: runRecordID) { task in
                 task.status = taskStatus
@@ -3864,6 +4049,10 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 finalCheckpoint = cp
             }
             let finalCheckpointID = finalCheckpoint?.id ?? cp.id
+            var taskEndMetadata = ["status": taskStatus, "step": String(stepsDone)]
+            if let finalStopSource {
+                taskEndMetadata["stop_source"] = finalStopSource.rawValue
+            }
             self.recordRuntimeHistory(
                 sessionID: historySessionID,
                 taskID: runRecordID,
@@ -3871,7 +4060,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 role: "assistant",
                 kind: "task_end",
                 text: "任务结束（\(endReason)）：" + (finalMessage.isEmpty ? "无可见回答" : self.safeHistorySummary(finalMessage, maxChars: 240)),
-                metadata: ["status": taskStatus, "step": String(stepsDone)]
+                metadata: taskEndMetadata
             )
             try? self.localStore?.bindHistorySession(sessionID: historySessionID, taskID: runRecordID, checkpointID: finalCheckpointID, status: taskStatus)
             self.persistReplyAttachmentIfNeeded(finalMessage: finalMessage, taskID: runRecordID)
@@ -3918,7 +4107,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 let recoverable = finalCheckpoint != nil
                 let waitingForUser = finalCheckpoint?.isWaitingForUser == true
                 let color: NSColor = taskStatus == "completed" ? .systemGreen : ((taskStatus == "stopped" || taskStatus == TaskCheckpoint.statusPaused || taskStatus == TaskCheckpoint.statusMaxSteps) ? .systemOrange : .systemRed)
-                var label = waitingForUser ? "等待您处理" : TaskEndPresentation.statusLabel(for: taskStatus)
+                var label = waitingForUser ? "等待您处理" : TaskEndPresentation.statusLabel(for: taskStatus, endReason: elapsedText)
                 var hint = waitingForUser
                     ? "主任务已保存断点 · \(finalMessage.isEmpty ? prompt : finalMessage) · 处理后发送「继续」或点恢复，屏幕变化也会自动继续"
                     : "\(elapsedText) · \(finalMessage.isEmpty ? prompt : finalMessage)"
@@ -3968,7 +4157,13 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 self.replyIsError = TaskEndPresentation.isErrorReply(for: taskStatus)
                 self.setStatus(label, color: color, hint: hint)
                 self.auxiliaries.refreshHistory()
-                self.workspace.appendAudit(kind: "ui", message: "任务结束状态=\(taskStatus) reason=\(elapsedText)")
+                let stopSourceSuffix: String
+                if taskStatus == TaskCheckpoint.statusStopped, let finalStopSource {
+                    stopSourceSuffix = " stop_source=\(finalStopSource.rawValue)"
+                } else {
+                    stopSourceSuffix = ""
+                }
+                self.workspace.appendAudit(kind: "ui", message: "任务结束状态=\(taskStatus) reason=\(elapsedText)\(stopSourceSuffix)")
                 if let activationID {
                     self.workspace.appendAudit(kind: "queue", message: "切换到队列任务（上一任务已保留断点）")
                     self.startQueuedTask(id: activationID)

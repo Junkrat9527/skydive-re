@@ -20,7 +20,7 @@
 | 录制 | ScreenCaptureKit / AVAssetWriter | 支持 H.264/HEVC、分片、系统音频与麦克风混音 |
 | 辅助功能 | AXUIElement / AXObserver | 需要辅助功能授权；密码/安全输入框内容不返回 |
 | 键鼠注入 | CGEvent | 受辅助功能授权约束；支持 dry-run 与 quiet period |
-| 输入监控 | CGEventTap / NSEvent 监听 | 需要输入监控授权，仅用于检测物理输入并暂停任务 |
+| 输入监控 | CGEventTap / NSEvent 监听 | 仅旧版物理输入暂停兼容/全局快捷键使用；新默认不检测物理输入来暂停任务 |
 | 麦克风 | AVAudioEngine / AVRecorder / AVCaptureSession | 需要麦克风授权；仅语音输入与可选录制使用 |
 | 系统语音识别 | Speech / SFSpeechRecognizer（SFSpeechURLRecognitionRequest） | 仅“macOS 系统语音识别”模式使用；优先 on-device；需要语音识别授权与 `NSSpeechRecognitionUsageDescription`，仅在用户开始语音时请求 |
 
@@ -38,20 +38,20 @@
 - **流式 ASR**：16k 单声道 s16le PCM，WebSocket JSON 协议（audio/end/reset；ready/partial/final/error），可配置采样率/格式/声道、超时与 VAD 参数；失败可选回退整段 HTTP。
 - **批量 ASR（OpenAI 兼容）**：WAV 文件 multipart 上传到 `{Base URL}/v1/audio/transcriptions`（字段 `file`、`model`、可选 `language`），响应包含 `text` 字段；可带可选 Bearer Key。
 - **TTS**：使用系统 `AVSpeechSynthesizer`（如启用），支持打断与防回声。
-- 设置窗口提供所有 ASR 模式与字段配置；配置保存于 `~/.config/skydive-re/settings.json`（0600，Key 不明文回显）。
+- 设置窗口极简化为模型配置（Base URL/模型名/API Key + 保存/测试连接）+ 可选语音识别模型配置；配置保存于 `~/.config/skydive-re/settings.json`（0600，Key 不明文回显）。
 
 ## 5. 安全与权限
 
 - 所有 TCC 权限均通过系统公开接口触发与检查；不修改系统设置、不伪造授权、不绕过 SIP/TCC。
-- 紧急停止、确认气泡、dry-run 与动作分级均在本地执行。
+- 紧急停止、dry-run、危险系统快捷键/受保护应用/密码框/Secure Input 保护、坐标校验与 Guardian 破坏性操作复核均在本地执行；普通动作不逐次确认，默认不因物理输入自动暂停。
 - 具体权限说明见 [PERMISSIONS.md](PERMISSIONS.md)。
 
 ## 6. 已知未实测与差异
 
 - 不同 macOS 版本的屏幕录制/辅助功能/输入监控/系统语音识别行为可能变化，需以实际系统授权与测试为准；仅验证 macOS 15.6.1 arm64。
-- 与模型服务相关的扩展字段（流式事件、推理档位、工具调用等）取决于服务实现；不支持时回退到基础兼容行为。DeepSeek 系列默认发送 `chat_template_kwargs.thinking=false` 关闭思考（可通过设置/环境变量关闭，且不与 `reasoning_effort` 同发）；主模型空正文耗尽后自动切换可选兜底端点/模型一次，主/兜底均空时任务优雅暂停而非将内部空正文错误作为失败气泡展示。
+- 与模型服务相关的扩展字段（流式事件、推理档位、工具调用等）取决于服务实现；不支持时回退到基础兼容行为。DeepSeek 系列默认档发送 `chat_template_kwargs.thinking=false` 关闭思考（可通过设置/环境变量关闭）；显式低/中/高推理档位优先发送 `reasoning_effort` 且不与 `thinking=false` 同发；主模型空正文耗尽后自动切换可选兜底端点/模型一次，主/兜底均空时任务优雅暂停而非将内部空正文错误作为失败气泡展示。
 - 真实系统语音识别、真实 ASR 服务端点与真实麦克风采集未在自动化自测中验证；自测使用假 HTTP 响应与假 Speech 转写器。
 - 本地历史/记忆同步是 clean-room 本地等价：`memoryUpdate`/`memoryUpdateChunk` 只做分块缓冲、幂等去重、修订冲突保护、事务应用与原始审计，`historyRequest` 返回本地分页；不接官方私有账号、WebRTC 或云端服务。
-- Intel 原生架构与 macOS 14.x 未实测；本次在 arm64 原生环境运行当前源码离线自测（4884 项通过 / 0 失败），x86_64 安装包与 universal 包的 x86_64 切片在本机通过 Rosetta 2 运行同一离线自测（4884 项通过 / 0 失败），未在真实 Intel 硬件验证。
+- Intel 原生架构与 macOS 14.x 未实测；本次在 arm64 原生环境运行当前源码离线自测（5112 项通过 / 0 失败），已发布 v0.5.0 的 x86_64 安装包与 universal 包的 x86_64 切片在本机通过 Rosetta 2 运行当时离线自测（4884 项通过 / 0 失败），未在真实 Intel 硬件验证。
 - 标注外观（platter 圆角材质、label 多行/换行/描边/材质、ink 压力与平滑、克制出现/回放动画）为公开 CoreGraphics/AppKit API 的本地 clean-room 近似，不复制官方 shader/字体/素材，不保证像素级等同官方。
 - 独立画布窗口的真实 GUI 交互（鼠标穿透点击底层应用、HUD 拖拽移动、右下握把缩放、关闭按钮、跨 Space/全屏覆盖、多屏负坐标摆放）未在自动化自测中实测；离线测试只验证纯坐标换算、布局规划、fake 窗口生命周期与离屏渲染像素。回复气泡与确认面板复用现有玻璃样式，未重做主界面。

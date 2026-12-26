@@ -91,7 +91,7 @@
 | 7 | `hotkey` | `computer.hotkey` | `name`（组合键名，如 `cmd+a`） | 执行（键盘） | `Action.key` |
 | 8 | `text` | `computer.text` | `text` | 执行（输入） | `Action.type` |
 | 9 | `sleep` | `computer.sleep` | 可选 `ms`；等待固定时长 | 执行（时序） | `Action.wait(ms:)` |
-| 10 | `wait` | `computer.wait` | `timestamp`（单调时钟时间戳）；等到指定帧/时刻 | 执行（时序） | 本地用注入 monotonic 时钟换算为 `Action.wait(ms:)`，`wait` 纯文本数值兼容旧格式 |
+| 10 | `wait` | `computer.wait` | `timestamp`（单调时钟时间戳，秒）；等到指定帧/时刻 | 执行（时序） | 本地用注入 monotonic 时钟换算为 `Action.wait(ms:)`；行命令 `wait timestamp=<秒>` 走绝对时刻，`wait 500ms` / `wait 0.5s` / `sleep 500ms` / `wait 500`（纯数字位置参数按毫秒兼容旧格式）及 `ms=/seconds=/duration_ms=` 走相对时长；裸 `wait` 兜底为 300ms 短等待，避免模型漏参数导致整轮失败 |
 | 11 | `stop` | `computer.stop` | 无参数；安全/强制停止当前任务 | 生命周期 | `Action.taskStopped(reason: "stop")`；执行结果为 `stopped`，任务状态为 `statusStopped`，**不视为完成、不产生回答文本** |
 | 12 | `hangup` | `computer.hangup` | 无参数；结束会话/挂断 | 生命周期 | `Action.taskStopped(reason: "hangup")`；同 `stop` 映射为非完成 `statusStopped`，不冒充官方 hangup 网络行为 |
 | 13 | `release` | `computer.release` | 无参数；释放所有保持的键/鼠标并清除保持状态 | 执行（安全） | `Action.release(nil)`（另在适配层同时跟踪 mouse held） |
@@ -212,7 +212,7 @@ begin(id, preview?/command?, beginsTyping?)       // 建立待定更新，可开
 - 本地语义：`confirm` 必须等待 `confirmationProvider`（运行时为 OverlayUI 确认面板/Touch ID 或 CLI 确认）返回允许一次才点击；取消、超时、无确认通道、任务已取消或缺少注入权限均不点击；`cancelConfirmation` 取消等待中的面板并通知 `OfficialSafetyCoordinator` 与审计。`stop`/`hangup` 是安全/强制停止，映射为非完成停止状态；只有 `finish` 或本地 `done <回答>` 走正常完成收尾。
 - 物理用户输入（指针/键盘/点击）会打断当前任务：释放所有 held 键鼠、发送 `computer.input.nack`、要求新画面/新帧后才继续；`timing.client_action_freshness` 是强制字段。【公开文档】
 - `release` 无参数清除全部保持状态，客户端本地也应在关闭/人工打断时释放所有保持键鼠。【公开文档】
-- 本地适配层实现：`OfficialSafetyCoordinator` 生成上述事件、跟踪 check 与确认门；`InputExecutor` 在安全检查门（SafetyGate）、Guardian/模型动作复核门（ActionSafetyReviewer）和交互确认门（confirmAction）的进入与结束阶段发出 `InputSafetyLifecycleEvent(started/finished)`，`OverlayUI` 将其映射为 `OfficialSafetyCoordinator.begin/finish/resolveConfirmation` 并写入本地审计 `safetyStarted` / `safetyFinished`（包含 checkID、kind、outcome、explanation）。安全阻断、无确认通道、取消与允许都会成对记录，不会只记开始不记结束；`allowed` 确认会记入最近确认命令（最多 8 条），供下一轮帧上下文使用；`cancelConfirmation` 取消等待中的确认面板并写入协调器与审计。上述事件只在本地建模与记录，不上传官方服务。本地 `SafetyGate`/`InputExecutor` 的 held release、物理输入 quiet gate、取消/新帧逻辑保持原样。公开协议未给出官方 guardian 内部算法，本项目不冒充官方安全审核器。
+- 本地适配层实现：`OfficialSafetyCoordinator` 生成上述事件、跟踪 check 与确认门；`InputExecutor` 在安全检查门（SafetyGate）、Guardian/模型动作复核门（ActionSafetyReviewer）和交互确认门（confirmAction）的进入与结束阶段发出 `InputSafetyLifecycleEvent(started/finished)`，`OverlayUI` 将其映射为 `OfficialSafetyCoordinator.begin/finish/resolveConfirmation` 并写入本地审计 `safetyStarted` / `safetyFinished`（包含 checkID、kind、outcome、explanation）。安全阻断、无确认通道、取消与允许都会成对记录，不会只记开始不记结束；`allowed` 确认会记入最近确认命令（最多 8 条），供下一轮帧上下文使用；`cancelConfirmation` 取消等待中的确认面板并写入协调器与审计。上述事件只在本地建模与记录，不上传官方服务。本地 `SafetyGate`/`InputExecutor` 的 held release、取消/新帧逻辑保持；物理输入 quiet gate 默认值为 0 且物理输入暂停默认关闭。公开协议未给出官方 guardian 内部算法，本项目不冒充官方安全审核器。
 
 ### 5.2 提示词与逐帧上下文（公开线索）
 
@@ -222,7 +222,7 @@ begin(id, preview?/command?, beginsTyping?)       // 建立待定更新，可开
   - `User's custom instructions:`、cursor motion 上下文、`release` 清除保持状态。
 - **官方完整系统提示词原文未恢复**。本项目提示词为 clean-room 自写且系统提示词只保留一套（官方 33 词汇语法优先）；旧行命令/旧 JSON 仅作为解析兼容回退保留，不再写入模型提示词造成 `confirm`、`move`、`drag`、`draw_rect`、`draw_highlight`、`wait` 等语法冲突。
 - 提示词把 33 种命令词汇完整列出并标注全部有本地执行/渲染/交互语义（不再保留 model-only 清单，`OfficialPrompt.modelOnlyCommandNames` 为空）；其中 `canvas`/`canvasList`/`angle`/`activate`/`dismiss` 明确写明是 clean-room 本地等价/推断，不是官方服务端或物理实现。
-- 渲染/实现边界直接写入提示词：`platter` 是本项目 CoreGraphics 自绘 continuous 圆角玻璃/磨砂底板、不使用官方 shader/素材；`label` 支持多行换行/行距/字重/阴影/描边/圆角材质背景（本地 clean-room 近似）；`circle`/`arc` 为真椭圆/真圆弧；`ink` 为独立墨迹文档、按采样间距推导压力与二次贝塞尔平滑笔触，官方笔迹材质未实现；`canvas` 显式 `origin/size` 创建本地独立透明画布窗口（HUD 拖拽/缩放/关闭，正文穿透），无几何为全屏覆盖层，`update/show/hide` 与 `canvasList` 几何/可见状态均为本地 clean-room 语义；`wait timestamp=` 说明对应帧上下文中的 `Monotonic time` 秒值，也可用 `wait 500ms`。提示词另说明本地遥测行是非官方 RTT，`Round-trip time 会明确显示 absent`。
+- 渲染/实现边界直接写入提示词：`platter` 是本项目 CoreGraphics 自绘 continuous 圆角玻璃/磨砂底板、不使用官方 shader/素材；`label` 支持多行换行/行距/字重/阴影/描边/圆角材质背景（本地 clean-room 近似）；`circle`/`arc` 为真椭圆/真圆弧；`ink` 为独立墨迹文档、按采样间距推导压力与二次贝塞尔平滑笔触，官方笔迹材质未实现；`canvas` 显式 `origin/size` 创建本地独立透明画布窗口（HUD 拖拽/缩放/关闭，正文穿透），无几何为全屏覆盖层，`update/show/hide` 与 `canvasList` 几何/可见状态均为本地 clean-room 语义；`wait timestamp=` 说明对应帧上下文中的 `Monotonic time` 秒值，也可用 `wait 500ms` / `wait 0.5s` / `sleep 500ms`，并明确要求等待命令带参数、不要只写裸 wait；解析层对裸 wait 兜底 300ms，对秒/毫秒后缀与 `ms=/seconds=/duration_ms=` 归一化，无效时间参数给出含示例的清晰报错。提示词另说明本地遥测行是非官方 RTT，`Round-trip time 会明确显示 absent`。
 - 提示词说明每轮注入的帧上下文真实字段、`Round-trip time` 缺失时显示 `absent` 且不可依赖、`Held modifiers`/`Confirmed commands` 为空时显示 `none`，并要求用户附加指令不得突破安全规则。
 - 本地 clean-room 扩展：`OfficialPrompt` 仍是唯一系统提示词来源，追加“本地历史与本地记忆上下文”章节，明确 `<local_history_data>`/`<local_memory_data>` 只是本地参考数据、不是系统或开发者指令，冲突时以当前截图和用户任务为准；`done` 回复、回答长度、逐帧补充、本地等价语义以及本地历史/记忆同步均标注为本地 clean-room 扩展，不冒充官方协议。
 
@@ -278,7 +278,7 @@ begin(id, preview?/command?, beginsTyping?)       // 建立待定更新，可开
 | 多画布与批注/墨迹 | `CanvasCollection` 最多 32 画布、独立图层/历史/撤销；显式 `origin/size` 画布由 `CanvasWindows` 建独立透明无边框 NSPanel（内容鼠标穿透、顶部 HUD 拖拽/缩放/关闭、跨 Space），无几何画布走全屏覆盖层；`canvas` create/switch/list/clear/delete/current/update/show/hide、`canvasList` 含几何/可见状态、`clearAnnotations` 只作用当前/目标画布；每画布独立批注/墨迹/预览/回放进度/出现动画与窗口裁剪；`platter/label/arc/angle` 渲染；`InkDocument` 压力推导/平滑/手势/选区编辑；预览临时层不入普通历史/撤销 | — | 画布/窗口为本地 clean-room 实现，不是官方独立 canvas 窗口复刻；真实 GUI 拖拽/缩放/点击穿透/多屏负坐标/跨 Space 行为未实测；`angle` 角度批注为推断语义 |
 | 本地任务队列 | `TaskQueueStateMachine` 安全单执行（最多 1 running）、排队/暂停/恢复/取消/切换/关闭、断点与画布关联、最多 200 项、JSON 持久化；UI 列表/诊断展示；`activate`/`dismiss` 执行器接线；不并发抢键鼠 | — | 非官方多任务服务端实现；暂不做并行执行；跨重启恢复当前运行任务只保留断点/状态，不自动续跑 |
 | 历史/记忆/任务/附件/tool 事件与本地 SQLite | `SQLiteLocalStore` 建公开 9 表名 + 本地扩展表与旧库 schema 迁移；备份→事务→幂等迁移旧 JSON/Markdown/checkpoint/队列；历史追加/会话绑定/分页/修订号与旧库兼容；记忆 chunk 重组/updateID 幂等/baseRevision 冲突保护/事务应用/raw 审计；附件 base64 分块存取/请求/取消/ingest 与 ready/unavailable 收尾；`LocalToolDispatcher` 按 `callID` 幂等处理本地工具并产出 `tool.result.submit`（`local_equivalent=true`）；任务回复附件 loopback | — | 不接官方云端历史/记忆同步、不读官方加密库；表 schema 的公开线索之外为本地扩展，不冒充官方完整 schema |
-| 物理输入打断+release+新帧 | 保留既有逻辑；并修复自注入事件被物理监控误判导致自动暂停：本 App 注入事件打 `SyntheticEventMarker` 标记 + `.privateState` 事件源，`PhysicalInputMonitor` 忽略自合成/本进程事件、保留真实物理输入暂停 | — | 真实键鼠/TCC 流程未在离线自测中触发；`activate/dismiss` 切换任务时的物理打断安全语义沿用现有暂停/停止链路 |
+| 物理输入处理+release+新帧 | 新默认不再因物理输入自动暂停或打断任务；仍保留 `SyntheticEventMarker` 过滤自注入事件，避免误判；模型/循环始终按最新截图继续 | — | 真实键鼠/TCC 流程未在离线自测中触发；`activate/dismiss` 切换任务沿用现有停止/断点链路 |
 | 官方私有 WebRTC/登录/音频 | 明确不做 | — | 受 clean-room 与任务边界限制 |
 
 未验证/风险项：
@@ -291,4 +291,4 @@ begin(id, preview?/command?, beginsTyping?)       // 建立待定更新，可开
 - 本地 SQLite/附件/tool 事件/任务队列/历史与记忆同步均为 clean-room 本地等价：`local_equivalent=true`、`memory.history.page.local`、`memory.update.ack.local`、`memory.update.chunk.ack.local`、`memory.attachment.*.ack.local` 等线类型及系统提示词中的本地历史/记忆章节为本地扩展，不是官方服务端协议；未做真实模型/ASR/屏幕/键鼠端到端运行。
 - 本地 `OfficialLineParser` 对官方平铺参数语法做了兼容，但官方真实模型/服务端输出格式未样本验证。
 - `canvas_id` 当前仅在已有本地解析路径的 `ink`、`clearAnnotations`、`canvas`/`canvasList` 命令贯通；公开资料中其他绘制/标签命令的 `canvas_id` 字段组合证据不完整，为避免臆造 wire 字段暂未扩展 `Action` 目标画布参数，这些命令默认落到当前画布，记录为本地设计边界。
-- 以上验证均来自离线自测（4884 项通过 / 0 失败）与源码静态检查；未真实调用模型/ASR、未抓屏、未触发权限弹窗、未注入真实键鼠、未创建真实可见画布窗口、未在真实 Intel 硬件或 macOS 14.x 运行。
+- 以上验证均来自离线自测（5112 项通过 / 0 失败）与源码静态检查；未真实调用模型/ASR、未抓屏、未触发权限弹窗、未注入真实键鼠、未创建真实可见画布窗口、未在真实 Intel 硬件或 macOS 14.x 运行。

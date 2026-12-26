@@ -21,6 +21,9 @@ public struct ConversationEntry: Codable, Equatable, Sendable {
 /// 一轮执行的安全摘要：只保留动作类别/字符数、结果与用户可见回答，不保存模型原始命令全文或敏感参数。
 public struct ConversationRoundSummary: Equatable, Sendable {
     public static let historicalScreenshotNote = "历史轮次未保留截图，无法回看当时画面；只能依据这些文字记录推断。"
+    /// 执行结果摘要上限：重复动作批量（如数百条 key/wait）合并计数后再进入下一轮上下文，
+    /// 避免截断成重复片段强化模型继续输出长串动作。
+    public static let maxOutcomeSummaryChars = 520
     public var actions: [String]
     public var commandResult: String
     public var visibleAnswer: String
@@ -39,13 +42,60 @@ public struct ConversationRoundSummary: Equatable, Sendable {
             lines.append("本轮未执行界面动作。")
         }
         if !commandResult.isEmpty {
-            lines.append("执行结果：" + commandResult)
+            lines.append("执行结果：" + Self.compactOutcomeSummary(commandResult))
         }
         if !visibleAnswer.isEmpty {
             lines.append("给用户的可见回答：" + visibleAnswer)
         }
         lines.append(Self.historicalScreenshotNote)
         return lines.joined(separator: "\n")
+    }
+
+    /// 合并重复的执行结果（保持首次出现顺序），限制长度但保留动作结果总数。
+    public static func compactOutcomeSummary(_ raw: String) -> String {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return "" }
+        let segments = cleaned
+            .split(separator: "；", omittingEmptySubsequences: true)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard segments.count > 1 else {
+            if cleaned.count <= maxOutcomeSummaryChars { return cleaned }
+            return String(cleaned.prefix(maxOutcomeSummaryChars)) + "…"
+        }
+        var counts: [String: Int] = [:]
+        var order: [String] = []
+        for segment in segments {
+            if counts[segment] == nil { order.append(segment) }
+            counts[segment, default: 0] += 1
+        }
+        if order.count == segments.count && cleaned.count <= maxOutcomeSummaryChars {
+            return cleaned
+        }
+        var parts: [String] = []
+        var used = 0
+        var included = 0
+        let suffixBudget = 48
+        for segment in order {
+            let count = counts[segment] ?? 1
+            let piece = count > 1 ? "\(segment) ×\(count)" : segment
+            let separator = parts.isEmpty ? 0 : 1
+            let isLast = included + count == segments.count
+            let reserve = isLast ? 0 : suffixBudget
+            if used + separator + piece.count > maxOutcomeSummaryChars - reserve { break }
+            parts.append(piece)
+            used += separator + piece.count
+            included += count
+        }
+        var rendered = parts.joined(separator: "；")
+        let omitted = segments.count - included
+        if omitted > 0 {
+            if !rendered.isEmpty { rendered += "；" }
+            rendered += "其余 \(omitted) 条结果已省略（共 \(segments.count) 条动作结果）"
+        } else if order.count < segments.count {
+            rendered += "（共 \(segments.count) 条动作结果，重复结果已合并）"
+        }
+        return rendered
     }
 
     /// 动作摘要：不包含输入文本、绘制文字、剪贴板内容、笔记正文或完整命令参数。

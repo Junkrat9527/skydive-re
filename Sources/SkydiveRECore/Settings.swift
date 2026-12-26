@@ -1,7 +1,7 @@
 import Foundation
 
-/// 模型速度档位：7 档 gauge（instant/low/medium/high/extra_high/max/pro），
-/// 额外新增 unlimited 档表示轮数无上限（直到任务完成）；原有档位的步数预算保持不变。
+/// 模型速度档位：保留旧 7 档 gauge 与 unlimited 档的 Codable 兼容；
+/// Composer 点击始终固定为 unlimited（轮数无上限，直到任务完成），有限档位仅保留解码/提示词兼容，CLI 默认轮数不受影响。
 public enum ModelSpeed: String, Codable, CaseIterable, Sendable {
     case instant
     case low
@@ -64,6 +64,11 @@ public enum ModelSpeed: String, Codable, CaseIterable, Sendable {
         return "最多 \(defaultMaxSteps) 轮"
     }
 
+    /// Composer 胶囊 tooltip / 切换提示共用，避免界面显示与实际轮数不一致。
+    public var composerHint: String {
+        "模型速度：\(displayName)（\(limitSummary)）"
+    }
+
     public var guidance: String {
         switch self {
         case .instant: return "尽量一步完成，若需要多步请直接说明"
@@ -73,18 +78,17 @@ public enum ModelSpeed: String, Codable, CaseIterable, Sendable {
         case .extraHigh: return "尽量完整拆解任务，逐步验证"
         case .max: return "充分观察，必要时分多轮完成"
         case .pro: return "最细致的逐步执行与验证"
-        case .unlimited: return "不设轮数上限，持续操作直到任务完成"
+        case .unlimited: return "跨轮次不设上限，持续操作直到任务完成；每轮仍先看当前截图，只输出少量必要动作（通常 1~3 条）就结束本轮并等待新截图，不要在一次回复里连续输出大量动作或长串等待"
         }
     }
 
+    /// Composer 速度控件点击目标：始终为无上限，不再进入 1/2/4/5/7/8/10 轮等有限档位。
     public var next: ModelSpeed {
-        let all = ModelSpeed.allCases
-        guard let idx = all.firstIndex(of: self) else { return .high }
-        return all[(idx + 1) % all.count]
+        .unlimited
     }
 }
 
-/// 推理档位：默认 default 不向请求体添加任何新字段；仅非默认时附带 OpenAI 兼容的 `reasoning_effort`。
+/// 推理档位：默认 default 仅 DeepSeek 关闭思考，不发送 reasoning_effort；显式档位优先发送 `reasoning_effort`。
 public enum ReasoningEffort: String, Codable, CaseIterable, Sendable {
     case `default` = "default"
     case low
@@ -111,14 +115,32 @@ public enum ReasoningEffort: String, Codable, CaseIterable, Sendable {
 
     public var chineseDisplayName: String {
         switch self {
-        case .default: return "默认（不发送额外参数）"
+        case .default: return "默认（不发送 reasoning_effort）"
         case .low: return "低 (low)"
         case .medium: return "中 (medium)"
         case .high: return "高 (high)"
         }
     }
 
-    /// 请求体中附带的参数值；默认档位返回 nil（请求体保持原样，不新增字段）。
+    /// 实际请求行为说明：供 Composer 胶囊 tooltip 与切换状态提示共用，避免文案与实际请求不一致。
+    public var requestBehaviorDescription: String {
+        switch self {
+        case .default:
+            return "不发送 reasoning_effort（DeepSeek 关闭思考时发送 thinking=false）"
+        case .low, .medium, .high:
+            return "请求附带 reasoning_effort=\(rawValue)，不发送 thinking=false（是否生效取决于模型/服务支持）"
+        }
+    }
+
+    public var pillTooltip: String {
+        "推理档位：\(chineseShortName)。点击切换；\(requestBehaviorDescription)。"
+    }
+
+    public var switchStatusHint: String {
+        "推理档位：\(chineseShortName) · \(requestBehaviorDescription)"
+    }
+
+    /// 请求体中附带的参数值；默认档位返回 nil（请求体不新增 reasoning_effort）。
     public var requestValue: String? {
         self == .default ? nil : rawValue
     }
@@ -374,16 +396,16 @@ public struct SkydiveRESettings: Codable, Equatable, Sendable {
         asrSampleRate: Int = StreamingASRConfig.defaultSampleRate,
         asrFormat: String = StreamingASRConfig.defaultFormat,
         asrChannels: Int = StreamingASRConfig.defaultChannels,
-        modelSpeed: ModelSpeed = .high,
+        modelSpeed: ModelSpeed = .unlimited,
         reasoningEffort: ReasoningEffort = .default,
         confirmationTimeoutSeconds: Double = 60,
         dryRunByDefault: Bool = false,
         autoSendVoice: Bool = true,
         hasCompletedOnboarding: Bool = false,
         composerTopOffset: Double = 12,
-        clickQuietPeriodMs: Int = 150,
-        pointerQuietPeriodMs: Int = 50,
-        keyboardQuietPeriodMs: Int = 50,
+        clickQuietPeriodMs: Int = 0,
+        pointerQuietPeriodMs: Int = 0,
+        keyboardQuietPeriodMs: Int = 0,
         keepSessionsActiveWhenHidden: Bool = true,
         notesAlwaysOnTop: Bool = false,
         saveTaskRecordings: Bool = false,
@@ -402,7 +424,7 @@ public struct SkydiveRESettings: Codable, Equatable, Sendable {
         stopShortcutModifiers: UInt32 = KeyCombo.defaultStop.modifiers,
         keepFocusInSkydive: Bool = true,
         typeToSkydiveWhileRunning: Bool = true,
-        pauseOnPhysicalInput: Bool = true,
+        pauseOnPhysicalInput: Bool = false,
         recordFPS: Int = 15,
         recordQuality: Double = 0.75,
         recordingResolution: RecordingResolution = .p720,
@@ -747,7 +769,19 @@ public struct SkydiveRESettings: Codable, Equatable, Sendable {
         continuousCaptureMaxEdge = max(ContinuousCaptureConfig.maxLongEdgeRange.lowerBound, min(ContinuousCaptureConfig.maxLongEdgeRange.upperBound, continuousCaptureMaxEdge))
         if !continuousCaptureQuality.isFinite { continuousCaptureQuality = 0.7 }
         continuousCaptureQuality = max(ContinuousCaptureConfig.jpegQualityRange.lowerBound, min(ContinuousCaptureConfig.jpegQualityRange.upperBound, continuousCaptureQuality))
-        // autoSafetyReviewEnabled 保持用户值（Bool 无需钳制）；safetyReviewStrictness 由枚举保证合法。
+        // 设置页已极简化为只配置模型：隐藏的行为项统一使用通用默认值，避免旧严格配置继续生效；
+        // Composer 的推理档位是显式用户选择，重启后保留，不在这里重置；仅调整行为项，绝不改动 model/ASR 配置与 API Key。
+        modelSpeed = .unlimited
+        pauseOnPhysicalInput = false
+        autoSafetyReviewEnabled = true
+        safetyReviewStrictness = .standard
+        confirmationTimeoutSeconds = 60
+        clickQuietPeriodMs = 0
+        pointerQuietPeriodMs = 0
+        keyboardQuietPeriodMs = 0
+        keepFocusInSkydive = true
+        typeToSkydiveWhileRunning = true
+        dryRunByDefault = false
         let launcher = KeyCombo(keyCode: launcherShortcutKeyCode, modifiers: launcherShortcutModifiers)
         if !launcher.isUsable || launcher.conflicts(with: KeyCombo(keyCode: stopShortcutKeyCode, modifiers: stopShortcutModifiers)) {
             launcherShortcutKeyCode = KeyCombo.defaultLauncher.keyCode

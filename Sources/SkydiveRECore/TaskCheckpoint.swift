@@ -14,7 +14,7 @@ public struct PendingSteeringItem: Codable, Equatable, Sendable {
 }
 
 /// 任务执行检查点：每步执行后自动保存完整断点，用于重启/停止/出错后从下一步继续（不重复已完成步骤）。
-/// 任务轮数预算：Int.max 表示不设上限，直到模型输出 done（或用户停止/画面无变化暂停）。
+/// 任务轮数预算：Int.max 表示不设上限，直到模型输出 done、任务真正结束或用户停止。
 public enum TaskStepBudget {
     public static let unlimited = Int.max
 
@@ -32,6 +32,44 @@ public enum TaskStepBudget {
 
     public static func limitText(_ maxSteps: Int) -> String {
         isUnlimited(maxSteps) ? "无上限" : "\(maxSteps)"
+    }
+}
+
+/// 本地诊断用原始命令日志：只用于本机审计/断点定位，不进公开仓库、不注入模型上下文。
+/// 默认脱敏显式凭据并截断到 1000 字符；调用方只能传入模型可见正文（content），不要传完整 reasoning。
+public enum LocalRawCommandLog {
+    public static let defaultMaxChars = 1000
+    public static let maxStoredEntries = 100
+
+    public static func sanitize(_ raw: String, secrets: [String] = [], maxChars: Int = defaultMaxChars) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return "" }
+        for secret in secrets where secret.count >= 3 {
+            text = text.replacingOccurrences(of: secret, with: "<redacted>")
+        }
+        text = replacing(pattern: #"(?i)(bearer\s+)[A-Za-z0-9._\-]+"#, in: text, template: "$1<redacted>")
+        text = replacing(pattern: #"(?i)((?:api[_-]?key|access[_-]?token|authorization|password|passwd|secret)\s*[:=]\s*)[^\s,;]+"#, in: text, template: "$1<redacted>")
+        text = replacing(pattern: #"sk-[A-Za-z0-9_\-]{6,}"#, in: text, template: "<redacted>")
+        let limit = max(1, maxChars)
+        if text.count > limit {
+            text = String(text.prefix(max(0, limit - 1))) + "…"
+        }
+        return text
+    }
+
+    public static func singleLine(_ raw: String, maxChars: Int = defaultMaxChars) -> String {
+        let single = raw
+            .replacingOccurrences(of: "\r\n", with: " ⏎ ")
+            .replacingOccurrences(of: "\n", with: " ⏎ ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let limit = max(1, maxChars)
+        return single.count > limit ? String(single.prefix(max(0, limit - 1))) + "…" : single
+    }
+
+    private static func replacing(pattern: String, in text: String, template: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
     }
 }
 
@@ -59,6 +97,8 @@ public struct TaskCheckpoint: Codable, Equatable, Sendable {
     public var history: [String]
     /// 本地滚动多轮会话（文本，不含截图）；旧检查点缺省为空并从 history 兼容导入。
     public var conversation: [ConversationEntry]
+    /// 每轮模型原始命令正文的本地诊断副本（脱敏、每轮最多 1000 字符；不存 reasoning，不注入模型）。
+    public var rawCommandLogs: [String]
     public var lastActionSummary: String
     /// 运行中排队但尚未注入模型的用户补充指令。
     public var pendingSteering: String?
@@ -109,7 +149,8 @@ public struct TaskCheckpoint: Codable, Equatable, Sendable {
         confirmationTimeoutSeconds: Double? = nil,
         waitingForUserReason: String? = nil,
         status: String? = nil,
-        conversation: [ConversationEntry] = []
+        conversation: [ConversationEntry] = [],
+        rawCommandLogs: [String] = []
     ) {
         self.id = id
         self.taskID = taskID
@@ -119,6 +160,7 @@ public struct TaskCheckpoint: Codable, Equatable, Sendable {
         self.totalSteps = max(1, totalSteps)
         self.history = history
         self.conversation = conversation
+        self.rawCommandLogs = rawCommandLogs
         self.lastActionSummary = lastActionSummary
         let cleanedItems = pendingSteeringItems.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         let legacyText = pendingSteering?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -154,6 +196,7 @@ public struct TaskCheckpoint: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, taskID, prompt, step, nextStep, totalSteps, history, conversation, lastActionSummary,
+             rawCommandLogs,
              pendingSteering, pendingSteeringItems, taskOrigin, linkedNoteIDs, canvasID, canvasGeometry, dryRun, autoSafetyReviewEnabled,
              safetyReviewStrictness, confirmationTimeoutSeconds, waitingForUserReason, status, wasPaused,
              createdAt, updatedAt
@@ -174,6 +217,9 @@ public struct TaskCheckpoint: Codable, Equatable, Sendable {
         try c.encode(history, forKey: .history)
         if !conversation.isEmpty {
             try c.encode(conversation, forKey: .conversation)
+        }
+        if !rawCommandLogs.isEmpty {
+            try c.encode(rawCommandLogs, forKey: .rawCommandLogs)
         }
         try c.encode(lastActionSummary, forKey: .lastActionSummary)
         // 直接赋值 pendingSteering（旧路径）时视为覆盖队列；队列路径需同步把 pendingSteering 设为末项。
@@ -215,6 +261,7 @@ public struct TaskCheckpoint: Codable, Equatable, Sendable {
         nextStep = try c.decodeIfPresent(Int.self, forKey: .nextStep) ?? max(1, step + 1)
         history = try c.decodeIfPresent([String].self, forKey: .history) ?? []
         conversation = try c.decodeIfPresent([ConversationEntry].self, forKey: .conversation) ?? []
+        rawCommandLogs = try c.decodeIfPresent([String].self, forKey: .rawCommandLogs) ?? []
         lastActionSummary = try c.decodeIfPresent(String.self, forKey: .lastActionSummary) ?? ""
         let decodedPending = try c.decodeIfPresent(String.self, forKey: .pendingSteering)
         let decodedItems = try c.decodeIfPresent([PendingSteeringItem].self, forKey: .pendingSteeringItems) ?? []
@@ -253,6 +300,23 @@ public struct TaskCheckpoint: Codable, Equatable, Sendable {
         }
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? createdAt
+    }
+
+    /// 追加一轮本地诊断原始命令（脱敏截断）；返回脱敏后的正文供本地审计复用。
+    @discardableResult
+    public mutating func appendRawCommandLog(
+        step: Int,
+        rawContent: String,
+        secrets: [String] = [],
+        maxChars: Int = LocalRawCommandLog.defaultMaxChars
+    ) -> String {
+        let sanitized = LocalRawCommandLog.sanitize(rawContent, secrets: secrets, maxChars: maxChars)
+        guard !sanitized.isEmpty else { return "" }
+        rawCommandLogs.append("第\(step)轮原始命令（本地诊断，脱敏截断）：\n\(sanitized)")
+        if rawCommandLogs.count > LocalRawCommandLog.maxStoredEntries {
+            rawCommandLogs.removeFirst(rawCommandLogs.count - LocalRawCommandLog.maxStoredEntries)
+        }
+        return sanitized
     }
 
     public var remainingSteps: Int {

@@ -131,8 +131,8 @@ func printUsage() {
                            [--image FILE] [--max-edge 1280] [--quality 0.7] [--request-permission]
                            [--display mouse|main|<displayUUID>|<displayID>] [--no-cursor]
                            [--change-timeout 2.0] [--poll-interval 0.25] [--change-threshold 6]
-                                                    多步闭环（默认 LIVE 5 轮；dry-run 默认 1 轮，可用 --max-steps 覆盖）
-                                                    每轮后等待画面变化门控，新画面 + 执行结果再喂模型，直到 done/上限/停止
+                                                    多步闭环（默认 LIVE 不限轮数直到完成；dry-run 默认 1 轮，可用 --max-steps 覆盖）
+                                                    每轮后等待画面变化门控（16x16 亮度指纹，不因无变化暂停），新画面 + 执行结果再喂模型，直到 done/停止
       skydive-re watch [--seconds 5] [--interval 0.25] [--change-threshold 6] [--out-dir DIR]
                                                     连续屏幕感知/变化门控（默认 4fps 截屏轮询 + 16x16 亮度指纹）
       skydive-re voice [--check] [--seconds 3] [--file WAV] [--speed 1] [--input DEVICE]
@@ -620,7 +620,7 @@ struct SkydiveREMain {
         }
         print(PermissionService.formattedStatus())
         print(PermissionGuide.manualFullDiskAccessCLILine())
-        print("Input Monitoring（Ctrl + Shift 全局热键 / 物理输入自动暂停监听）: \(PhysicalInputPermission.isListeningAuthorized ? "已授权" : "未授权")")
+        print("Input Monitoring（Ctrl + Shift 全局热键 / 旧版物理输入暂停兼容）: \(PhysicalInputPermission.isListeningAuthorized ? "已授权" : "未授权")")
         if !PhysicalInputPermission.isListeningAuthorized {
             print("提示: 请在 系统设置 → 隐私与安全性 → 输入监控 勾选 SkydiveRE.app，然后退出并重新打开 app（Ctrl + Shift 的轮询后端仍可工作）。")
         }
@@ -971,8 +971,12 @@ struct SkydiveREMain {
         let config = try loadConfig(args)
         let dryRun = args.flags.contains("--dry-run")
         let explicitMaxSteps = args.options["--max-steps"].flatMap { Int($0) }
-        let defaultSteps = dryRun ? 1 : 5
-        let maxSteps = max(1, min(20, explicitMaxSteps ?? defaultSteps))
+        let maxSteps: Int
+        if let explicitMaxSteps {
+            maxSteps = max(1, explicitMaxSteps)
+        } else {
+            maxSteps = dryRun ? 1 : TaskStepBudget.unlimited
+        }
         let delay = max(0, min(30, args.options["--delay"].flatMap { Double($0) } ?? 0.6))
         let maxEdge = args.options["--max-edge"].flatMap { Int($0) } ?? 1280
         let quality = args.options["--quality"].flatMap { Double($0) } ?? 0.7
@@ -991,7 +995,8 @@ struct SkydiveREMain {
         print("配置: \(config.redactedSummary)")
         print("模式: \(dryRun ? "DRY-RUN（只判定/打印，不注入键鼠）" : "LIVE（会通过 CGEventPost 注入；普通动作直接执行，安全闸门保留）")")
         print("任务: \(task)")
-        print("最多 \(maxSteps) 轮，每轮延迟 \(delay)s，变化门控 timeout=\(changeTimeout)s interval=\(pollInterval)s threshold=\(changeThreshold)")
+        let maxStepsText = maxSteps == TaskStepBudget.unlimited ? "不限" : "\(maxSteps)"
+        print("最多 \(maxStepsText) 轮，每轮延迟 \(delay)s，变化门控 timeout=\(changeTimeout)s interval=\(pollInterval)s threshold=\(changeThreshold)")
         if let explicitMaxSteps, dryRun, explicitMaxSteps > 1 {
             print("(提示: dry-run 指定了多轮，会复用/重新抓取画面，不执行注入)")
         }
@@ -1195,6 +1200,18 @@ struct SkydiveREMain {
                     roundEndReason = "用户停止"
                     break
                 }
+                if gate.wouldExceedActionLimit(action, index: index) {
+                    // 安全软截断：与 UI 会话一致，只截断本轮剩余命令，下一轮带新截图继续，不把任务判成阻断。
+                    let line = "第\(step)轮动作过多（超过极端防失控软上限 \(gate.maxActionsPerStep)）：剩余动作留到下一轮继续，不影响任务"
+                    print(line)
+                    history.append(line)
+                    checkpoint.history = Array(history.entries.suffix(40))
+                    checkpoint.lastActionSummary = line
+                    checkpoint.updatedAt = Date()
+                    workspace.checkpointStore.save(checkpoint)
+                    workspace.appendAudit(kind: "execution", message: line)
+                    break
+                }
                 let record = executor.execute(action, index: index, total: reply.actions.count)
                 printRecord(record, index: index, total: reply.actions.count)
                 history.append("第\(step)轮 \(action.summary) -> \(outcomeText(record.outcome))")
@@ -1382,18 +1399,9 @@ struct SkydiveREMain {
                 )
             } else {
                 consecutiveUnchangedRounds += 1
-                let required = TaskLoopPolicy.unchangedRoundsBeforePause(maxSteps: maxSteps)
-                if TaskLoopPolicy.shouldPauseAfterUnchanged(consecutiveUnchangedRounds: consecutiveUnchangedRounds, maxSteps: maxSteps, progressWaitActive: progressWaitActive) {
-                    print("画面在 \(changeTimeout)s 内连续 \(consecutiveUnchangedRounds)/\(required) 轮未检测到变化（阈值 \(changeThreshold)），结束循环。")
-                    endReason = "画面无变化"
-                    taskStatus = TaskCheckpoint.statusPaused
-                    break
-                } else {
-                    let reason = progressWaitActive ? "加载/等待进度中，画面暂未变化" : "画面暂时无变化"
-                    print("画面在 \(changeTimeout)s 内\(reason)（连续 \(consecutiveUnchangedRounds)/\(required) 轮，阈值 \(changeThreshold)），继续下一轮观察。")
-                    if progressWaitActive { consecutiveUnchangedRounds = 0 }
-                    continue
-                }
+                let reason = progressWaitActive ? "加载/等待进度中，画面暂未变化" : "画面暂时无变化"
+                print("画面在 \(changeTimeout)s 内\(reason)（连续 \(consecutiveUnchangedRounds) 轮，阈值 \(changeThreshold)），继续下一轮观察。")
+                continue
             }
         }
         } catch {
@@ -1565,9 +1573,9 @@ struct SkydiveREMain {
             )
             store.save(plan)
         }
-        var maxSteps = max(plan.step + 1, plan.totalSteps)
+        var maxSteps = TaskStepBudget.unlimited
         if let raw = args.options["--max-steps"], let n = Int(raw) {
-            maxSteps = max(plan.step + 1, min(50, n))
+            maxSteps = max(plan.step + 1, max(1, n))
         }
         let startStep = max(1, plan.step + 1)
         plan.totalSteps = maxSteps
@@ -1763,9 +1771,10 @@ struct SkydiveREMain {
                 ),
                 modelReviewer: runSettings.autoSafetyReviewEnabled ? ModelSafetyReviewAdapter(config: config) : nil
             )
+            let safetyGate = SafetyGate()
             let executor = InputExecutor(
                 dryRun: dryRun,
-                safetyGate: SafetyGate(),
+                safetyGate: safetyGate,
                 mapper: mapper,
                 confirmationProvider: CLIConfirmationProvider(stop: stop),
                 confirmationTimeout: runSettings.confirmationTimeoutSeconds,
@@ -1791,6 +1800,18 @@ struct SkydiveREMain {
                 if stop.shouldStop {
                     stopRound = true
                     roundEndReason = "用户停止"
+                    break
+                }
+                if safetyGate.wouldExceedActionLimit(action, index: index) {
+                    // 安全软截断：与 UI 会话一致，只截断本轮剩余命令，下一轮带新截图继续，不把任务判成阻断。
+                    let line = "第\(step)轮动作过多（超过极端防失控软上限 \(safetyGate.maxActionsPerStep)）：剩余动作留到下一轮继续，不影响任务"
+                    print(line)
+                    history.append(line)
+                    cp.history = Array(history.entries.suffix(40))
+                    cp.lastActionSummary = line
+                    cp.updatedAt = Date()
+                    store.save(cp)
+                    workspace.appendAudit(kind: "execution", message: line)
                     break
                 }
                 let record = executor.execute(action, index: index, total: reply.actions.count)
@@ -1916,18 +1937,9 @@ struct SkydiveREMain {
                 )
             } else {
                 consecutiveUnchangedRounds += 1
-                let required = TaskLoopPolicy.unchangedRoundsBeforePause(maxSteps: maxSteps)
-                if TaskLoopPolicy.shouldPauseAfterUnchanged(consecutiveUnchangedRounds: consecutiveUnchangedRounds, maxSteps: maxSteps, progressWaitActive: progressWaitActive) {
-                    print("画面在 \(changeTimeout)s 内连续 \(consecutiveUnchangedRounds)/\(required) 轮未检测到变化，结束循环。")
-                    endReason = "画面无变化"
-                    taskStatus = TaskCheckpoint.statusPaused
-                    break
-                } else {
-                    let reason = progressWaitActive ? "加载/等待进度中，画面暂未变化" : "画面暂时无变化"
-                    print("画面在 \(changeTimeout)s 内\(reason)（连续 \(consecutiveUnchangedRounds)/\(required) 轮），继续下一轮观察。")
-                    if progressWaitActive { consecutiveUnchangedRounds = 0 }
-                    continue
-                }
+                let reason = progressWaitActive ? "加载/等待进度中，画面暂未变化" : "画面暂时无变化"
+                print("画面在 \(changeTimeout)s 内\(reason)（连续 \(consecutiveUnchangedRounds) 轮），继续下一轮观察。")
+                continue
             }
         }
         } catch let error as CaptureError {

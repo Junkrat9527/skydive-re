@@ -192,15 +192,87 @@ public enum LineCommandParser {
             let dy = try requireNumber(args.positional[1], command: command, field: "dy")
             return [try build(["action": "move", "dx": dx, "dy": dy], command: command)]
         case "drag":
-            let values = args.positional.filter { !["to", "->", ">"].contains($0.lowercased()) }.compactMap { try? parseNumber($0) }
-            guard values.count >= 4 else { throw LineCommandError.missingArguments(command: command, detail: "需要 x1,y1,x2,y2") }
-            var dict: [String: Any] = [
-                "action": "drag",
-                "from_x": values[0], "from_y": values[1],
-                "to_x": values[2], "to_y": values[3]
-            ]
-            if let duration = args.named["duration_ms"] { dict["duration_ms"] = try requireNumber(duration, command: command, field: "duration_ms") }
-            return [try build(dict, command: command)]
+            let parsed = OfficialLineParser.parseArguments(rest)
+            let named = parsed.named
+            var positionalNumbers: [Double] = []
+            for token in parsed.positional {
+                for part in token.split(separator: ",") {
+                    let cleaned = String(part).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if cleaned.isEmpty || ["to", "->", ">"].contains(cleaned.lowercased()) { continue }
+                    guard let value = parseNumber(cleaned) else {
+                        throw LineCommandError.invalidArguments(command: command, detail: "无效坐标数字: \(cleaned)")
+                    }
+                    positionalNumbers.append(value)
+                }
+            }
+            func pointValue(_ keys: String...) -> (Double, Double)? {
+                for key in keys {
+                    if let raw = named[key], let point = OfficialLineParser.parsePoint(raw) {
+                        return (point.x, point.y)
+                    }
+                }
+                return nil
+            }
+            func numberValue(_ keys: String...) -> Double? {
+                for key in keys {
+                    if let raw = named[key] { return try? requireNumber(raw, command: command, field: key) }
+                }
+                return nil
+            }
+            let rawButton = named["button"] ?? named["btn"] ?? named["mouse_button"] ?? "left"
+            let normalizedButton = rawButton.lowercased() == "center" ? "middle" : rawButton.lowercased()
+            guard ["left", "right", "middle"].contains(normalizedButton) else {
+                throw LineCommandError.invalidArguments(command: command, detail: "不支持的鼠标键 \(rawButton)（可用 left/right/middle）")
+            }
+            let from = pointValue("from") ?? (positionalNumbers.count >= 2 ? (positionalNumbers[0], positionalNumbers[1]) : nil)
+            let to = pointValue("to") ?? (positionalNumbers.count >= 4 ? (positionalNumbers[2], positionalNumbers[3]) : nil)
+            if let duration = named["duration_ms"] ?? named["durationms"] ?? named["duration"] {
+                _ = try requireNumber(duration, command: command, field: "duration_ms")
+            }
+            if let from, let to {
+                let dict: [String: Any] = [
+                    "action": "drag",
+                    "from_x": from.0, "from_y": from.1,
+                    "to_x": to.0, "to_y": to.1,
+                    "button": normalizedButton
+                ]
+                return [try build(dict, command: command)]
+            }
+            if let to {
+                let dict: [String: Any] = [
+                    "action": "drag_from_cursor",
+                    "to_x": to.0, "to_y": to.1,
+                    "button": normalizedButton
+                ]
+                return [try build(dict, command: command)]
+            }
+            let dx = numberValue("dx", "delta_x")
+            let dy = numberValue("dy", "delta_y")
+            if dx != nil || dy != nil {
+                return [try build([
+                    "action": "drag_from_cursor",
+                    "dx": dx ?? 0, "dy": dy ?? 0,
+                    "button": normalizedButton
+                ], command: command)]
+            }
+            if let relative = named["relative"] ?? named["delta"] {
+                if let point = OfficialLineParser.parsePoint(relative) {
+                    return [try build([
+                        "action": "drag_from_cursor",
+                        "dx": point.x, "dy": point.y,
+                        "button": normalizedButton
+                    ], command: command)]
+                }
+                if let value = parseNumber(relative) {
+                    return [try build([
+                        "action": "drag_from_cursor",
+                        "dx": value, "dy": 0,
+                        "button": normalizedButton
+                    ], command: command)]
+                }
+                throw LineCommandError.invalidArguments(command: command, detail: "relative 需要 dx,dy")
+            }
+            throw LineCommandError.missingArguments(command: command, detail: "需要 from=.. to=..、to=..，或 dx=.. dy=..")
         case "drag_path":
             let points = try parsePointList(args, command: command)
             guard points.count >= 2 else { throw LineCommandError.missingArguments(command: command, detail: "需要至少两个点 x1,y1 x2,y2") }

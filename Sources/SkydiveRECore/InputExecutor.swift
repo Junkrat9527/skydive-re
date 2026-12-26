@@ -80,18 +80,21 @@ public enum SafetyDecision: Equatable, Sendable {
 
 /// 基础安全闸门：不追加登录/安全/密码控件操作，拒绝安全输入/密码框键鼠注入，限制危险动作规模。
 public struct SafetyGate: Equatable, Sendable {
-    /// 单条纯 wait/sleep 的默认上限（毫秒）。30 秒足够等待页面/动画加载，又避免任务被长时间挂起；
-    /// 等待过程按 50ms 分片，可被停止/取消即时中断。
-    public static let defaultMaxWaitMs = 30_000
+    /// 单条纯 wait/sleep 的默认上限（毫秒）。放宽到 120 秒，覆盖加载/动画/云游戏等待；
+    /// 等待过程按 50ms 分片，仍可被停止/取消即时中断。
+    public static let defaultMaxWaitMs = 120_000
+    /// 极端防失控软上限（不是安全阻断）：正常多动作批处理不再受 32 条限制；
+    /// 仅当单轮注入动作极端多时才由执行层静默截断本轮剩余动作，下一轮继续，不终止任务、不报红。
+    public static let defaultMaxActionsPerStep = 2048
     public var maxActionsPerStep: Int
     public var maxWaitMs: Int
     public var maxTypeLength: Int
     public var protectedBundleIDs: Set<String>
 
     public init(
-        maxActionsPerStep: Int = 12,
+        maxActionsPerStep: Int = SafetyGate.defaultMaxActionsPerStep,
         maxWaitMs: Int = SafetyGate.defaultMaxWaitMs,
-        maxTypeLength: Int = 2000,
+        maxTypeLength: Int = 20_000,
         protectedBundleIDs: Set<String> = SafetyGate.defaultProtectedBundleIDs
     ) {
         self.maxActionsPerStep = maxActionsPerStep
@@ -133,44 +136,32 @@ public struct SafetyGate: Equatable, Sendable {
         return false
     }
 
-    public func evaluate(action: Action, index: Int, total: Int, context: SafetyContext, pointerLocation: CGPoint? = nil) -> SafetyDecision {
-        if case .done = action {
-            return .allow
-        }
-        if case .taskStopped = action {
-            return .allow
-        }
-        if index >= maxActionsPerStep {
-            return .block("单轮动作数超过上限（\(maxActionsPerStep)）")
-        }
-        if case .release = action {
-            // 始终允许释放，避免按键卡住
-            return .allow
-        }
-        if case .releaseMouse = action {
-            return .allow
-        }
-        if case .inspect = action {
-            return .allow
-        }
-        if case .clearAnnotations = action {
-            return .allow
-        }
-        if case .axQuery = action {
-            // 只读 AX 查询：不注入键鼠，输出由快照构建器过滤/脱敏。
-            return .allow
-        }
-        if case .axActions = action {
-            return .allow
-        }
+    /// 不注入键鼠或用于安全收尾/只读查询的动作：不受单轮动作数上限约束。
+    /// done/stop 负责结束语义，release/releaseMouse 防止按键卡住，其余为只读或本地状态操作。
+    public static func isExemptFromActionLimit(_ action: Action) -> Bool {
         switch action {
-        case .noteList, .noteRead, .noteWrite, .noteAppend, .noteLink,
+        case .done, .taskStopped, .release, .releaseMouse, .inspect, .clearAnnotations,
+             .axQuery, .axActions,
+             .noteList, .noteRead, .noteWrite, .noteAppend, .noteLink,
              .clearAnnotationsOn, .canvasOperation, .taskActivate, .taskDismiss:
-            // 本地笔记/画布/任务队列操作不注入键鼠/不触碰系统界面，始终放行（由执行器处理）。
-            return .allow
+            return true
         default:
-            break
+            return false
         }
+    }
+
+    /// 执行层是否应把该动作视为“单轮动作数超限”。与 evaluate 共用同一豁免清单，
+    /// 便于流式执行在到达上限时安全截断本轮剩余命令，而不是把整个任务判成安全阻断。
+    public func wouldExceedActionLimit(_ action: Action, index: Int) -> Bool {
+        index >= maxActionsPerStep && !Self.isExemptFromActionLimit(action)
+    }
+
+    public func evaluate(action: Action, index: Int, total: Int, context: SafetyContext, pointerLocation: CGPoint? = nil) -> SafetyDecision {
+        // 非注入/清理类动作始终放行（即便本轮已达动作上限），避免按键卡住或丢失结束/只读语义。
+        if Self.isExemptFromActionLimit(action) {
+            return .allow
+        }
+        // 单轮动作数不做硬阻断：正常批量动作直接执行；极端上限只在执行层软截断。
         if case .wait(let ms) = action {
             if ms < 0 || ms > maxWaitMs {
                 return .block("wait \(ms)ms 超出允许范围 0...\(maxWaitMs)ms")
@@ -248,6 +239,13 @@ public struct SafetyGate: Equatable, Sendable {
             }
             return .allow
         case .drag(let fromX, let fromY, let toX, let toY):
+            let first = checkBounds(x: fromX, y: fromY, context: context)
+            if case .block = first { return first }
+            return checkBounds(x: toX, y: toY, context: context)
+        case .dragWithButton(let fromX, let fromY, let toX, let toY, let button):
+            guard ["left", "right", "middle"].contains(button) else {
+                return .block("不支持的鼠标键: \(button)")
+            }
             let first = checkBounds(x: fromX, y: fromY, context: context)
             if case .block = first { return first }
             return checkBounds(x: toX, y: toY, context: context)
@@ -459,7 +457,7 @@ public enum RiskPolicy {
             return "右键可能弹出菜单并触发后续操作"
         case .middleClick, .clickCount, .confirmAction, .clickAtCursor:
             return "点击/多次点击/确认点击可能触发界面操作"
-        case .drag, .dragPath, .dragFromCursor:
+        case .drag, .dragWithButton, .dragPath, .dragFromCursor:
             return "拖拽可能移动/删除文件或选择内容"
         case .type:
             return "文本输入可能触发发送、提交或修改内容"
@@ -826,13 +824,22 @@ public enum KeyMap {
         _ rawName: String,
         layout: KeyboardLayoutMapper = KeyboardLayoutMapper.shared
     ) -> (keyCode: CGKeyCode, flags: CGEventFlags)? {
-        let tokens = rawName
+        var normalized = rawName
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-            .replacingOccurrences(of: " ", with: "")
-            .split(separator: "+")
+            .filter { !$0.isWhitespace }
+        guard !normalized.isEmpty else { return nil }
+        // `cmd++` / `cmd+shift++` 这类末尾双加号表示字面量加号键；先归一为 plus，避免 split 出空 token。
+        if normalized == "+" {
+            normalized = "plus"
+        } else if normalized.hasSuffix("++") {
+            while normalized.hasSuffix("+") { normalized.removeLast() }
+            normalized = normalized.isEmpty ? "plus" : normalized + "+plus"
+        }
+        let tokens = normalized
+            .split(separator: "+", omittingEmptySubsequences: false)
             .map(String.init)
-        guard let last = tokens.last, !last.isEmpty else { return nil }
+        guard !tokens.isEmpty, tokens.allSatisfy({ !$0.isEmpty }), let last = tokens.last else { return nil }
         var flags: CGEventFlags = []
         for modifier in tokens.dropLast() {
             switch modifier {
@@ -855,12 +862,47 @@ public enum KeyMap {
         case "capslock", "caps_lock": return (57, flags.union(.maskAlphaShift))
         default: break
         }
+        // 符号名别名：先按当前布局解析基础键位，再叠加符号自身需要的 Shift（与用户显式 Shift 用 union 去重）。
+        if let alias = symbolAliases[last], let resolved = layout.resolve(alias.character) {
+            return (resolved.keyCode, flags.union(resolved.flags).union(alias.flags))
+        }
         // 字母/符号按当前布局解析；布局表缺失时由 mapper 回退 US。
         if last.count == 1, let character = last.first, let resolved = layout.resolve(character) {
             return (resolved.keyCode, flags.union(resolved.flags))
         }
         return nil
     }
+
+    private static let symbolAliases: [String: (character: Character, flags: CGEventFlags)] = [
+        "plus": ("=", [.maskShift]),
+        "minus": ("-", []),
+        "equal": ("=", []), "equals": ("=", []),
+        "comma": (",", []),
+        "period": (".", []), "dot": (".", []),
+        "slash": ("/", []),
+        "backslash": ("\\", []),
+        "semicolon": (";", []),
+        "quote": ("'", []), "apostrophe": ("'", []),
+        "bracketleft": ("[", []), "leftbracket": ("[", []), "lbracket": ("[", []),
+        "bracketright": ("]", []), "rightbracket": ("]", []), "rbracket": ("]", []),
+        "grave": ("`", []), "backquote": ("`", []), "backtick": ("`", []),
+        "underscore": ("-", [.maskShift]),
+        "colon": (";", [.maskShift]),
+        "question": ("/", [.maskShift]), "questionmark": ("/", [.maskShift]),
+        "exclamation": ("1", [.maskShift]), "exclamationmark": ("1", [.maskShift]),
+        "at": ("2", [.maskShift]),
+        "dollar": ("4", [.maskShift]),
+        "percent": ("5", [.maskShift]),
+        "ampersand": ("7", [.maskShift]),
+        "asterisk": ("8", [.maskShift]),
+        "parenleft": ("9", [.maskShift]), "leftparen": ("9", [.maskShift]),
+        "parenright": ("0", [.maskShift]), "rightparen": ("0", [.maskShift]),
+        "braceleft": ("[", [.maskShift]), "leftbrace": ("[", [.maskShift]),
+        "braceright": ("]", [.maskShift]), "rightbrace": ("]", [.maskShift]),
+        "bar": ("\\", [.maskShift]), "pipe": ("\\", [.maskShift]),
+        "tilde": ("`", [.maskShift]),
+        "less": (",", [.maskShift]), "greater": (".", [.maskShift])
+    ]
 
     private static let nameMap: [String: CGKeyCode] = [
         "return": 36, "enter": 36,
@@ -1415,7 +1457,7 @@ public struct PhysicalInputQuietGate: Equatable, Sendable {
     public static func category(for action: Action) -> String? {
         switch action {
         case .click, .doubleClick, .rightClick, .middleClick, .clickCount, .clickAtCursor,
-             .confirmAction, .drag, .dragPath, .dragFromCursor, .holdMouse,
+             .confirmAction, .drag, .dragWithButton, .dragPath, .dragFromCursor, .holdMouse,
              .axPress, .axConfirm, .axSelect, .axShowMenu, .axRaiseWindow:
             return "click"
         case .move, .moveRelative, .scroll:
@@ -1615,6 +1657,21 @@ public final class InputExecutor {
         // 使用进程私有事件源 + 自定义标记；不要用 .hidSystemState，否则本 App 注入的点击/按键
         // 会被物理输入监听误判为真实用户输入并自动暂停任务。
         self.eventSource = CGEventSource(stateID: .privateState)
+    }
+
+    /// 可中断的节奏等待（用于连续按键的通用最小节奏间隔，不写入动作历史/不计入动作数）。
+    /// 返回 false 表示等待期间收到停止/取消信号，调用方应结束本轮。
+    public func performPacingWait(milliseconds: Int) -> Bool {
+        guard !dryRun else { return true }
+        var remaining = max(0, milliseconds)
+        let sliceMs = 25
+        while remaining > 0 {
+            if environment.cancelProvider() { return false }
+            let step = min(sliceMs, remaining)
+            environment.sleepMicroseconds(UInt32(step) * 1000)
+            remaining -= step
+        }
+        return true
     }
 
     public func execute(_ action: Action, index: Int, total: Int) -> ExecutionRecord {
@@ -1828,6 +1885,8 @@ public final class InputExecutor {
                 detail = "would move -> 屏幕(\(fmt(x)), \(fmt(y)))"
             case .drag(let fromX, let fromY, let toX, let toY):
                 detail = "would drag -> 屏幕(\(fmt(fromX)), \(fmt(fromY))) -> (\(fmt(toX)), \(fmt(toY)))"
+            case .dragWithButton(let fromX, let fromY, let toX, let toY, let button):
+                detail = "would drag (\(button)) -> 屏幕(\(fmt(fromX)), \(fmt(fromY))) -> (\(fmt(toX)), \(fmt(toY)))"
             case .middleClick(let x, let y):
                 detail = "would middle_click -> 屏幕(\(fmt(x)), \(fmt(y)))"
             case .clickCount(let x, let y, let count, let button, let pressMs):
@@ -1976,6 +2035,29 @@ public final class InputExecutor {
             }
             postMouse(type: .leftMouseUp, at: end, clickState: 1)
             return ExecutionRecord(action: action, outcome: .executed("drag 屏幕(\(fmt(fromX)), \(fmt(fromY))) -> (\(fmt(toX)), \(fmt(toY)))"))
+        case .dragWithButton(let fromX, let fromY, let toX, let toY, let button):
+            let start = CGPoint(x: fromX, y: fromY)
+            let end = CGPoint(x: toX, y: toY)
+            let (downType, upType, cgButton) = mouseTypes(for: button)
+            let dragType: CGEventType
+            switch button {
+            case "right": dragType = .rightMouseDragged
+            case "middle": dragType = .otherMouseDragged
+            default: dragType = .leftMouseDragged
+            }
+            postMouse(type: .mouseMoved, at: start, clickState: 0)
+            sleepMicroseconds(20_000)
+            postMouse(type: downType, at: start, clickState: 1, button: cgButton)
+            sleepMicroseconds(30_000)
+            let steps = 10
+            for step in 1...steps {
+                let t = Double(step) / Double(steps)
+                let point = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+                postMouse(type: dragType, at: point, clickState: 1, button: cgButton)
+                sleepMicroseconds(15_000)
+            }
+            postMouse(type: upType, at: end, clickState: 1, button: cgButton)
+            return ExecutionRecord(action: action, outcome: .executed("drag (\(button)) 屏幕(\(fmt(fromX)), \(fmt(fromY))) -> (\(fmt(toX)), \(fmt(toY)))"))
         case .type(let text):
             let prepared = keyboardDelivery(for: action)
             guard let delivery = prepared.delivery else { return prepared.failure! }
@@ -2398,7 +2480,7 @@ public final class InputExecutor {
              .middleClick(let x, let y),
              .clickCount(let x, let y, _, _, _):
             recordClickTarget(at: CGPoint(x: x, y: y))
-        case .drag(let fromX, let fromY, _, _):
+        case .drag(let fromX, let fromY, _, _), .dragWithButton(let fromX, let fromY, _, _, _):
             recordClickTarget(at: CGPoint(x: fromX, y: fromY))
         case .clickAtCursor, .dragFromCursor:
             recordClickTarget(at: environment.pointerLocationProvider())
@@ -2887,18 +2969,57 @@ public final class InputExecutor {
 
 /// Esc 两次 / 手动请求停止的控制器。
 public final class StopController: @unchecked Sendable {
+    /// 停止请求来源（仅用于脱敏审计：只记录枚举名，不记录快捷键/配置/文本）。
+    public enum StopSource: String, Sendable {
+        case button
+        case hotkey
+        case menu
+        case queueSwitch
+        case queueDismiss
+        case appQuit
+        case escMonitor
+        case escPoll
+        case hidePanel
+        case sendButton
+    }
+
     private let lock = NSLock()
     private var stopRequested = false
+    private var lastStopSource: StopSource?
     private var escapeCount = 0
     private var lastEscapeTime: TimeInterval = 0
     private var monitors: [Any] = []
     private var lastPolledEscapeState = false
+    /// 当前物理 Esc 按下保持是否已由键盘监听或轮询计过数，避免同一次按键被两条检测路径重复算成双按。
+    private var monitorHoldDown = false
+    private var pollCountedHold = false
+    /// 轮询计数保持的起始时间；`pollCountedHold` 超过同一次按下保持窗口后自动失效，避免 keyUp 丢失时吞掉下一次 Esc。
+    private var pollCountedAt: TimeInterval = 0
+    private let pollHoldDedupWindow: TimeInterval = 1.5
     private var installedGlobalMonitor = false
     private var installedLocalMonitor = false
     private var skippedGlobalMonitorForAuthorization = false
     private let ownPID = Int64(getpid())
+    private let escapeKeyStateProvider: (CGKeyCode) -> Bool
+    private let clock: () -> TimeInterval
 
-    public init() {}
+    /// `escapeKeyStateProvider` / `clock` 仅用于离线自测注入按键状态与时间；生产默认读取系统组合会话状态与当前时间。
+    public init(
+        escapeKeyStateProvider: @escaping (CGKeyCode) -> Bool = { key in
+            CGEventSource.keyState(.combinedSessionState, key: key)
+        },
+        clock: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 }
+    ) {
+        self.escapeKeyStateProvider = escapeKeyStateProvider
+        self.clock = clock
+    }
+
+    /// 最近一次实际触发停止的来源；`reset()` 后清空。仅含枚举名，无敏感信息。
+    public var stopSource: StopSource? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastStopSource
+    }
 
     /// 自测/审计：是否实际安装了全局 keyDown monitor。
     public var hasGlobalMonitor: Bool {
@@ -2923,16 +3044,27 @@ public final class StopController: @unchecked Sendable {
     public func reset() {
         lock.lock()
         stopRequested = false
+        lastStopSource = nil
         escapeCount = 0
         lastEscapeTime = 0
         lastPolledEscapeState = false
+        monitorHoldDown = false
+        pollCountedHold = false
+        pollCountedAt = 0
         lock.unlock()
     }
 
-    public func requestStop() {
+    /// 请求停止并记录来源。返回 `true` 表示本次调用新触发了停止（用于审计去重）。
+    @discardableResult
+    public func requestStop(source: StopSource = .button) -> Bool {
         lock.lock()
+        defer { lock.unlock() }
+        let wasRequested = stopRequested
         stopRequested = true
-        lock.unlock()
+        if !wasRequested {
+            lastStopSource = source
+        }
+        return !wasRequested
     }
 
     public var shouldStop: Bool {
@@ -2955,9 +3087,14 @@ public final class StopController: @unchecked Sendable {
         lock.unlock()
         if alreadyInstalled { return }
         let handler: (NSEvent?) -> Void = { [weak self] event in
-            self?.handleEscapeEventForTesting(event)
+            guard let event else { return }
+            if event.type == .keyUp {
+                self?.handleEscapeReleaseForTesting(event)
+            } else {
+                self?.handleEscapeEventForTesting(event)
+            }
         }
-        if let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { event in
+        if let local = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp], handler: { event in
             handler(event)
             return event
         }) {
@@ -2972,7 +3109,7 @@ public final class StopController: @unchecked Sendable {
             lock.unlock()
             return
         }
-        if let global = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { event in handler(event) }) {
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .keyUp], handler: { event in handler(event) }) {
             lock.lock()
             monitors.append(global)
             installedGlobalMonitor = true
@@ -2980,60 +3117,108 @@ public final class StopController: @unchecked Sendable {
         }
     }
 
-    /// 仅当事件是真实物理 Esc keyDown 时记一次；忽略本 App 合成事件（带标记 / privateState / 非 HID）。
+    /// 仅当事件是真实物理 Esc keyDown 时记一次；忽略本 App 合成事件（带标记 / privateState / 非 HID）
+    /// 以及长按自动重复的 keyDown（`isARepeat`）。
     @discardableResult
     public func handleEscapeEventForTesting(_ event: NSEvent?) -> Bool {
-        guard let event, event.type == .keyDown, event.keyCode == 53 else { return false }
+        guard let event, event.type == .keyDown, event.keyCode == 53, !event.isARepeat else { return false }
         guard SyntheticEventMarker.isPhysicalNSEvent(event, ownPID: ownPID) else { return false }
-        recordEscape()
+        noteMonitorEscapeDown()
+        return true
+    }
+
+    /// 物理 Esc keyUp：结束当前按下保持状态，供下一次独立按键计数（不直接改变停止状态）。
+    @discardableResult
+    public func handleEscapeReleaseForTesting(_ event: NSEvent?) -> Bool {
+        guard let event, event.type == .keyUp, event.keyCode == 53 else { return false }
+        guard SyntheticEventMarker.isPhysicalNSEvent(event, ownPID: ownPID) else { return false }
+        lock.lock()
+        monitorHoldDown = false
+        pollCountedHold = false
+        pollCountedAt = 0
+        // keyUp 后系统 keyState 可能仍滞后一拍为 true；记为已按下避免轮询把同一次保持误判成新的边沿。
+        lastPolledEscapeState = true
+        lock.unlock()
         return true
     }
 
     public func removeMonitors() {
+        // 清理监听期间遗留的保持状态，并把轮询边沿同步到当前实际按键状态（按键仍按住时不误计新按下）。
+        let pressedNow = escapeKeyStateProvider(53)
         lock.lock()
         let current = monitors
         monitors.removeAll()
         installedGlobalMonitor = false
         installedLocalMonitor = false
         skippedGlobalMonitorForAuthorization = false
+        monitorHoldDown = false
+        pollCountedHold = false
+        pollCountedAt = 0
+        lastPolledEscapeState = pressedNow
         lock.unlock()
         for monitor in current {
             NSEvent.removeMonitor(monitor)
         }
     }
 
+    /// 直接记录一次 Esc 按下（供测试/旧调用）；事件监听路径还会按“单次按下保持”去重。
     public func recordEscape() {
-        let now = Date().timeIntervalSince1970
+        let now = clock()
         lock.lock()
+        noteEscapeLocked(now: now, source: .escMonitor)
+        lock.unlock()
+    }
+
+    private func noteMonitorEscapeDown() {
+        let now = clock()
+        lock.lock()
+        defer { lock.unlock() }
+        monitorHoldDown = true
+        if pollCountedHold {
+            if now - pollCountedAt <= pollHoldDedupWindow {
+                // 轮询已经先看到了同一次按下：不能再算第二次。
+                return
+            }
+            // 轮询留下的保持已超过窗口（keyUp 丢失/轮询被抑制）：本次 keyDown 视为新的独立按下。
+            pollCountedHold = false
+            pollCountedAt = 0
+        }
+        noteEscapeLocked(now: now, source: .escMonitor)
+    }
+
+    private func noteEscapeLocked(now: TimeInterval, source: StopSource) {
         if now - lastEscapeTime <= 1.5 {
             escapeCount += 1
         } else {
             escapeCount = 1
         }
         lastEscapeTime = now
-        if escapeCount >= 2 {
+        if escapeCount >= 2 && !stopRequested {
             stopRequested = true
+            lastStopSource = source
         }
-        lock.unlock()
     }
 
     private func pollEscapeIfNeeded() {
         // 本 App 正在注入键鼠事件时跳过采样，避免合成 Esc/修饰键被当成用户紧急停止。
         guard !SyntheticInputActivity.shared.isActiveOrRecent() else { return }
-        let pressed = CGEventSource.keyState(.combinedSessionState, key: 53)
+        let pressed = escapeKeyStateProvider(53)
+        let now = clock()
         lock.lock()
         defer { lock.unlock() }
         if pressed && !lastPolledEscapeState {
-            let now = Date().timeIntervalSince1970
-            if now - lastEscapeTime <= 1.5 {
-                escapeCount += 1
-            } else {
-                escapeCount = 1
+            // 键盘监听已经先计过这次按下（keyDown 事件），轮询看到的只是同一次保持。
+            if !monitorHoldDown && !pollCountedHold {
+                noteEscapeLocked(now: now, source: .escPoll)
+                pollCountedHold = true
+                pollCountedAt = now
             }
-            lastEscapeTime = now
-            if escapeCount >= 2 {
-                stopRequested = true
-            }
+        }
+        if !pressed {
+            // 物理松开：允许下一次独立按键计数；同时清理可能缺失 keyUp 事件时遗留的监听按住状态。
+            monitorHoldDown = false
+            pollCountedHold = false
+            pollCountedAt = 0
         }
         lastPolledEscapeState = pressed
     }

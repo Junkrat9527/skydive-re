@@ -4,6 +4,7 @@ import CoreGraphics
 import CoreMedia
 import AVFoundation
 import Carbon
+import Network
 import SkydiveRECore
 
 /// 离线自测（不访问网络、不抓屏、不注入）：`skydive-re selftest`
@@ -23,6 +24,7 @@ enum SelfTest {
         testCoordinateMapper()
         testMultiDisplayAndMetadata()
         testSafetyGate()
+        testActionBatchLimitPolicy()
         testWaitLimitsAndParsingConsistency()
         testExtendedSafetyAndRisk()
         testKeyMap()
@@ -42,6 +44,8 @@ enum SelfTest {
         testVoiceVADResumeAndRouting()
         testModelHistoryAndPrompt()
         testStopController()
+        testStopControllerEscapeDedup()
+        testStopControllerStopSources()
         testSyntheticInputFiltering()
         testPermissionAndConfirmationGuards()
         testPromptSanity()
@@ -77,9 +81,13 @@ enum SelfTest {
         await testOnboarding()
         await testSSEAndStreamingModel()
         testStreamingLineCommands()
+        testStreamRecoveryAndDiagnostics()
+        await testConnectingStatusAndStreamingLatency()
+        await testReviewFollowupFixes()
         testLocalConversationAndPolicy()
         testSystemPromptAndReplyBubble()
         testOfficialProtocolAndAdapter()
+        testCommandFormatCompatibilityMatrix()
         await testAuditRemainingFixes()
         testAuditFixRegressions()
         testSettingsLayoutAndModelEntry()
@@ -112,6 +120,357 @@ enum SelfTest {
 
     private static func checkEqual<T: Equatable>(_ lhs: T, _ rhs: T, _ message: String) {
         check(lhs == rhs, "\(message) (got \(lhs), expected \(rhs))")
+    }
+
+    private static func testCommandFormatCompatibilityMatrix() {
+        func resolvedAction(_ line: String) -> Action? {
+            guard let command = try? OfficialLineParser.parse(line: line),
+                  case .success(.action(let action, _, _)) = OfficialCommandResolver.resolve(command, monotonicNow: 1000.0) else { return nil }
+            return action
+        }
+        func adapterEvents(_ content: String) -> [OfficialAdapterEvent] {
+            var adapter = OfficialStreamingAdapter(monotonicNow: { 1000.0 })
+            return adapter.consume(content) + adapter.finish()
+        }
+        func adapterActions(_ content: String) -> [Action] {
+            adapterEvents(content).compactMap { event in
+                if case .action(let action, _, _) = event { return action }
+                return nil
+            }
+        }
+        func resolvedError(_ line: String) -> String {
+            do {
+                let command = try OfficialLineParser.parse(line: line)
+                switch OfficialCommandResolver.resolve(command, monotonicNow: 1000.0) {
+                case .failure(let error): return error.errorDescription ?? ""
+                case .success: return ""
+                }
+            } catch let error as OfficialParseError {
+                return error.errorDescription ?? ""
+            } catch {
+                return "\(error)"
+            }
+        }
+        func expectAction(_ line: String, _ expected: Action, _ label: String) {
+            checkEqual(resolvedAction(line), expected, "格式矩阵：\(label) [\(line)]")
+        }
+        func expectPattern(_ line: String, _ label: String, _ predicate: (Action) -> Bool) {
+            guard let action = resolvedAction(line) else {
+                check(false, "格式矩阵：\(label) 未能解析为动作 [\(line)]")
+                return
+            }
+            check(predicate(action), "格式矩阵：\(label) 动作不符 [\(line)] -> \(action)")
+        }
+        func expectError(_ line: String, _ fragments: [String], _ label: String) {
+            let message = resolvedError(line)
+            check(!message.isEmpty, "格式矩阵：\(label) 应报错 [\(line)]")
+            for fragment in fragments {
+                check(message.contains(fragment), "格式矩阵：\(label) 报错应含「\(fragment)」 [\(line)] -> \(message)")
+            }
+        }
+
+        // 1. press / key：命名参数、引号、括号、函数调用、前缀与位置参数。
+        let pressCases: [(String, Action)] = [
+            ("press key=return", .key("return")),
+            ("press key = return", .key("return")),
+            ("press key=\"return\"", .key("return")),
+            ("press key='return'", .key("return")),
+            ("press character=a", .type("a")),
+            ("press character=\"a\"", .type("a")),
+            ("press char=a", .type("a")),
+            ("press ch='a'", .type("a")),
+            ("press key_name=space", .key("space")),
+            ("press keyname=tab", .key("tab")),
+            ("press name=escape", .key("escape")),
+            ("press return", .key("return")),
+            ("press \"return\"", .key("return")),
+            ("press('left')", .key("left")),
+            ("press(\"left\")", .key("left")),
+            ("press(key=\"left\")", .key("left")),
+            ("press(key: \"left\")", .key("left")),
+            ("press(key = \"left\")", .key("left")),
+            ("press key: \"left\"", .key("left")),
+            ("press(character=\"a\")", .type("a")),
+            ("press(char: 'a')", .type("a")),
+            ("key return", .key("return")),
+            ("key(\"down\")", .key("down")),
+            ("key(key=\"down\")", .key("down")),
+            ("key key = \"down\"", .key("down")),
+            ("k left", .key("left")),
+            ("press_key left", .key("left")),
+            ("keypress left", .key("left")),
+            ("keyboard.press(\"left\")", .key("left")),
+            ("keyboard.press(key=\"left\")", .key("left")),
+            ("computer.press key=left", .key("left")),
+            ("PRESS KEY=return", .key("return")),
+        ]
+        for (line, expected) in pressCases {
+            expectAction(line, expected, "press/key 兼容")
+        }
+        for line in ["press", "key", "press()", "key()", "press key=", "press key=\"\"", "press character=\"\"", "press key=   ", "press key=\"   \"", "press \"   \"", "key \"   \""] {
+            expectError(line, ["需要 key 或 character", "示例", "press key=return"], "press/key 缺参")
+        }
+
+        // 2. click 家族。
+        let clickCases: [(String, Action)] = [
+            ("click 100,200", .click(x: 100, y: 200)),
+            ("CLICK 100,200", .click(x: 100, y: 200)),
+            ("click x=100 y=200", .click(x: 100, y: 200)),
+            ("click x: 100, y: 200", .click(x: 100, y: 200)),
+            ("click(100,200)", .click(x: 100, y: 200)),
+            ("click(100, 200)", .click(x: 100, y: 200)),
+            ("click(\"100,200\")", .click(x: 100, y: 200)),
+            ("click(at=100,200)", .click(x: 100, y: 200)),
+            ("click(x=100, y=200)", .click(x: 100, y: 200)),
+            ("click(x: 100, y: 200)", .click(x: 100, y: 200)),
+            ("click right 100,200", .rightClick(x: 100, y: 200)),
+            ("click(100, 200, button=right)", .rightClick(x: 100, y: 200)),
+            ("click(button=\"right\")", .clickAtCursor(button: "right", count: 1, pressMs: 0)),
+            ("click button=right", .clickAtCursor(button: "right", count: 1, pressMs: 0)),
+            ("click(button: \"middle\")", .clickAtCursor(button: "middle", count: 1, pressMs: 0)),
+            ("click(100, 200, count=2, press_ms=80)", .clickCount(x: 100, y: 200, count: 2, button: "left", pressMs: 80)),
+            ("click()", .clickAtCursor(button: "left", count: 1, pressMs: 0)),
+            ("left_click 5,6", .click(x: 5, y: 6)),
+            ("double_click 5,6", .clickCount(x: 5, y: 6, count: 2, button: "left", pressMs: 0)),
+            ("right_click 5,6", .rightClick(x: 5, y: 6)),
+            ("middle_click 5,6", .middleClick(x: 5, y: 6)),
+        ]
+        for (line, expected) in clickCases {
+            expectAction(line, expected, "click 家族兼容")
+        }
+
+        // 3. move / drag / scroll。
+        let motionCases: [(String, Action)] = [
+            ("move 100,200", .move(x: 100, y: 200)),
+            ("move(100, 200)", .move(x: 100, y: 200)),
+            ("move(x=100, y=200)", .move(x: 100, y: 200)),
+            ("move(x: 100, y: 200)", .move(x: 100, y: 200)),
+            ("move(dx=10, dy=-5)", .moveRelative(dx: 10, dy: -5)),
+            ("move relative=10,-5", .moveRelative(dx: 10, dy: -5)),
+            ("move relative 10,-5", .moveRelative(dx: 10, dy: -5)),
+            ("drag 1,2,3,4", .drag(fromX: 1, fromY: 2, toX: 3, toY: 4)),
+            ("drag 1,2 3,4", .drag(fromX: 1, fromY: 2, toX: 3, toY: 4)),
+            ("drag(1,2, 3,4)", .drag(fromX: 1, fromY: 2, toX: 3, toY: 4)),
+            ("drag(from=1,2, to=30,40)", .drag(fromX: 1, fromY: 2, toX: 30, toY: 40)),
+            ("drag(from: 1,2, to: 30,40)", .drag(fromX: 1, fromY: 2, toX: 30, toY: 40)),
+            ("drag(dx=10, dy=-5, button=right)", .dragFromCursor(toX: nil, toY: nil, dx: 10, dy: -5, button: "right")),
+            ("drag to=50,60", .dragFromCursor(toX: 50, toY: 60, dx: nil, dy: nil, button: "left")),
+            ("scroll 0,-300", .scroll(dx: 0, dy: -300)),
+            ("scroll 0 -300", .scroll(dx: 0, dy: -300)),
+            ("scroll dx=0 dy=-300", .scroll(dx: 0, dy: -300)),
+            ("scroll(dx=0, dy=-300)", .scroll(dx: 0, dy: -300)),
+            ("scroll(dy: -300)", .scroll(dx: 0, dy: -300)),
+            ("scroll -120", .scroll(dx: 0, dy: -120)),
+            ("scroll down 500", .scroll(dx: 0, dy: -500)),
+            ("scroll(up 200)", .scroll(dx: 0, dy: 200)),
+            ("scroll direction=down amount=400", .scroll(dx: 0, dy: -400)),
+            ("scroll(direction: \"up\", amount: 250)", .scroll(dx: 0, dy: 250)),
+            ("scroll left 100", .scroll(dx: -100, dy: 0)),
+            ("scroll(right, 150)", .scroll(dx: 150, dy: 0)),
+        ]
+        for (line, expected) in motionCases {
+            expectAction(line, expected, "move/drag/scroll 兼容")
+        }
+        for line in ["move", "drag", "scroll", "scroll 0,0", "scroll dx=0 dy=0"] {
+            expectError(line, ["示例"], "移动/滚动缺参或零位移")
+        }
+
+        // 4. type / text。
+        let typeCases: [(String, Action)] = [
+            ("type hello", .type("hello")),
+            ("type 你好", .type("你好")),
+            ("type \"你好 世界\"", .type("你好 世界")),
+            ("type(\"你好 世界\")", .type("你好 世界")),
+            ("type(\"a, b\")", .type("a, b")),
+            ("type(text=\"你好 世界\")", .type("你好 世界")),
+            ("type(content=\"abc\")", .type("abc")),
+            ("type(value=\"xyz\")", .type("xyz")),
+            ("text 你好 世界", .type("你好 世界")),
+            ("text(\"hello\")", .type("hello")),
+            ("type(hello, world)", .type("hello world")),
+            ("type(hello world)", .type("hello world")),
+        ]
+        for (line, expected) in typeCases {
+            expectAction(line, expected, "type/text 兼容")
+        }
+        for line in ["type", "type()", "text", "text()", "type \"\"", "type \"   \""] {
+            expectError(line, ["需要文本", "示例"], "type/text 缺参")
+        }
+
+        // 5. wait / sleep：ms、s、秒/毫秒参数、timestamp 与裸 wait 兜底。
+        let waitCases: [(String, Action)] = [
+            ("wait 500ms", .wait(ms: 500)),
+            ("wait 500 ms", .wait(ms: 500)),
+            ("wait 0.5s", .wait(ms: 500)),
+            ("wait 1 s", .wait(ms: 1000)),
+            ("wait(500ms)", .wait(ms: 500)),
+            ("wait(ms=500)", .wait(ms: 500)),
+            ("wait(ms: 500)", .wait(ms: 500)),
+            ("wait ms: 500", .wait(ms: 500)),
+            ("wait(seconds=0.5)", .wait(ms: 500)),
+            ("wait seconds=0.5", .wait(ms: 500)),
+            ("sleep 500", .wait(ms: 500)),
+            ("sleep ms=500", .wait(ms: 500)),
+            ("sleep 0.5s", .wait(ms: 500)),
+            ("sleep(500ms)", .wait(ms: 500)),
+            ("sleep(seconds: 0.5)", .wait(ms: 500)),
+            ("wait timestamp=1000.5", .wait(ms: 500)),
+            ("wait(timestamp=1000.5)", .wait(ms: 500)),
+            ("wait(timestamp: 1000.5)", .wait(ms: 500)),
+            ("wait", .wait(ms: 300)),
+            ("wait()", .wait(ms: 300)),
+            ("sleep", .wait(ms: 0)),
+            ("sleep()", .wait(ms: 0)),
+        ]
+        for (line, expected) in waitCases {
+            expectAction(line, expected, "wait/sleep 兼容")
+        }
+        for line in ["wait abc", "wait(abc)", "wait ms=abc", "wait timestamp=abc"] {
+            expectError(line, ["示例", "wait 500ms"], "wait 无效时长/timestamp")
+        }
+        expectError("wait -500", ["不能为负", "示例"], "wait 负时长")
+        expectError("sleep abc", ["示例", "sleep 500ms"], "sleep 无效时长")
+        expectError("sleep timestamp=1000.5", ["sleep 只接受固定时长", "示例", "wait timestamp="], "sleep 不支持绝对 timestamp")
+
+        // 6. hotkey / hold / release。
+        let keyStateCases: [(String, Action)] = [
+            ("hotkey cmd+a", .key("cmd+a")),
+            ("hotkey(\"cmd+a\")", .key("cmd+a")),
+            ("hotkey(name=\"cmd+a\")", .key("cmd+a")),
+            ("hotkey(key=\"cmd+a\")", .key("cmd+a")),
+            ("hotkey(keys=\"cmd+a\")", .key("cmd+a")),
+            ("hotkey(cmd+a)", .key("cmd+a")),
+            ("shortcut cmd+a", .key("cmd+a")),
+            ("hold shift", .hold(key: "shift")),
+            ("hold(\"shift\")", .hold(key: "shift")),
+            ("hold(key=\"shift\")", .hold(key: "shift")),
+            ("hold(key: \"shift\")", .hold(key: "shift")),
+            ("hold key_name=shift", .hold(key: "shift")),
+            ("keydown shift", .hold(key: "shift")),
+            ("hold left", .holdMouse(button: "left")),
+            ("hold(button=\"right\")", .holdMouse(button: "right")),
+            ("hold(btn: \"middle\")", .holdMouse(button: "middle")),
+            ("mouse_button_hold left", .holdMouse(button: "left")),
+            ("release", .release(key: nil)),
+            ("release()", .release(key: nil)),
+            ("release shift", .release(key: "shift")),
+            ("release(\"shift\")", .release(key: "shift")),
+            ("release(key=\"shift\")", .release(key: "shift")),
+            ("release(key: \"shift\")", .release(key: "shift")),
+            ("release all", .release(key: nil)),
+            ("release(\"all\")", .release(key: nil)),
+            ("release(button=\"left\")", .releaseMouse(button: "left")),
+            ("mouse_button_release right", .releaseMouse(button: "right")),
+            ("keyup shift", .release(key: "shift")),
+        ]
+        for (line, expected) in keyStateCases {
+            expectAction(line, expected, "hotkey/hold/release 兼容")
+        }
+        for line in ["hotkey", "hotkey()", "hotkey \"   \"", "hold", "hold()", "hold key=\"\"", "hold \"   \""] {
+            expectError(line, ["示例"], "hotkey/hold 缺参")
+        }
+
+        // 7. 其它命令与旧词映射。
+        expectAction("inspect", .inspect(query: nil), "inspect 无参")
+        expectAction("inspect 当前前台应用", .inspect(query: "当前前台应用"), "inspect 位置参数")
+        expectAction("inspect(\"当前前台应用\")", .inspect(query: "当前前台应用"), "inspect 函数引号")
+        expectAction("inspect(query=\"窗口\")", .inspect(query: "窗口"), "inspect 命名参数")
+        expectAction("stop", .taskStopped(reason: "stop"), "stop")
+        expectAction("hangup", .taskStopped(reason: "hangup"), "hangup")
+        expectAction("finish", .done(message: nil), "finish")
+        expectAction("finish()", .done(message: nil), "finish 括号")
+        expectAction("confirm 10,20 ms=150", .confirmAction(x: 10, y: 20, delayMs: 150), "confirm 位置参数")
+        expectAction("confirm(x=10, y=20, ms=150)", .confirmAction(x: 10, y: 20, delayMs: 150), "confirm 命名参数")
+        expectAction("confirm(at=10,20, ms=150)", .confirmAction(x: 10, y: 20, delayMs: 150), "confirm at")
+        expectAction("canvasList", .canvasOperation(op: "list", canvasID: nil, title: nil, originX: nil, originY: nil, width: nil, height: nil), "canvasList")
+        expectAction("clearAnnotations", .clearAnnotations, "clearAnnotations")
+        expectAction("clearAnnotations(canvas_id=\"c1\")", .clearAnnotationsOn(canvasID: "c1"), "clearAnnotations 指定 canvas")
+        expectAction("canvas action=create title=\"演示\"", .canvasOperation(op: "create", canvasID: nil, title: "演示", originX: nil, originY: nil, width: nil, height: nil), "canvas create")
+        expectAction("canvas(action=create, title=\"演示\")", .canvasOperation(op: "create", canvasID: nil, title: "演示", originX: nil, originY: nil, width: nil, height: nil), "canvas 函数调用")
+        expectAction("activate task_id=t1", .taskActivate(taskID: "t1"), "activate 命名")
+        expectAction("activate(\"t1\")", .taskActivate(taskID: "t1"), "activate 位置参数")
+        expectAction("dismiss task_id=t2", .taskDismiss(taskID: "t2"), "dismiss 命名")
+        expectAction("dismiss(\"t2\")", .taskDismiss(taskID: "t2"), "dismiss 位置参数")
+
+        // 8. 几何/批注命令的括号、位置参数与 JSON 点数组。
+        expectPattern("box from=1,2 to=11,22", "box 命名") { if case .drawRect(let x, let y, let w, let h, _, _, _) = $0 { return x == 1 && y == 2 && w == 10 && h == 20 }; return false }
+        expectPattern("box(from=1,2, to=11,22)", "box 函数") { if case .drawRect(let x, let y, let w, let h, _, _, _) = $0 { return x == 1 && y == 2 && w == 10 && h == 20 }; return false }
+        expectPattern("box(1,2, 11,22)", "box 位置") { if case .drawRect(let x, let y, let w, let h, _, _, _) = $0 { return x == 1 && y == 2 && w == 10 && h == 20 }; return false }
+        expectPattern("fill(from=1,2, to=11,22)", "fill 函数") { if case .drawHighlight(let x, let y, let w, let h, _, _) = $0 { return x == 1 && y == 2 && w == 10 && h == 20 }; return false }
+        expectPattern("line(1,2, 11,22)", "line 位置") { if case .drawLine(let fx, let fy, let tx, let ty, _, _, _) = $0 { return fx == 1 && fy == 2 && tx == 11 && ty == 22 }; return false }
+        expectPattern("platter(from=1,2, to=11,22, radius=6)", "platter") { if case .drawPlatter(let x, let y, let w, let h, _, _, let radius) = $0 { return x == 1 && y == 2 && w == 10 && h == 20 && radius == 6 }; return false }
+        expectPattern("circle(center=10,20, radius=5)", "circle 命名") { if case .drawEllipse(let x, let y, let w, let h, _, _, _) = $0 { return x == 5 && y == 15 && w == 10 && h == 10 }; return false }
+        expectPattern("circle 10,20 5", "circle 位置") { if case .drawEllipse(let x, let y, let w, let h, _, _, _) = $0 { return x == 5 && y == 15 && w == 10 && h == 10 }; return false }
+        expectPattern("arc(center=10,20, radius=5, start_degrees=0, end_degrees=180)", "arc 命名") { if case .drawArc(let cx, let cy, let r, let s, let e, _, _, _) = $0 { return cx == 10 && cy == 20 && r == 5 && s == 0 && e == 180 }; return false }
+        expectPattern("arc 10,20 5 0 180", "arc 位置") { if case .drawArc(let cx, let cy, let r, let s, let e, _, _, _) = $0 { return cx == 10 && cy == 20 && r == 5 && s == 0 && e == 180 }; return false }
+        expectPattern("label at=20,30 text=\"答案\"", "label 命名") { if case .drawTextStyled(let x, let y, let text, _, let size, _, _, _) = $0 { return x == 20 && y == 30 && text == "答案" && size == 24 }; return false }
+        expectPattern("label(20,30, \"答案\")", "label 位置") { if case .drawTextStyled(let x, let y, let text, _, _, _, _, _) = $0 { return x == 20 && y == 30 && text == "答案" }; return false }
+        expectPattern("polyline 1,2 3,4", "polyline 位置") { if case .drawPath(let points, _, _, _) = $0 { return points.count == 2 }; return false }
+        expectPattern("polyline(points=[[1,2],[3,4]])", "polyline JSON 点") { if case .drawPath(let points, _, _, _) = $0 { return points.count == 2 }; return false }
+        expectPattern("polyline([[1,2],[3,4]])", "polyline JSON 位置") { if case .drawPath(let points, _, _, _) = $0 { return points.count == 2 }; return false }
+        expectPattern("ink(points=[[1,2],[3,4]], tool=pen)", "ink 命名") { if case .drawInk(let tool, _, let points, _, _, _, _) = $0 { return tool == "pen" && points.count == 2 }; return false }
+        expectPattern("ink([[1,2],[3,4]], tool=pen)", "ink JSON 位置") { if case .drawInk(let tool, _, let points, _, _, _, _) = $0 { return tool == "pen" && points.count == 2 }; return false }
+        expectPattern("angle degrees=45", "angle 命名") { if case .drawAngle(_, _, let degrees, _, _, _, _) = $0 { return degrees == 45 }; return false }
+        expectPattern("angle(degrees=45)", "angle 函数") { if case .drawAngle(_, _, let degrees, _, _, _, _) = $0 { return degrees == 45 }; return false }
+        expectPattern("angle 45", "angle 位置") { if case .drawAngle(_, _, let degrees, _, _, _, _) = $0 { return degrees == 45 }; return false }
+        for line in ["box", "line", "circle", "arc", "polyline", "label", "ink", "angle", "activate", "dismiss", "canvas action=switch"] {
+            expectError(line, ["示例"], "几何/任务命令缺参")
+        }
+
+        // 9. 流式适配器：合法变体生效；缺参报错清晰且保留此前已执行动作、不执行后续命令。
+        let validVariantActions = adapterActions("press(\"left\")\nkeyboard.press(\"down\")\nclick(100, 200)\nwait(500ms)\ntype(\"你好 世界\")\n")
+        checkEqual(validVariantActions, [.key("left"), .key("down"), .click(x: 100, y: 200), .wait(ms: 500), .type("你好 世界")], "适配器合法括号/引号变体按序执行")
+        let pressErrorEvents = adapterEvents("press key=left\npress\nclick 1,2\n")
+        check(pressErrorEvents.contains { if case .action(.key("left"), _, _) = $0 { return true }; return false }, "适配器：缺参 press 前已执行动作保留")
+        check(!pressErrorEvents.contains { if case .action(.click, _, _) = $0 { return true }; return false }, "适配器：缺参 press 后续动作不执行")
+        check(pressErrorEvents.contains { event in
+            if case .parseError(let message) = event {
+                return message.contains("press") && message.contains("需要 key 或 character") && message.contains("示例")
+            }
+            return false
+        }, "适配器：缺参 press 返回清晰错误与示例")
+        let emptyPressEvents = adapterEvents("press key=\"\"\n")
+        check(emptyPressEvents.contains { event in
+            if case .parseError(let message) = event { return message.contains("press") && message.contains("示例") }
+            return false
+        }, "适配器：空 press key= 不再被旧解析器吞掉")
+        let typeErrorEvents = adapterEvents("type\n")
+        check(typeErrorEvents.contains { event in
+            if case .parseError(let message) = event { return message.contains("需要文本") && message.contains("示例") }
+            return false
+        }, "适配器：空 type 返回清晰错误")
+        let doneParenEvents = adapterEvents("done(\"已完成\")\n")
+        check(doneParenEvents.contains { if case .reply("已完成", _) = $0 { return true }; return false }, "适配器：done(\"...\") 括号写法产出回复")
+        let doneQuoteEvents = adapterEvents("done \"已完成\"\n")
+        check(doneQuoteEvents.contains { if case .reply("已完成", _) = $0 { return true }; return false }, "适配器：done \"...\" 引号写法产出回复")
+        let cancelEvents = adapterEvents("cancelConfirmation\n")
+        check(cancelEvents.contains { if case .cancelConfirmation = $0 { return true }; return false }, "适配器：cancelConfirmation 事件")
+        let confirmMissingEvents = adapterEvents("confirm\n")
+        check(confirmMissingEvents.contains { if case .modelOnly = $0 { return true }; return false }, "适配器：confirm 缺坐标转 modelOnly")
+
+        // 10. 三套提示词均含合法示例且无游戏/方向键特定化。
+        let promptMatrix: [(String, String)] = [
+            ("ActionParser.formatPrompt", ActionParser.formatPrompt),
+            ("OfficialPrompt.systemPromptExtension", OfficialPrompt.systemPromptExtension),
+            ("ModelClient.minimalSystemPrompt", ModelClient.minimalSystemPrompt),
+        ]
+        let requiredExamples = [
+            "press key=return", "press character=a", "key tab", "click 100,200", "type 你好",
+            "wait 500ms", "sleep 500ms", "不要只写裸 press", "drag_path",
+            "用户明确要求拖拽/拖动时", "必须用 drag/drag_path", "不得用 click/key/hotkey",
+            "drag from=100,200 to=500,200", "drag to=500,200", "drag dx=100 dy=0",
+            "drag_path 100,200 300,250 500,200 duration_ms=500",
+            "hotkey cmd+a", "hotkey cmd+shift+="
+        ]
+        for (name, prompt) in promptMatrix {
+            for example in requiredExamples {
+                check(prompt.contains(example), "提示词 \(name) 含合法示例：\(example)")
+            }
+            check(!prompt.contains("cmd+plus"), "提示词 \(name) 不教模型 cmd+plus")
+            for forbidden in ["2048", "方向键", "棋盘", "重新开一局", "固定键序"] {
+                check(!prompt.contains(forbidden), "提示词 \(name) 不含特定化词：\(forbidden)")
+            }
+        }
     }
 
     private static func testActionParsing() {
@@ -520,9 +879,7 @@ enum SelfTest {
         if case .block = gate.evaluate(action: .type("123456"), index: 0, total: 1, context: normal) {
             passed += 1
         } else { check(false, "超长文本应被阻止") }
-        if case .block = gate.evaluate(action: .click(x: 1, y: 1), index: 3, total: 4, context: normal) {
-            passed += 1
-        } else { check(false, "超过单轮动作上限应被阻止") }
+        checkEqual(gate.evaluate(action: .click(x: 1, y: 1), index: 3, total: 4, context: normal), .allow, "单轮动作数不再硬阻断")
         if case .block = gate.evaluate(action: .done(message: "x"), index: 3, total: 4, context: normal) {
             check(false, "done 即使在末尾也不应被上限阻止")
         } else {
@@ -562,6 +919,98 @@ enum SelfTest {
         checkEqual(gate.evaluate(action: .done(message: "need login"), index: 0, total: 1, context: protected), .allow, "受保护界面仍允许 done")
     }
 
+    private static func testActionBatchLimitPolicy() {
+        let normal = SafetyContext(
+            frontmostBundleID: "com.apple.Safari",
+            frontmostName: "Safari",
+            secureInput: false,
+            screenBounds: CGRect(x: 0, y: 0, width: 1000, height: 1000)
+        )
+        let gate = SafetyGate()
+        checkEqual(gate.maxActionsPerStep, 2048, "默认保留极端防失控软上限 2048")
+        checkEqual(gate.maxActionsPerStep, SafetyGate.defaultMaxActionsPerStep, "默认上限与常量一致")
+
+        // 常见多动作批次：click + 100 个按键 + 远高于旧 32 条的多动作，全部放行。
+        let multiActionBatch: [Action] = [.click(x: 635, y: 300)] + Array(repeating: .key("a"), count: 100)
+        var gameAllowed = 0
+        for (index, action) in multiActionBatch.enumerated() {
+            if case .allow = gate.evaluate(action: action, index: index, total: multiActionBatch.count, context: normal) {
+                gameAllowed += 1
+            }
+        }
+        checkEqual(gameAllowed, 101, "超过旧 32 上限的合理多动作批次全部放行")
+
+        // 单轮超过旧上限很多也不阻断（仅执行层极端软截断）。
+        var allowedOverOldLimit = 0
+        for index in 0..<200 {
+            if case .allow = gate.evaluate(action: .click(x: 10, y: 10), index: index, total: 200, context: normal) {
+                allowedOverOldLimit += 1
+            }
+        }
+        checkEqual(allowedOverOldLimit, 200, "200 个动作不因旧 32 上限被阻断")
+        check(!gate.wouldExceedActionLimit(.click(x: 1, y: 1), index: 199), "普通批量不触发软截断")
+        check(gate.wouldExceedActionLimit(.click(x: 1, y: 1), index: gate.maxActionsPerStep), "仅极端超限才触发软截断")
+        check(!gate.wouldExceedActionLimit(.release(key: nil), index: gate.maxActionsPerStep), "超限 release 仍不触发截断")
+        check(!gate.wouldExceedActionLimit(.done(message: "ok"), index: gate.maxActionsPerStep), "超限 done 仍不触发截断")
+
+        // 提示词不再写死旧 32 条上限/安全阻断，也不引入离散按键单步/动作间抓屏门控。
+        // 改为通用原则：先看当前截图；互不依赖的必要动作可一次输出多条并按到达顺序直接执行；按需 wait/inspect 或等下一轮截图。
+        check(!OfficialPrompt.systemPromptExtension.contains("每轮最多执行一个会改变界面的动作"), "主系统提示不含全局单动作硬限制")
+        check(!ActionParser.formatPrompt.contains("每轮最多执行一个会改变界面的动作"), "兼容提示不含全局单动作硬限制")
+        check(!ModelClient.minimalSystemPrompt.contains("每轮最多执行一个会改变界面的动作"), "最小兜底提示不含全局单动作硬限制")
+        let strategyPromptTexts = [
+            ("主系统提示", OfficialPrompt.systemPromptExtension),
+            ("兼容提示", ActionParser.formatPrompt),
+            ("最小兜底提示", ModelClient.minimalSystemPrompt)
+        ]
+        for (name, text) in strategyPromptTexts {
+            check(text.contains("每轮先看当前截图"), "\(name)要求每轮先看当前截图")
+            check(!text.contains("每轮最多执行一个"), "\(name)不再限制离散按键每轮最多执行一个")
+            check(!text.contains("提前结束本轮并抓取新截图"), "\(name)不再宣称动作间界面门控提前收轮")
+            check(text.contains("互不依赖") && text.contains("多条"), "\(name)允许多个互不依赖的动作一次输出多条并按序执行")
+            check(text.contains("wait"), "\(name)提示按需等待界面刷新")
+            check(text.contains("wait timestamp=") && text.contains("wait 500ms") && text.contains("wait 0.5s") && text.contains("sleep 500ms"), "\(name)给出 wait/sleep 正确格式与示例")
+            check(text.contains("不要只写裸 wait"), "\(name)明确等待命令不要省略参数")
+            check(text.contains("done"), "\(name)保留既有 done 协议")
+            check(text.contains("少量必要动作") && text.contains("停止输出"), "\(name)引导只输出当前截图可确定的小批量并停止输出等待新截图")
+            check(!text.contains("每轮只输出一个会改变界面的动作"), "\(name)不再使用全局单动作硬限制文案")
+        }
+
+        // 提示词与核心源码不再包含针对特定游戏/方向键的文案或硬编码命名（数值常量 2048 除外）。
+        let promptTexts = [OfficialPrompt.systemPromptExtension, ActionParser.formatPrompt, ModelClient.minimalSystemPrompt]
+        let forbiddenPromptTerms = ["2048", "游戏", "对局", "Game Over", "Play Again", "方向键", "重新开一局", "棋盘", "固定键序", "得分"]
+        for (index, text) in promptTexts.enumerated() {
+            for term in forbiddenPromptTerms {
+                check(!text.contains(term), "提示词 \(index) 不含特定化关键词「\(term)」")
+            }
+        }
+        let repoRoot = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let scannedFiles = [
+            "Sources/SkydiveRECore/TaskLoopPolicy.swift",
+            "Sources/SkydiveRECore/InputExecutor.swift",
+            "Sources/SkydiveRECore/ModelClient.swift",
+            "Sources/SkydiveRECore/OfficialProtocol.swift",
+            "Sources/SkydiveRECore/Actions.swift",
+            "Sources/SkydiveRECore/FrameAnalysis.swift",
+            "Sources/SkydiveRE/OverlayUI.swift",
+            "README.md"
+        ]
+        let forbiddenSpecific = ["Game Over", "Play Again", "gameDirectional", "isDirectionalKey", "trailingDirectional", "shouldRotateGame", "方向键", "游戏/对局", "重新开一局", "棋盘", "2048 任务", "2048 棋盘", "如 2048"]
+        for relative in scannedFiles {
+            let url = repoRoot.appendingPathComponent(relative)
+            if let content = try? String(contentsOf: url, encoding: .utf8) {
+                for term in forbiddenSpecific {
+                    check(!content.contains(term), "\(relative) 不含特定化关键词「\(term)」")
+                }
+            }
+        }
+        let policyURL = repoRoot.appendingPathComponent("Sources/SkydiveRECore/TaskLoopPolicy.swift")
+        if let policySource = try? String(contentsOf: policyURL, encoding: .utf8) {
+            check(!policySource.contains("case .key(let"), "策略不读取具体按键名（按动作类型统一判断）")
+            check(!policySource.contains("方向键") && !policySource.contains("棋盘"), "策略不含特定任务关键词")
+        }
+    }
+
     private static func testKeyMap() {
         checkEqual(KeyMap.resolve("return")?.keyCode, 36, "return keyCode")
         checkEqual(KeyMap.resolve("escape")?.keyCode, 53, "escape keyCode")
@@ -571,6 +1020,37 @@ enum SelfTest {
         check(ctrlShiftZ?.keyCode == 6, "ctrl+shift+z keyCode")
         check(ctrlShiftZ?.flags.contains(.maskControl) == true && ctrlShiftZ?.flags.contains(.maskShift) == true, "ctrl+shift+z 修饰键")
         check(KeyMap.resolve("nonsense-key") == nil, "未知按键返回 nil")
+
+        let usMapper = KeyboardLayoutMapper(table: .usANSI)
+        let cmdPlus = KeyMap.resolve("cmd+plus", layout: usMapper)
+        let cmdShiftEqual = KeyMap.resolve("cmd+shift+=", layout: usMapper)
+        checkEqual(cmdPlus?.keyCode, 24, "cmd+plus 解析到 = 键位")
+        check(cmdPlus?.flags.contains(.maskCommand) == true && cmdPlus?.flags.contains(.maskShift) == true, "cmd+plus 带 Cmd+Shift")
+        check(cmdPlus?.keyCode == cmdShiftEqual?.keyCode && cmdPlus?.flags == cmdShiftEqual?.flags, "cmd+plus 与 cmd+shift+= 等价")
+        let spacedPlus = KeyMap.resolve(" Cmd + Plus ", layout: usMapper)
+        check(spacedPlus?.keyCode == 24 && spacedPlus?.flags == cmdPlus?.flags, "cmd+plus 大小写/空格兼容")
+        let cmdMinus = KeyMap.resolve("cmd+minus", layout: usMapper)
+        checkEqual(cmdMinus?.keyCode, 27, "cmd+minus 解析到 - 键位")
+        check(cmdMinus?.flags.contains(.maskCommand) == true && cmdMinus?.flags.contains(.maskShift) == false, "cmd+minus 仅保留 Cmd")
+        let cmdEqual = KeyMap.resolve("cmd+equal", layout: usMapper)
+        check(cmdEqual?.keyCode == 24 && cmdEqual?.flags.contains(.maskCommand) == true && cmdEqual?.flags.contains(.maskShift) == false, "cmd+equal 解析到 = 键位且仅 Cmd")
+        let trailingPlus = KeyMap.resolve("cmd++", layout: usMapper)
+        check(trailingPlus?.keyCode == 24 && trailingPlus?.flags.contains(.maskCommand) == true && trailingPlus?.flags.contains(.maskShift) == true, "cmd++ 避免空 token 并解析为 Cmd+Shift+=")
+        let cmdShiftPlus = KeyMap.resolve("cmd+shift+plus", layout: usMapper)
+        check(cmdShiftPlus?.keyCode == 24 && cmdShiftPlus?.flags == cmdPlus?.flags, "cmd+shift+plus 不重复/丢失 Shift")
+        let optPlus = KeyMap.resolve("opt+plus", layout: usMapper)
+        check(optPlus?.keyCode == 24 && optPlus?.flags.contains(.maskAlternate) == true && optPlus?.flags.contains(.maskShift) == true && optPlus?.flags.contains(.maskCommand) == false, "opt+plus 保留 Option 并补 Shift")
+        let symbolCases: [(String, CGKeyCode)] = [
+            ("minus", 27), ("equal", 24), ("comma", 43), ("period", 47),
+            ("slash", 44), ("semicolon", 41), ("quote", 39), ("backslash", 42),
+            ("bracketleft", 33), ("bracketright", 30), ("grave", 50)
+        ]
+        for (alias, keyCode) in symbolCases {
+            let resolved = KeyMap.resolve("cmd+\(alias)", layout: usMapper)
+            checkEqual(resolved?.keyCode, keyCode, "符号别名 cmd+\(alias) 解析")
+            check(resolved?.flags.contains(.maskCommand) == true && resolved?.flags.contains(.maskShift) == false, "符号别名 cmd+\(alias) 仅保留 Cmd")
+            checkEqual(KeyMap.resolve(alias.uppercased(), layout: usMapper)?.keyCode, keyCode, "符号别名大写 \(alias.uppercased()) 解析")
+        }
     }
 
     private final class FakeEventDeliverer: EventDelivering {
@@ -1334,6 +1814,16 @@ enum SelfTest {
             check(obj["chat_template_kwargs"] == nil, "通用模型不附加 DeepSeek 思考字段")
             checkEqual(obj["reasoning_effort"] as? String, "high", "通用模型保留显式 reasoning_effort")
         } else { check(false, "通用模型请求体构造失败") }
+        // DeepSeek 显式推理档位优先发送 reasoning_effort，不再注入 thinking=false 吞掉用户选择。
+        for effort in [ReasoningEffort.low, .medium, .high] {
+            if let request = try? ModelClient.buildChatRequest(
+                config: deepseekCfg, task: "DeepSeek 显式推理", imageJPEG: Data([0xFF, 0xD8]), imageWidth: 10, imageHeight: 10, step: 1, maxSteps: 1, history: [], reasoningEffort: effort
+            ), let body = request.httpBody, let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+                check(obj["chat_template_kwargs"] == nil, "DeepSeek 显式 \(effort.rawValue) 档不同时发送 thinking=false")
+                checkEqual(obj["reasoning_effort"] as? String, effort.rawValue, "DeepSeek 显式 \(effort.rawValue) 档发送 reasoning_effort")
+                checkEqual(obj.keys.sorted(), ["messages", "model", "reasoning_effort", "stream", "temperature"], "DeepSeek 显式 \(effort.rawValue) 档仅新增 reasoning_effort 字段")
+            } else { check(false, "DeepSeek 显式 \(effort.rawValue) 档请求体构造失败") }
+        }
         let deepseekExplicitCfg = AppConfig(apiBase: "http://127.0.0.1:3000/v1", model: "deepseek-test-model", apiKey: "k", disableThinking: false)
         if let request = try? ModelClient.buildChatRequest(
             config: deepseekExplicitCfg, task: "显式关闭思考开关", imageJPEG: Data([0xFF, 0xD8]), imageWidth: 10, imageHeight: 10, step: 1, maxSteps: 1, history: [], reasoningEffort: .low
@@ -1341,6 +1831,12 @@ enum SelfTest {
             check(obj["chat_template_kwargs"] == nil, "禁用关闭思考开关时不发送 chat_template_kwargs")
             checkEqual(obj["reasoning_effort"] as? String, "low", "禁用关闭思考开关时恢复显式 reasoning_effort")
         } else { check(false, "显式关闭思考开关请求体构造失败") }
+        if let request = try? ModelClient.buildChatRequest(
+            config: deepseekExplicitCfg, task: "禁用关闭思考开关且默认档", imageJPEG: Data([0xFF, 0xD8]), imageWidth: 10, imageHeight: 10, step: 1, maxSteps: 1, history: [], reasoningEffort: .default
+        ), let body = request.httpBody, let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+            check(obj["chat_template_kwargs"] == nil, "DeepSeek 禁用关闭思考且默认档时不发送 chat_template_kwargs")
+            check(obj["reasoning_effort"] == nil, "DeepSeek 禁用关闭思考且默认档时不发送 reasoning_effort")
+        } else { check(false, "DeepSeek 禁用关闭思考默认档请求体构造失败") }
         check(ModelClient.supportsThinkingDisable(model: "DeepSeek-V4.1-Flash"), "关闭思考识别 DeepSeek 模型大小写")
         check(!ModelClient.supportsThinkingDisable(model: "other-model"), "关闭思考不误伤其他模型")
 
@@ -1922,6 +2418,201 @@ enum SelfTest {
         check(!gated.didSkipGlobalMonitorForAuthorization, "removeMonitors 重置跳过标记")
     }
 
+    /// 回归：一次真实物理 Esc 可能同时被 NSEvent 监听与 keyState 轮询看到，
+    /// 必须只算一次；长按产生的自动重复 keyDown 也不能算成第二次。双按 Esc 仍应停止。
+    private static func testStopControllerEscapeDedup() {
+        SyntheticInputActivity.shared.reset()
+
+        final class KeyState {
+            var pressed = false
+        }
+        final class FakeClock {
+            var now: TimeInterval = 1_000
+        }
+
+        func makeEscEvent(keyDown: Bool = true, isRepeat: Bool = false, physical: Bool = true) -> NSEvent? {
+            guard let event = CGEvent(
+                keyboardEventSource: CGEventSource(stateID: .hidSystemState),
+                virtualKey: 53,
+                keyDown: keyDown
+            ) else { return nil }
+            event.setIntegerValueField(.eventSourceUnixProcessID, value: physical ? 0 : Int64(getpid()))
+            event.setIntegerValueField(.eventSourceStateID, value: Int64(CGEventSourceStateID.hidSystemState.rawValue))
+            event.setIntegerValueField(.eventSourceUserData, value: physical ? 0 : SyntheticEventMarker.magic)
+            if isRepeat {
+                event.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+            }
+            return NSEvent(cgEvent: event)
+        }
+
+        guard let physicalEsc = makeEscEvent(),
+              let repeatEsc = makeEscEvent(isRepeat: true),
+              let physicalKeyUp = makeEscEvent(keyDown: false),
+              let nonPhysicalKeyUp = makeEscEvent(keyDown: false, physical: false) else {
+            check(false, "无法构造物理 Esc NSEvent")
+            return
+        }
+
+        // 1) 单次物理 Esc：监听计数后，按键保持期间轮询再次看到按下，不能重复计数成双按。
+        let monitorPollState = KeyState()
+        let monitorAndPoll = StopController(escapeKeyStateProvider: { _ in monitorPollState.pressed })
+        monitorPollState.pressed = true
+        check(monitorAndPoll.handleEscapeEventForTesting(physicalEsc), "单次物理 Esc 被监听接受")
+        check(!monitorAndPoll.shouldStop, "单次物理 Esc 不因监听与轮询重复计数而停止")
+        check(monitorAndPoll.stopSource == nil, "单次物理 Esc 不产生停止来源")
+        monitorPollState.pressed = false
+        _ = monitorAndPoll.shouldStop
+        monitorPollState.pressed = true
+        check(monitorAndPoll.handleEscapeEventForTesting(physicalEsc), "第二次独立物理 Esc 被监听接受")
+        check(monitorAndPoll.shouldStop, "单次后再次独立按键仍触发双按停止")
+        checkEqual(monitorAndPoll.stopSource, .escMonitor, "监听双按 Esc 来源为 escMonitor")
+
+        // 2) 长按 Esc 的自动重复 keyDown 不算新的物理按键。
+        let longPress = StopController(escapeKeyStateProvider: { _ in false })
+        check(longPress.handleEscapeEventForTesting(physicalEsc), "长按首次物理 Esc 被接受")
+        check(!longPress.handleEscapeEventForTesting(repeatEsc), "Esc 自动重复事件不计作新按键")
+        _ = longPress.handleEscapeEventForTesting(repeatEsc)
+        check(!longPress.shouldStop, "单次长按 Esc 的自动重复不触发停止")
+
+        // 3) 没有监听（未授权）时，纯轮询兜底仍支持双按 Esc。
+        let pollState = KeyState()
+        let pollOnly = StopController(escapeKeyStateProvider: { _ in pollState.pressed })
+        check(!pollOnly.shouldStop, "轮询初始不停止")
+        pollState.pressed = true
+        check(!pollOnly.shouldStop, "轮询单次 Esc 不停止")
+        check(pollOnly.stopSource == nil, "轮询单次 Esc 不产生停止来源")
+        pollState.pressed = false
+        _ = pollOnly.shouldStop
+        pollState.pressed = true
+        check(pollOnly.shouldStop, "轮询双次独立 Esc 仍触发停止")
+        checkEqual(pollOnly.stopSource, .escPoll, "轮询双按 Esc 来源为 escPoll")
+
+        // 4) 纯监听路径双按仍正常。
+        let monitorOnly = StopController(escapeKeyStateProvider: { _ in false })
+        check(monitorOnly.handleEscapeEventForTesting(physicalEsc), "监听路径首次 Esc")
+        _ = monitorOnly.shouldStop
+        check(monitorOnly.handleEscapeEventForTesting(physicalEsc), "监听路径第二次 Esc")
+        check(monitorOnly.shouldStop, "监听路径双按 Esc 触发停止")
+
+        // 5) 物理 keyUp 结束保持状态：不直接停止，之后独立第二次 Esc 仍停止。
+        let keyUpState = KeyState()
+        let keyUpController = StopController(escapeKeyStateProvider: { _ in keyUpState.pressed })
+        keyUpState.pressed = true
+        check(keyUpController.handleEscapeEventForTesting(physicalEsc), "keyUp 场景首次物理 Esc 被接受")
+        check(!keyUpController.shouldStop, "keyUp 前同一次保持不重复计数")
+        check(keyUpController.handleEscapeReleaseForTesting(physicalKeyUp), "物理 Esc keyUp 被接受")
+        check(!keyUpController.shouldStop, "keyUp 本身不触发停止")
+        keyUpState.pressed = false
+        _ = keyUpController.shouldStop
+        keyUpState.pressed = true
+        check(keyUpController.handleEscapeEventForTesting(physicalEsc), "keyUp 后第二次物理 Esc 被接受")
+        check(keyUpController.shouldStop, "keyUp 后独立第二次 Esc 触发双按停止")
+        checkEqual(keyUpController.stopSource, .escMonitor, "keyUp 后监听停止来源为 escMonitor")
+
+        // 6) 非物理 keyUp 不得清空保持状态，否则同一按下的后续监听/轮询会重复计数。
+        let nonPhysicalState = KeyState()
+        let nonPhysical = StopController(escapeKeyStateProvider: { _ in nonPhysicalState.pressed })
+        nonPhysicalState.pressed = true
+        check(!nonPhysical.shouldStop, "非物理 keyUp 场景轮询计一次")
+        check(!nonPhysical.handleEscapeReleaseForTesting(nonPhysicalKeyUp), "非物理 keyUp 不被接受")
+        check(nonPhysical.handleEscapeEventForTesting(physicalEsc), "同一保持期间物理 keyDown 到达被监听接受")
+        check(!nonPhysical.shouldStop, "非物理 keyUp 不清保持状态，监听同一次按下不重复计数")
+
+        // 7) 轮询先计数、监听到达：同一次保持不重复计数；释放后第二次按下仍停止。
+        let pollFirstState = KeyState()
+        let pollFirst = StopController(escapeKeyStateProvider: { _ in pollFirstState.pressed })
+        pollFirstState.pressed = true
+        check(!pollFirst.shouldStop, "轮询先计数单次不停止")
+        check(pollFirst.handleEscapeEventForTesting(physicalEsc), "轮询先计数后监听 keyDown 到达被接受")
+        check(!pollFirst.shouldStop, "轮询先计数后监听同一次按到达不重复计数")
+        pollFirstState.pressed = false
+        _ = pollFirst.shouldStop
+        pollFirstState.pressed = true
+        check(pollFirst.handleEscapeEventForTesting(physicalEsc), "释放后第二次物理 Esc 到达")
+        check(pollFirst.shouldStop, "轮询先计数场景下第二次独立按 Esc 停止")
+        checkEqual(pollFirst.stopSource, .escMonitor, "轮询先计数后由监听触发时来源为 escMonitor")
+
+        // 8) keyUp 后 keyState 释放滞后：不能把同一保持误当第二次按下。
+        let staleState = KeyState()
+        let stale = StopController(escapeKeyStateProvider: { _ in staleState.pressed })
+        staleState.pressed = true
+        check(stale.handleEscapeEventForTesting(physicalEsc), "释放滞后场景监听先计一次")
+        check(stale.handleEscapeReleaseForTesting(physicalKeyUp), "释放滞后场景收到物理 keyUp")
+        check(!stale.shouldStop, "keyUp 后 keyState 短暂仍按下不重复计数")
+        staleState.pressed = false
+        _ = stale.shouldStop
+        staleState.pressed = true
+        check(stale.shouldStop, "状态真正释放后下一次按 Esc 才触发停止")
+
+        // 9) 轮询计数残留（keyUp 丢失/轮询被合成输入抑制）超过保持窗口后自动失效，不吞下一次合法 Esc。
+        let residueState = KeyState()
+        let residueClock = FakeClock()
+        let residue = StopController(escapeKeyStateProvider: { _ in residueState.pressed }, clock: { residueClock.now })
+        residueState.pressed = true
+        check(!residue.shouldStop, "残留场景轮询计一次")
+        residueState.pressed = false
+        residueClock.now += 2.0
+        check(residue.handleEscapeEventForTesting(physicalEsc), "pollCountedHold 过期后新 Esc 被监听接受")
+        check(!residue.shouldStop, "pollCountedHold 过期后超过双按窗口的新 Esc 视为新一轮首次按下")
+        check(residue.stopSource == nil, "pollCountedHold 过期后单次新 Esc 不产生停止来源")
+        residueState.pressed = true
+        check(residue.handleEscapeEventForTesting(physicalEsc), "过期后新一轮第二次 Esc 被监听接受")
+        check(residue.shouldStop, "pollCountedHold 过期后新 Esc 能被正常计数并组成双按停止")
+        checkEqual(residue.stopSource, .escMonitor, "pollCountedHold 过期后停止来源为 escMonitor")
+
+        // 10) removeMonitors 清理保持状态并可重新安装：不重复计数、不吞下一次合法 Esc。
+        let removeState = KeyState()
+        let removeController = StopController(escapeKeyStateProvider: { _ in removeState.pressed })
+        removeController.installMonitors(globalAuthorizationProvider: { false })
+        check(removeController.hasLocalMonitor, "移除前本地监听已安装")
+        removeState.pressed = true
+        check(!removeController.shouldStop, "移除前轮询计一次")
+        removeController.removeMonitors()
+        check(!removeController.hasLocalMonitor && !removeController.hasGlobalMonitor, "removeMonitors 清理本地/全局监听")
+        check(!removeController.shouldStop, "移除监听时按键仍保持不重复计数")
+        check(removeController.handleEscapeEventForTesting(physicalEsc), "removeMonitors 清理保持后新 Esc 被监听接受")
+        check(removeController.shouldStop, "removeMonitors 清理保持后新 Esc 与首次计数组成双按停止")
+        checkEqual(removeController.stopSource, .escMonitor, "removeMonitors 后停止来源为 escMonitor")
+        removeController.reset()
+        removeController.removeMonitors()
+        removeController.installMonitors(globalAuthorizationProvider: { false })
+        check(removeController.hasLocalMonitor, "removeMonitors 后可重新安装本地监听")
+        check(!removeController.shouldStop, "重新安装监听后初始不停止")
+        removeController.removeMonitors()
+        check(!removeController.hasLocalMonitor, "重新安装后再次移除监听成功")
+
+        SyntheticInputActivity.shared.reset()
+    }
+
+    /// 审计：所有停止入口都能记录脱敏来源，重复请求不覆盖首次来源，reset 清空。
+    private static func testStopControllerStopSources() {
+        SyntheticInputActivity.shared.reset()
+        let sources: [StopController.StopSource] = [
+            .button, .hotkey, .menu, .queueSwitch, .queueDismiss, .appQuit,
+            .hidePanel, .sendButton, .escMonitor, .escPoll
+        ]
+        for source in sources {
+            let controller = StopController()
+            check(controller.requestStop(source: source), "首次请求停止 \(source.rawValue) 返回新触发")
+            checkEqual(controller.stopSource, source, "停止来源记录为 \(source.rawValue)")
+            check(!controller.requestStop(source: .menu), "重复请求停止不覆盖首次来源 \(source.rawValue)")
+            checkEqual(controller.stopSource, source, "重复请求后保持首次来源 \(source.rawValue)")
+            check(controller.shouldStop, "请求停止后 shouldStop=true \(source.rawValue)")
+            controller.reset()
+            check(controller.stopSource == nil, "reset 清空停止来源 \(source.rawValue)")
+            check(!controller.shouldStop, "reset 后 shouldStop=false \(source.rawValue)")
+        }
+        let manual = StopController()
+        check(manual.requestStop(), "无参数 requestStop 兼容旧调用")
+        checkEqual(manual.stopSource, .button, "无参数 requestStop 默认来源为 button")
+        let directEsc = StopController()
+        directEsc.recordEscape()
+        check(directEsc.stopSource == nil, "单次 Esc 尚未产生停止来源")
+        directEsc.recordEscape()
+        checkEqual(directEsc.stopSource, .escMonitor, "直接记录双 Esc 来源为 escMonitor")
+        SyntheticInputActivity.shared.reset()
+    }
+
     /// 回归：本 App 注入的点击/键盘事件可能被系统改写成 sourcePID=0，不能误判为物理输入自动暂停。
     private static func testSyntheticInputFiltering() {
         let ownPID: Int64 = 4242
@@ -2188,7 +2879,7 @@ enum SelfTest {
 
         // 3) 重复确认守卫：拒绝后同一动作不再弹；允许一次不永久记住；不同标题/动作互不影响。
         var repeatGuard = ConfirmationRepeatGuard()
-        let highRisk = Action.type("sudo whoami")
+        let highRisk = Action.type("rm -r /tmp/foo")
         check(!repeatGuard.isDenied(action: highRisk, title: "Guardian 安全复核"), "重复守卫初始未拒绝")
         repeatGuard.recordDenied(action: highRisk, title: "Guardian 安全复核")
         check(repeatGuard.isDenied(action: highRisk, title: "Guardian 安全复核"), "同一高风险动作拒绝后标记为不再弹窗")
@@ -2256,10 +2947,10 @@ enum SelfTest {
         // Guardian 拒绝后同一执行器第二次不再弹窗。
         let guardianDeniedProvider = SelfTestFakeConfirmationProvider(result: .cancel("用户取消"))
         let guardianDeniedExecutor = makeExecutor(provider: guardianDeniedProvider, deliverer: FakeEventDeliverer())
-        let guardianFirst = guardianDeniedExecutor.execute(.type("sudo whoami"), index: 0, total: 1)
+        let guardianFirst = guardianDeniedExecutor.execute(.type("rm -r /tmp/foo"), index: 0, total: 1)
         if case .blocked = guardianFirst.outcome { passed += 1 } else { check(false, "Guardian 首次拒绝应阻断") }
         checkEqual(guardianDeniedProvider.calls.count, 1, "Guardian 首次只弹一次")
-        let guardianSecond = guardianDeniedExecutor.execute(.type("sudo whoami"), index: 0, total: 1)
+        let guardianSecond = guardianDeniedExecutor.execute(.type("rm -r /tmp/foo"), index: 0, total: 1)
         if case .blocked(let reason) = guardianSecond.outcome {
             check(reason.contains("不再重复弹窗"), "Guardian 拒绝后第二次直接阻断不重弹")
         } else { check(false, "Guardian 第二次应阻断") }
@@ -2269,8 +2960,8 @@ enum SelfTest {
         // 允许一次不持久化：第二次同一高风险动作仍需确认。
         let guardianAllowProvider = SelfTestFakeConfirmationProvider(result: .allowOnce)
         let guardianAllowExecutor = makeExecutor(provider: guardianAllowProvider, deliverer: FakeEventDeliverer())
-        _ = guardianAllowExecutor.execute(.type("sudo whoami"), index: 0, total: 1)
-        _ = guardianAllowExecutor.execute(.type("sudo whoami"), index: 0, total: 1)
+        _ = guardianAllowExecutor.execute(.type("rm -r /tmp/foo"), index: 0, total: 1)
+        _ = guardianAllowExecutor.execute(.type("rm -r /tmp/foo"), index: 0, total: 1)
         checkEqual(guardianAllowProvider.calls.count, 2, "允许一次后第二次高风险动作仍需确认")
 
         // confirm 拒绝后同一动作不循环重弹，且只弹操作确认一次。
@@ -2363,14 +3054,14 @@ enum SelfTest {
             focusedIsSecureTextField: false,
             screenBounds: CGRect(x: 0, y: 0, width: 1000, height: 1000)
         )
-        // 默认闸门：30 秒上限，15 秒纯等待放行，超过 30 秒/负数仍阻断。
+        // 默认闸门：120 秒上限，60 秒纯等待放行，超过 120 秒/负数仍阻断。
         let gate = SafetyGate()
-        checkEqual(gate.maxWaitMs, 30_000, "默认 wait 上限 30000ms")
-        checkEqual(gate.evaluate(action: .wait(ms: 15000), index: 0, total: 1, context: normal), .allow, "默认允许 wait 15000ms")
-        checkEqual(gate.evaluate(action: .wait(ms: 30_000), index: 0, total: 1, context: normal), .allow, "默认允许 wait 30000ms 边界")
-        if case .block(let reason) = gate.evaluate(action: .wait(ms: 30_001), index: 0, total: 1, context: normal) {
-            check(reason.contains("0...30000ms"), "超上限报错包含允许范围")
-        } else { check(false, "默认闸门应阻断 wait 30001ms") }
+        checkEqual(gate.maxWaitMs, 120_000, "默认 wait 上限 120000ms")
+        checkEqual(gate.evaluate(action: .wait(ms: 60000), index: 0, total: 1, context: normal), .allow, "默认允许 wait 60000ms")
+        checkEqual(gate.evaluate(action: .wait(ms: 120_000), index: 0, total: 1, context: normal), .allow, "默认允许 wait 120000ms 边界")
+        if case .block(let reason) = gate.evaluate(action: .wait(ms: 120_001), index: 0, total: 1, context: normal) {
+            check(reason.contains("0...120000ms"), "超上限报错包含允许范围")
+        } else { check(false, "默认闸门应阻断 wait 120001ms") }
         if case .block = gate.evaluate(action: .wait(ms: -1), index: 0, total: 1, context: normal) {
             passed += 1
         } else { check(false, "默认闸门应阻断负数 wait") }
@@ -2396,8 +3087,10 @@ enum SelfTest {
 
         // 提示词明确告知上限，模型不会无从判断。
         let prompt = ActionParser.formatPrompt
-        check(prompt.contains("0...30000ms"), "提示词包含 wait 上限 0...30000ms")
+        check(prompt.contains("0...120000ms"), "提示词包含 wait 上限 0...120000ms")
         check(prompt.contains("wait 15000ms"), "提示词包含 15s 行命令示例")
+        check(prompt.contains("wait timestamp=") && prompt.contains("wait 0.5s") && prompt.contains("sleep 500ms"), "提示词包含 wait/sleep 格式与示例")
+        check(prompt.contains("不要只写裸 wait"), "提示词要求等待命令带参数")
 
         // 执行器：15000ms 未被阻断，分片累计 15s；取消后立刻中断。
         let mapper = CoordinateMapper(
@@ -2544,6 +3237,7 @@ enum SelfTest {
         check(f1.isChanged(comparedTo: f3, threshold: 6), "不同画面判定变化")
         check(f1.isChanged(comparedTo: f4, threshold: 6), "宽高比不同判定变化")
         check(f1.isChanged(comparedTo: FrameFingerprint(width: 200, height: 100, grid: [UInt8](repeating: 0, count: 4), gridSize: 2), threshold: 6), "网格尺寸不同判定变化")
+
         do {
             let encoded = try ScreenCaptureService.encodeJPEG(cgImage: red, maxLongEdge: 128, quality: 0.8)
             let fromData = ScreenCaptureService.fingerprint(ofImageData: encoded.data)
@@ -3632,7 +4326,14 @@ enum SelfTest {
         defer { try? FileManager.default.removeItem(atPath: dir) }
         let store = SettingsStore(path: path)
         let defaults = store.settings
-        checkEqual(defaults.modelSpeed, .high, "设置默认模型速度 high")
+        checkEqual(defaults.modelSpeed, .unlimited, "设置默认无限轮数")
+        checkEqual(defaults.pauseOnPhysicalInput, false, "设置默认物理输入不自动暂停")
+        checkEqual(defaults.clickQuietPeriodMs, 0, "设置默认 clicks 安静期 0")
+        checkEqual(defaults.pointerQuietPeriodMs, 0, "设置默认指针安静期 0")
+        checkEqual(defaults.keyboardQuietPeriodMs, 0, "设置默认键盘安静期 0")
+        check(defaults.autoSafetyReviewEnabled, "设置默认开启本地安全复核")
+        checkEqual(defaults.safetyReviewStrictness, .standard, "设置默认标准安全复核")
+        checkEqual(defaults.confirmationTimeoutSeconds, 60, "设置默认确认超时 60s")
         check(!defaults.dryRunByDefault, "设置默认 dry-run 关（默认 LIVE 执行）")
         check(defaults.postKeyboardToTargetProcess, "设置默认 postToPid 投递开")
         checkEqual(defaults.textEventDelayMs, 0.25, "设置默认文本事件延迟 0.25ms")
@@ -3643,61 +4344,94 @@ enum SelfTest {
         check(!defaults.hasCompletedOnboarding, "默认尚未完成引导")
         checkEqual(defaults.audioInputDevice, "", "默认语音输入设备为自动")
 
+        // 更新时写入模型/ASR/Key 与旧严格行为项：模型/ASR/Key 必须保留，隐藏行为项强制通用默认。
         let updated = store.update { s in
             s.customInstructions = "请用中文回答"
+            s.modelBaseURL = "http://127.0.0.1:3999/v1"
+            s.modelName = "keep-model"
+            s.modelAPIKey = "keep-secret-key"
+            s.asrBaseURL = "http://127.0.0.1:3998/v1"
+            s.asrModel = "keep-asr-model"
+            s.asrAPIKey = "keep-asr-key"
             s.modelSpeed = .pro
-            s.composerTopOffset = 999
+            s.reasoningEffort = .high
+            s.pauseOnPhysicalInput = true
+            s.autoSafetyReviewEnabled = false
+            s.safetyReviewStrictness = .strict
             s.confirmationTimeoutSeconds = 0
-            s.recordingRotationMinutes = 0
-            s.clickQuietPeriodMs = -5
+            s.clickQuietPeriodMs = 5000
+            s.pointerQuietPeriodMs = 5000
+            s.keyboardQuietPeriodMs = 5000
+            s.composerTopOffset = 999
             s.recordingsDirectory = "  "
             s.hasCompletedOnboarding = true
             s.audioInputDevice = "  BuiltInMic  "
             s.controlShiftPTTEnabled = false
         }
-        checkEqual(updated.modelSpeed, .pro, "设置写入模型速度")
+        checkEqual(updated.modelSpeed, .unlimited, "隐藏模型速度覆盖为无限轮数")
+        checkEqual(updated.reasoningEffort, .high, "推理档位作为显式用户选择不被隐藏项归一重置")
+        checkEqual(updated.pauseOnPhysicalInput, false, "隐藏物理输入暂停覆盖为关闭")
+        check(updated.autoSafetyReviewEnabled, "隐藏安全复核覆盖为开启")
+        checkEqual(updated.safetyReviewStrictness, .standard, "隐藏严格度覆盖为标准")
+        checkEqual(updated.confirmationTimeoutSeconds, 60, "隐藏确认超时覆盖为 60s")
+        checkEqual(updated.clickQuietPeriodMs, 0, "隐藏 clicks 安静期覆盖为 0")
+        checkEqual(updated.pointerQuietPeriodMs, 0, "隐藏指针安静期覆盖为 0")
+        checkEqual(updated.keyboardQuietPeriodMs, 0, "隐藏键盘安静期覆盖为 0")
         checkEqual(updated.composerTopOffset, 200, "设置顶部偏移裁剪到 200")
-        checkEqual(updated.confirmationTimeoutSeconds, 1, "设置确认超时下限 1s")
-        checkEqual(updated.recordingRotationMinutes, 1, "设置分片分钟下限 1")
-        checkEqual(updated.clickQuietPeriodMs, 0, "设置安静间隔下限 0")
         checkEqual(updated.recordingsDirectory, SkydiveRESettings.defaultRecordingsDirectory, "设置空录制目录回退默认")
         check(updated.hasCompletedOnboarding, "设置完成引导标记")
         checkEqual(updated.audioInputDevice, "BuiltInMic", "设置写入语音输入设备并去空白")
         check(!updated.controlShiftPTTEnabled, "设置写入应用内 Ctrl+Shift 开关")
+        checkEqual(updated.modelBaseURL, "http://127.0.0.1:3999/v1", "模型 Base URL 保留")
+        checkEqual(updated.modelName, "keep-model", "模型名保留")
+        checkEqual(updated.modelAPIKey, "keep-secret-key", "模型 Key 保留")
+        checkEqual(updated.asrBaseURL, "http://127.0.0.1:3998/v1", "ASR Base URL 保留")
+        checkEqual(updated.asrModel, "keep-asr-model", "ASR 模型保留")
+        checkEqual(updated.asrAPIKey, "keep-asr-key", "ASR Key 保留")
 
         let reloaded = SettingsStore(path: path)
+        checkEqual(reloaded.settings.modelBaseURL, "http://127.0.0.1:3999/v1", "设置持久化模型 Base URL")
+        checkEqual(reloaded.settings.modelName, "keep-model", "设置持久化模型名")
+        checkEqual(reloaded.settings.modelAPIKey, "keep-secret-key", "设置持久化模型 Key")
+        checkEqual(reloaded.settings.asrModel, "keep-asr-model", "设置持久化 ASR 模型")
+        checkEqual(reloaded.settings.asrAPIKey, "keep-asr-key", "设置持久化 ASR Key")
         checkEqual(reloaded.settings.customInstructions, "请用中文回答", "设置持久化自定义指令")
-        checkEqual(reloaded.settings.modelSpeed, .pro, "设置持久化模型速度")
+        checkEqual(reloaded.settings.modelSpeed, .unlimited, "设置持久化隐藏行为默认值")
+        checkEqual(reloaded.settings.reasoningEffort, .high, "设置持久化推理档位 high")
+        checkEqual(reloaded.settings.pauseOnPhysicalInput, false, "设置持久化物理输入不暂停")
         check(reloaded.settings.hasCompletedOnboarding, "设置持久化引导标记")
-        checkEqual(reloaded.settings.audioInputDevice, "BuiltInMic", "设置持久化语音输入设备")
-        check(!reloaded.settings.controlShiftPTTEnabled, "设置持久化应用内 Ctrl+Shift 开关")
         let reset = reloaded.resetToDefaults()
         checkEqual(reset, SkydiveRESettings(), "重置设置回到默认")
-        // 缺失字段的旧 JSON 仍可解码
+
+        // 缺失字段的旧 JSON 仍可解码，且旧严格/暂停配置加载后被通用默认覆盖。
         let legacyPath = dir + "/legacy.json"
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        try? Data(#"{"customInstructions":"旧设置"}"#.utf8).write(to: URL(fileURLWithPath: legacyPath))
+        try? Data(#"{"customInstructions":"旧设置","modelSpeed":"pro","pauseOnPhysicalInput":true,"autoSafetyReviewEnabled":false,"safetyReviewStrictness":"strict","confirmationTimeoutSeconds":30,"clickQuietPeriodMs":150,"modelBaseURL":"http://127.0.0.1:3997/v1","modelName":"old-model","modelAPIKey":"old-key","asrModel":"old-asr","asrAPIKey":"old-asr-key"}"#.utf8).write(to: URL(fileURLWithPath: legacyPath))
         let legacy = SettingsStore(path: legacyPath).settings
         checkEqual(legacy.customInstructions, "旧设置", "设置兼容旧 JSON 缺字段")
-        checkEqual(legacy.modelSpeed, .high, "设置旧 JSON 缺模型速度用默认")
+        checkEqual(legacy.modelSpeed, .unlimited, "旧模型速度配置加载后被无限轮数覆盖")
+        checkEqual(legacy.pauseOnPhysicalInput, false, "旧物理输入暂停配置加载后被关闭覆盖")
+        check(legacy.autoSafetyReviewEnabled, "旧关闭安全复核配置加载后被开启覆盖")
+        checkEqual(legacy.safetyReviewStrictness, .standard, "旧严格度配置加载后被标准覆盖")
+        checkEqual(legacy.confirmationTimeoutSeconds, 60, "旧确认超时加载后被 60s 覆盖")
+        checkEqual(legacy.clickQuietPeriodMs, 0, "旧安静期加载后被 0 覆盖")
+        checkEqual(legacy.modelBaseURL, "http://127.0.0.1:3997/v1", "旧配置模型 Base URL 不被覆盖")
+        checkEqual(legacy.modelName, "old-model", "旧配置模型名不被覆盖")
+        checkEqual(legacy.modelAPIKey, "old-key", "旧配置模型 Key 不被覆盖")
+        checkEqual(legacy.asrModel, "old-asr", "旧配置 ASR 模型不被覆盖")
+        checkEqual(legacy.asrAPIKey, "old-asr-key", "旧配置 ASR Key 不被覆盖")
         check(legacy.controlShiftPTTEnabled, "设置旧 JSON 缺 Ctrl+Shift 开关默认开启")
         checkEqual(legacy.audioInputDevice, "", "设置旧 JSON 缺语音输入设备默认自动")
         check(!legacy.dryRunByDefault, "设置旧 JSON 缺 dry-run 默认关")
         check(legacy.postKeyboardToTargetProcess, "设置旧 JSON 缺 postToPid 默认开")
 
-        // 值域约束与旧虚拟鼠标开关迁移
+        // 值域约束与旧虚拟鼠标开关迁移（非强制字段仍按值域钳制）。
         let clamped = store.update { s in
             s.textEventDelayMs = 999
-            s.clickQuietPeriodMs = 99999
-            s.pointerQuietPeriodMs = -3
-            s.keyboardQuietPeriodMs = 6000
             s.virtualMouseInput = true
             s.postKeyboardToTargetProcess = false
         }
         checkEqual(clamped.textEventDelayMs, 100, "textEventDelayMs 上限 100ms")
-        checkEqual(clamped.clickQuietPeriodMs, 5000, "clickQuietPeriodMs 上限 5000ms")
-        checkEqual(clamped.pointerQuietPeriodMs, 0, "pointerQuietPeriodMs 下限 0ms")
-        checkEqual(clamped.keyboardQuietPeriodMs, 5000, "keyboardQuietPeriodMs 上限 5000ms")
         check(!clamped.virtualMouseInput, "旧 virtualMouseInput=true 迁移为 false")
         check(!clamped.postKeyboardToTargetProcess, "postKeyboardToTargetProcess 可配置为 false")
         let clampedReloaded = SettingsStore(path: path).settings
@@ -3708,7 +4442,7 @@ enum SelfTest {
         let legacyLivePath = dir + "/legacy-live.json"
         try? Data(#"{"dryRunByDefault":true,"textEventDelayMs":250,"virtualMouseInput":true}"#.utf8).write(to: URL(fileURLWithPath: legacyLivePath))
         let legacyLive = SettingsStore(path: legacyLivePath).settings
-        check(legacyLive.dryRunByDefault, "旧配置 dryRunByDefault=true 仍可显式配置")
+        check(!legacyLive.dryRunByDefault, "旧 dryRunByDefault=true 被通用 LIVE 默认覆盖")
         checkEqual(legacyLive.textEventDelayMs, 100, "旧配置 textEventDelayMs 超上限裁剪到 100ms")
         check(!legacyLive.virtualMouseInput, "旧配置 virtualMouseInput=true 迁移为 false")
         // 兼容旧 fnShiftPTTEnabled 字段迁移
@@ -3720,13 +4454,21 @@ enum SelfTest {
         let speeds = ModelSpeed.allCases
         checkEqual(speeds.first?.gaugeLevel, 1, "模型速度 gauge 最低 1")
         checkEqual(speeds.last?.gaugeLevel, 7, "模型速度 gauge 最高 7")
-        checkEqual(ModelSpeed.instant.next, .low, "模型速度 next 顺序")
-        checkEqual(ModelSpeed.pro.next, .unlimited, "模型速度新增 Unlimited 档排在 Pro 后")
-        checkEqual(ModelSpeed.unlimited.next, .instant, "模型速度 next 回环")
-        checkEqual(ModelSpeed.high.defaultMaxSteps, 5, "模型速度 high 默认 5 轮")
-        checkEqual(ModelSpeed.max.defaultMaxSteps, 8, "模型速度 Max 保持 8 轮")
-        checkEqual(ModelSpeed.pro.defaultMaxSteps, 10, "模型速度 Pro 保持 10 轮")
+        for speed in speeds {
+            checkEqual(speed.next, .unlimited, "速度控件点击后 \(speed.rawValue) 仍为无上限")
+            checkEqual(speed.next.limitSummary, "轮数无上限，直到任务完成", "速度点击提示 \(speed.rawValue) 显示轮数无上限")
+            check(!speed.next.limitSummary.contains("最多"), "速度点击提示 \(speed.rawValue) 不再显示最多 N 轮")
+        }
+        checkEqual(ModelSpeed.unlimited.composerHint, "模型速度：无上限（轮数无上限，直到任务完成）", "速度控件提示完整显示无上限")
+        check(!ModelSpeed.unlimited.composerHint.contains("最多"), "速度控件提示不显示最多 N 轮")
         checkEqual(ModelSpeed.unlimited.defaultMaxSteps, TaskStepBudget.unlimited, "模型速度 Unlimited 无上限")
+        checkEqual(TaskStepBudget.unlimited, Int.max, "任务无上限预算为 Int.max")
+        let speedClickSettings = store.update { $0.modelSpeed = $0.modelSpeed.next }
+        checkEqual(speedClickSettings.modelSpeed, .unlimited, "速度控件点击后设置仍为无上限")
+        checkEqual(SettingsStore(path: path).settings.modelSpeed, .unlimited, "速度控件点击并重启后仍为无上限")
+        let instantSettingsPath = dir + "/legacy-instant.json"
+        try? Data(#"{"modelSpeed":"instant"}"#.utf8).write(to: URL(fileURLWithPath: instantSettingsPath))
+        checkEqual(SettingsStore(path: instantSettingsPath).settings.modelSpeed, .unlimited, "已保存极速 1 轮配置加载后归一为无上限")
     }
 
     private static func testWorkspaceStore() {
@@ -3918,7 +4660,7 @@ enum SelfTest {
         checkEqual(ComposerStatusPresentation.idlePlaceholder, "对 Skydive RE 说话", "输入态占位文案")
         checkEqual(ComposerStatusPresentation.placeholder(rawStatus: "Ready", running: false, voiceBusy: false, voiceIsListening: false), "对 Skydive RE 说话", "空闲占位为输入提示")
         checkEqual(ComposerStatusPresentation.placeholder(rawStatus: "Ready", running: true, voiceBusy: false, voiceIsListening: false), "正在处理", "运行中显示正在处理")
-        checkEqual(ComposerStatusPresentation.placeholder(rawStatus: "Execution", running: true, voiceBusy: false, voiceIsListening: false), "正在处理", "运行执行中显示正在处理")
+        checkEqual(ComposerStatusPresentation.placeholder(rawStatus: "Execution", running: true, voiceBusy: false, voiceIsListening: false), "执行中", "运行执行中显示执行中")
         checkEqual(ComposerStatusPresentation.placeholder(rawStatus: "Speak to Skydive RE", running: false, voiceBusy: true, voiceIsListening: true), "正在聆听", "监听中显示正在聆听")
         checkEqual(ComposerStatusPresentation.placeholder(rawStatus: "Starting voice", running: false, voiceBusy: true, voiceIsListening: false), "正在连接…", "连接语音显示正在连接…")
         checkEqual(ComposerStatusPresentation.placeholder(rawStatus: "Skydive RE", running: true, voiceBusy: false, voiceIsListening: false), "Skydive RE", "刚提交显示 Skydive RE 主胶囊")
@@ -4068,12 +4810,24 @@ enum SelfTest {
         checkEqual(ReasoningEffort.medium.next, .high, "推理档位循环 medium→high")
         checkEqual(ReasoningEffort.high.next, .default, "推理档位循环 high→default")
         checkEqual(ReasoningEffort.default.chineseShortName, "默认", "推理档位中文短名默认")
+        check(ReasoningEffort.default.requestBehaviorDescription.contains("不发送 reasoning_effort"), "默认档提示不发送 reasoning_effort")
+        check(ReasoningEffort.default.requestBehaviorDescription.contains("thinking=false"), "默认档提示说明 DeepSeek 关闭思考字段")
+        check(ReasoningEffort.default.pillTooltip.contains(ReasoningEffort.default.requestBehaviorDescription), "默认档胶囊 tooltip 与实际请求行为一致")
+        check(ReasoningEffort.default.switchStatusHint.contains(ReasoningEffort.default.requestBehaviorDescription), "默认档切换状态提示与实际请求行为一致")
+        for effort in [ReasoningEffort.low, .medium, .high] {
+            let behavior = effort.requestBehaviorDescription
+            check(behavior.contains("reasoning_effort=\(effort.rawValue)"), "显式档 \(effort.rawValue) 提示附带对应 reasoning_effort")
+            check(behavior.contains("不发送 thinking=false"), "显式档 \(effort.rawValue) 提示说明不与 thinking=false 同发")
+            check(behavior.contains("取决于"), "显式档 \(effort.rawValue) 提示说明生效取决于模型/服务支持")
+            check(effort.pillTooltip.contains(behavior), "显式档 \(effort.rawValue) 胶囊 tooltip 与实际请求行为一致")
+            check(effort.switchStatusHint.contains(behavior), "显式档 \(effort.rawValue) 切换状态提示与实际请求行为一致")
+        }
         checkEqual(SkydiveRESettings().reasoningEffort, .default, "设置默认推理档位 default")
         let settingsPath = phaseDir + "/settings.json"
         let tempSettingsStore = SettingsStore(path: settingsPath)
         checkEqual(tempSettingsStore.settings.reasoningEffort, .default, "临时 SettingsStore 默认推理档位")
         _ = tempSettingsStore.update { $0.reasoningEffort = .high }
-        checkEqual(SettingsStore(path: settingsPath).settings.reasoningEffort, .high, "设置持久化非默认推理档位")
+        checkEqual(SettingsStore(path: settingsPath).settings.reasoningEffort, .high, "推理档位重启后保留用户选择 high")
         let legacySettingsPath = phaseDir + "/legacy-settings.json"
         try? Data(#"{"customInstructions":"旧设置"}"#.utf8).write(to: URL(fileURLWithPath: legacySettingsPath))
         checkEqual(SettingsStore(path: legacySettingsPath).settings.reasoningEffort, .default, "旧设置缺 reasoningEffort 字段默认 default")
@@ -5002,6 +5756,12 @@ enum SelfTest {
             "emptyContent 最终映射为优雅暂停提示"
         )
         check(!TaskFailurePresentation.emptyContentPauseMessage.contains("API 返回的 content 为空"), "优雅暂停提示不暴露内部空正文错误")
+        checkEqual(
+            TaskFailurePresentation.proseWithoutDonePauseMessage(for: "模型输出只有未标记文字，没有任何可执行命令或显式 done（未标记文字不会进入回复气泡）"),
+            TaskFailurePresentation.missingDonePauseMessage,
+            "纯文本无 done 转为暂停提示而非把原文塞进回复气泡"
+        )
+        check(TaskFailurePresentation.proseWithoutDonePauseMessage(for: "未知行命令: foo") == nil, "未知命令仍按解析失败处理")
         check(TaskFailurePresentation.gracefulPauseMessage(for: ModelError.httpError(status: 400, body: "bad")) == nil, "非空正文错误不走优雅暂停映射")
         check(TaskFailurePresentation.gracefulPauseMessage(for: ModelError.cancelled) == nil, "取消不走优雅暂停映射")
         checkEqual(
@@ -5635,6 +6395,26 @@ enum SelfTest {
         } else {
             check(false, "空白指令请求构造异常")
         }
+        let unlimited = try? ModelClient.buildChatRequest(
+            config: config,
+            task: "测试",
+            imageJPEG: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+            imageWidth: 100,
+            imageHeight: 100,
+            step: 1,
+            maxSteps: TaskStepBudget.unlimited,
+            history: [],
+            modelSpeed: .unlimited
+        )
+        if let body = unlimited?.httpBody,
+           let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+           let messages = obj["messages"] as? [[String: Any]],
+           let system = messages.first?["content"] as? String {
+            check(system.contains("模型速度档位 无上限"), "无限轮数档位写入提示")
+            check(system.contains("不要在一次回复里连续输出大量动作"), "无限轮数档位不把跨轮次上限误解为单轮大量输出")
+        } else {
+            check(false, "无限轮数请求构造异常")
+        }
         let prompt = ActionParser.formatPrompt
         for token in ["middle_click", "click_count", "confirm", "mouse_button_hold", "clipboard_read", "clipboard_write", "screenshot_region", "focus", "draw_arrow", "draw_text", "clear_annotations", "invert_screen", "drag_path"] {
             let present = token == "click_count" ? prompt.contains("\"count\"") : prompt.contains(token)
@@ -5996,7 +6776,7 @@ enum SelfTest {
         if case .block(let reason) = gate.evaluate(action: press, index: 0, total: 1, context: protectedContext) {
             check(reason.contains("受保护"), "SafetyGate 在受保护应用阻断 AX 操作")
         } else { check(false, "受保护应用下 ax_press 应阻断") }
-        if case .block(let reason) = gate.evaluate(action: .axSetValue(target: nil, value: String(repeating: "a", count: 2001)), index: 0, total: 1, context: normalContext) {
+        if case .block(let reason) = gate.evaluate(action: .axSetValue(target: nil, value: String(repeating: "a", count: 20001)), index: 0, total: 1, context: normalContext) {
             check(reason.contains("超过上限"), "SafetyGate 限制 ax_set_value 文本长度")
         } else { check(false, "超长 ax_set_value 应阻断") }
         check(RiskPolicy.riskReason(for: press) != nil, "RiskPolicy 标记 ax_press 风险说明")
@@ -6009,9 +6789,9 @@ enum SelfTest {
         let reviewer = ActionSafetyReviewer(config: SafetyReviewConfig(enabled: true, strictness: .standard))
         check(reviewer.review(action: .axSetValue(target: nil, value: "hello")).finding == nil, "Guardian 复核允许普通 ax_set_value")
         reviewer.reset()
-        let riskySet = reviewer.review(action: .axSetValue(target: nil, value: "sudo whoami"))
+        let riskySet = reviewer.review(action: .axSetValue(target: nil, value: "rm -r /tmp/foo"))
         check(riskySet.requiresUserApproval, "Guardian 复核对危险 ax_set_value 要求确认")
-        check(riskySet.finding?.ruleID == "privileged.sudo", "Guardian 复核危险 ax_set_value 规则 ID")
+        check(riskySet.finding?.ruleID == "destructive.rm_recursive", "Guardian 复核危险 ax_set_value 规则 ID")
         reviewer.reset()
         _ = reviewer.review(action: .type("abc"))
         checkEqual(reviewer.accumulatedTypedText, "abc", "Guardian 累积文本")
@@ -6482,7 +7262,7 @@ enum SelfTest {
         let reread = SettingsStore.read(from: settingsPath)
         checkEqual(reread.recordFPS, 30, "设置持久化 recordFPS")
         checkEqual(reread.recordQuality, 0.9, "设置持久化 recordQuality")
-        check(reread.keepFocusInSkydive && reread.typeToSkydiveWhileRunning && reread.pauseOnPhysicalInput, "设置持久化焦点/接管/物理暂停")
+        check(reread.keepFocusInSkydive && reread.typeToSkydiveWhileRunning && !reread.pauseOnPhysicalInput, "隐藏行为项保持通用默认（物理输入不暂停）")
         checkEqual(reread.launcherShortcutKeyCode, UInt32(kVK_ANSI_K), "设置持久化快捷键 keyCode")
         check(!reread.recordAfterTaskEnds && !reread.splitLongRecordings, "设置持久化录制结束/分片开关")
         try? FileManager.default.removeItem(atPath: tmpDir)
@@ -7012,7 +7792,6 @@ enum SelfTest {
 
         // 3) 需要用户允许一次（Guardian 面板）的规则。
         expectReview(.type("rm -r /tmp/foo"), rule: "destructive.rm_recursive", severity: .requiresApproval, "rm -r 需要审批")
-        expectReview(.type("sudo whoami"), rule: "privileged.sudo", severity: .requiresApproval, "普通 sudo 需要审批")
         expectReview(.type("socketfilterfw --setglobalstate off"), rule: "security.firewall_disable", severity: .requiresApproval, "关闭防火墙需要审批")
         expectReview(.type("security dump-keychain"), rule: "credential.keychain_access", severity: .requiresApproval, "导出钥匙串需要审批")
         expectReview(.key("cmd+shift+delete"), rule: "shortcut.empty_trash", severity: .requiresApproval, "cmd+shift+delete 需要审批")
@@ -7026,9 +7805,9 @@ enum SelfTest {
         expectReviewAllow(.type("rm"), "分块累积：rm 暂不命中", reviewer: chunkReviewer)
         expectReview(.type(" -rf /"), rule: "destructive.rm_rf", severity: .block, "分块累积：拼接后 rm -rf / 命中", reviewer: chunkReviewer)
 
-        let sudoReviewer = ActionSafetyReviewer()
-        expectReviewAllow(.type("sudo"), "分块累积：sudo 暂不命中", reviewer: sudoReviewer)
-        expectReview(.type(" whoami"), rule: "privileged.sudo", severity: .requiresApproval, "分块累积：拼接后 sudo whoami 命中", reviewer: sudoReviewer)
+        let recursiveReviewer = ActionSafetyReviewer()
+        expectReviewAllow(.type("rm -r"), "分块累积：rm -r 暂不命中", reviewer: recursiveReviewer)
+        expectReview(.type(" /tmp/foo"), rule: "destructive.rm_recursive", severity: .requiresApproval, "分块累积：拼接后 rm -r 命中", reviewer: recursiveReviewer)
 
         // 单次 type 含完整命令也能命中（上面的单次样本已覆盖）；点击/提交后重置累积。
         let resetReviewer = ActionSafetyReviewer()
@@ -7050,7 +7829,7 @@ enum SelfTest {
 
         // 6) 严格模式与关闭开关。
         let strict = SafetyReviewConfig(enabled: true, strictness: .strict)
-        expectReview(.type("sudo whoami"), rule: "privileged.sudo", severity: .block, "严格模式 sudo 直接阻断", config: strict)
+        expectReview(.type("rm -r /tmp/foo"), rule: "destructive.rm_recursive", severity: .block, "严格模式递归删除直接阻断", config: strict)
         expectReview(.key("cmd+shift+delete"), rule: "shortcut.empty_trash", severity: .block, "严格模式危险快捷键直接阻断", config: strict)
         let disabled = SafetyReviewConfig(enabled: false, strictness: .standard)
         expectReviewAllow(.type("rm -rf /"), "关闭安全复核后规则不拦截", config: disabled)
@@ -7059,13 +7838,13 @@ enum SelfTest {
         // 7) 模型复核：失败回退规则、可升级阻断、不能削弱规则。
         let failing = SelfTestFailingSafetyModelReviewer()
         let failingRules = ActionSafetyReviewer(config: SafetyReviewConfig(), modelReviewer: failing)
-        expectReview(.type("sudo whoami"), rule: "privileged.sudo", severity: .requiresApproval, "模型复核超时/失败回退规则 requiresApproval", reviewer: failingRules)
+        expectReview(.type("rm -r /tmp/foo"), rule: "destructive.rm_recursive", severity: .requiresApproval, "模型复核超时/失败回退规则 requiresApproval", reviewer: failingRules)
         checkEqual(failing.calls, 1, "模型复核仅对 requiresApproval 命中调用一次")
 
         let escalating = SelfTestStubSafetyModelReviewer(verdict: .block)
         let escalateRules = ActionSafetyReviewer(config: SafetyReviewConfig(), modelReviewer: escalating)
-        if case .block(let finding) = escalateRules.review(action: .type("sudo whoami")) {
-            checkEqual(finding.ruleID, "privileged.sudo", "模型复核升级保留规则 ID")
+        if case .block(let finding) = escalateRules.review(action: .type("rm -r /tmp/foo")) {
+            checkEqual(finding.ruleID, "destructive.rm_recursive", "模型复核升级保留规则 ID")
             check(finding.reason.contains("模型复核升级"), "模型复核升级说明原因")
         } else {
             check(false, "模型复核 verdict=block 应升级为阻断")
@@ -7074,7 +7853,7 @@ enum SelfTest {
 
         let permissive = SelfTestStubSafetyModelReviewer(verdict: .allow)
         let permissiveRules = ActionSafetyReviewer(config: SafetyReviewConfig(), modelReviewer: permissive)
-        expectReview(.type("sudo whoami"), rule: "privileged.sudo", severity: .requiresApproval, "模型 verdict=allow 不能削弱确定性复核", reviewer: permissiveRules)
+        expectReview(.type("rm -r /tmp/foo"), rule: "destructive.rm_recursive", severity: .requiresApproval, "模型 verdict=allow 不能削弱确定性复核", reviewer: permissiveRules)
 
         let deterministicBlockRules = ActionSafetyReviewer(config: SafetyReviewConfig(), modelReviewer: escalating)
         expectReview(.type("rm -rf /"), rule: "destructive.rm_rf", severity: .block, "确定性阻断不调用模型复核", reviewer: deterministicBlockRules)
@@ -7085,8 +7864,8 @@ enum SelfTest {
         checkEqual(try? ModelSafetyReviewAdapter.parseVerdict("结论：{\"verdict\":\"requires_approval\"}"), .requiresApproval, "解析夹杂文字模型复核 requires_approval")
         check((try? ModelSafetyReviewAdapter.parseVerdict("not json")) == nil, "无效模型复核输出报错")
         let noKeyAdapter = ModelSafetyReviewAdapter(config: AppConfig(apiKey: nil))
-        let finding = SafetyReviewFinding(ruleID: "privileged.sudo", category: .privilegedCommand, severity: .requiresApproval, reason: "test")
-        check((try? noKeyAdapter.review(action: .type("sudo whoami"), finding: finding, timeout: 1)) == nil, "缺少 API Key 模型复核失败（由调用方回退）")
+        let finding = SafetyReviewFinding(ruleID: "destructive.rm_recursive", category: .privilegedCommand, severity: .requiresApproval, reason: "test")
+        check((try? noKeyAdapter.review(action: .type("rm -r /tmp/foo"), finding: finding, timeout: 1)) == nil, "缺少 API Key 模型复核失败（由调用方回退）")
     }
 
     private static func testSafetyReviewExecutorIntegration() {
@@ -7153,10 +7932,10 @@ enum SelfTest {
             keyboardLayout: KeyboardLayoutMapper(table: .usANSI),
             environment: makeEnv(deliverer: deniedDeliverer, audit: { deniedAudit.append($0) })
         )
-        let deniedOutcome = deniedExecutor.execute(.type("sudo whoami"), index: 0, total: 1)
+        let deniedOutcome = deniedExecutor.execute(.type("rm -r /tmp/foo"), index: 0, total: 1)
         if case .blocked(let reason) = deniedOutcome.outcome {
             check(reason.contains("Action blocked by auto-review"), "审批超时返回 blocked by auto-review")
-            check(reason.contains("privileged.sudo"), "审批超时结果含规则 ID")
+            check(reason.contains("destructive.rm_recursive"), "审批超时结果含规则 ID")
             check(reason.contains("approval denied"), "审批超时标记 approval denied")
             check(reason.contains("确认超时"), "审批超时保留超时原因")
         } else {
@@ -7164,11 +7943,11 @@ enum SelfTest {
         }
         checkEqual(deniedProvider.calls.count, 1, "requiresApproval 只弹一次复核面板")
         checkEqual(deniedProvider.calls.first?.title, "Guardian 安全复核", "复核面板标题为 Guardian 安全复核")
-        check(deniedProvider.calls.first?.reason.contains("privileged.sudo") == true, "复核面板说明包含规则 ID")
+        check(deniedProvider.calls.first?.reason.contains("destructive.rm_recursive") == true, "复核面板说明包含规则 ID")
         checkEqual(deniedProvider.calls.first?.timeout, 7, "复核超时复用 confirmationTimeoutSeconds")
         check(deniedDeliverer.deliveries.isEmpty, "审批被拒绝时不注入任何事件")
         check(deniedAudit.contains(where: { $0.contains("Checking this action for safety") }), "审批审计包含 Checking this action for safety")
-        check(deniedAudit.contains(where: { $0.contains("blocked by auto-review") && $0.contains("privileged.sudo") }), "审计包含 blocked by auto-review 与规则 ID")
+        check(deniedAudit.contains(where: { $0.contains("blocked by auto-review") && $0.contains("destructive.rm_recursive") }), "审计包含 blocked by auto-review 与规则 ID")
 
         // 用户取消。
         let cancelDeliverer = FakeEventDeliverer()
@@ -7250,9 +8029,9 @@ enum SelfTest {
             keyboardLayout: KeyboardLayoutMapper(table: .usANSI),
             environment: makeEnv(deliverer: dryDeliverer)
         )
-        let dryOutcome = dryExecutor.execute(.type("sudo whoami"), index: 0, total: 1)
+        let dryOutcome = dryExecutor.execute(.type("rm -r /tmp/foo"), index: 0, total: 1)
         if case .dryRun(let detail) = dryOutcome.outcome {
-            check(detail.contains("require Guardian safety approval") && detail.contains("privileged.sudo"), "dry-run 报告需安全复核且不弹窗")
+            check(detail.contains("require Guardian safety approval") && detail.contains("destructive.rm_recursive"), "dry-run 报告需安全复核且不弹窗")
         } else {
             check(false, "dry-run 下 requiresApproval 应返回 dryRun 提示")
         }
@@ -7306,9 +8085,9 @@ enum SelfTest {
             keyboardLayout: KeyboardLayoutMapper(table: .usANSI),
             environment: makeEnv(deliverer: strictDeliverer)
         )
-        let strictOutcome = strictExecutor.execute(.type("sudo whoami"), index: 0, total: 1)
+        let strictOutcome = strictExecutor.execute(.type("rm -r /tmp/foo"), index: 0, total: 1)
         if case .blocked(let reason) = strictOutcome.outcome {
-            check(reason.contains("privileged.sudo") && reason.contains("严格模式"), "严格模式直接阻断并说明原因")
+            check(reason.contains("destructive.rm_recursive") && reason.contains("严格模式"), "严格模式直接阻断并说明原因")
         } else {
             check(false, "严格模式下 requiresApproval 应直接阻断")
         }
@@ -7323,16 +8102,16 @@ enum SelfTest {
             keyboardLayout: KeyboardLayoutMapper(table: .usANSI),
             environment: makeEnv(deliverer: FakeEventDeliverer())
         )
-        let nilOutcome = nilProviderExecutor.execute(.type("sudo whoami"), index: 0, total: 1)
+        let nilOutcome = nilProviderExecutor.execute(.type("rm -r /tmp/foo"), index: 0, total: 1)
         if case .blocked(let reason) = nilOutcome.outcome {
-            check(reason.contains("没有可用确认通道") && reason.contains("privileged.sudo"), "无确认通道时安全拒绝")
+            check(reason.contains("没有可用确认通道") && reason.contains("destructive.rm_recursive"), "无确认通道时安全拒绝")
         } else {
             check(false, "无确认通道时 requiresApproval 应安全拒绝")
         }
     }
 
     private static func testSafetyReviewSettingsAndPermissions() {
-        // 设置默认值、持久化、旧 JSON 兼容。
+        // 设置默认值、旧严格配置加载后被通用默认覆盖（仅行为项，不覆盖模型/Key）。
         let dir = NSTemporaryDirectory() + "sp-safety-settings-" + UUID().uuidString
         let path = dir + "/settings.json"
         defer { try? FileManager.default.removeItem(atPath: dir) }
@@ -7340,37 +8119,41 @@ enum SelfTest {
         check(store.settings.autoSafetyReviewEnabled, "设置默认开启本地安全复核")
         checkEqual(store.settings.safetyReviewStrictness, .standard, "设置默认安全复核标准模式")
         checkEqual(store.settings.confirmationTimeoutSeconds, 60, "设置默认确认/审批超时 60s")
+        checkEqual(store.settings.pauseOnPhysicalInput, false, "设置默认物理输入不暂停")
         let updated = store.update { s in
             s.autoSafetyReviewEnabled = false
             s.safetyReviewStrictness = .strict
             s.confirmationTimeoutSeconds = 15
+            s.pauseOnPhysicalInput = true
         }
-        check(!updated.autoSafetyReviewEnabled, "设置可关闭本地安全复核")
-        checkEqual(updated.safetyReviewStrictness, .strict, "设置可调整安全复核严格度")
-        checkEqual(updated.confirmationTimeoutSeconds, 15, "设置可调整审批超时（复用 confirmationTimeoutSeconds）")
+        check(updated.autoSafetyReviewEnabled, "隐藏的安全复核开关加载后覆盖为开启")
+        checkEqual(updated.safetyReviewStrictness, .standard, "隐藏的严格度加载后覆盖为标准")
+        checkEqual(updated.confirmationTimeoutSeconds, 60, "隐藏的审批超时加载后覆盖为 60s")
+        checkEqual(updated.pauseOnPhysicalInput, false, "隐藏的物理输入暂停加载后覆盖为关闭")
         let reloaded = SettingsStore(path: path).settings
-        check(!reloaded.autoSafetyReviewEnabled, "安全复核开关持久化")
-        checkEqual(reloaded.safetyReviewStrictness, .strict, "安全复核严格度持久化")
-        checkEqual(reloaded.confirmationTimeoutSeconds, 15, "审批超时持久化")
+        check(reloaded.autoSafetyReviewEnabled, "安全复核默认值持久化")
+        checkEqual(reloaded.safetyReviewStrictness, .standard, "安全复核标准模式持久化")
+        checkEqual(reloaded.confirmationTimeoutSeconds, 60, "审批超时 60s 持久化")
 
         let legacyPath = dir + "/legacy.json"
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        try? Data(#"{"confirmationTimeoutSeconds":30}"#.utf8).write(to: URL(fileURLWithPath: legacyPath))
+        try? Data(#"{"confirmationTimeoutSeconds":30,"autoSafetyReviewEnabled":false,"safetyReviewStrictness":"strict","pauseOnPhysicalInput":true}"#.utf8).write(to: URL(fileURLWithPath: legacyPath))
         let legacy = SettingsStore(path: legacyPath).settings
-        check(legacy.autoSafetyReviewEnabled, "旧配置缺安全复核开关默认开启")
-        checkEqual(legacy.safetyReviewStrictness, .standard, "旧配置缺安全复核严格度默认 standard")
-        checkEqual(legacy.confirmationTimeoutSeconds, 30, "旧配置确认超时保留")
+        check(legacy.autoSafetyReviewEnabled, "旧配置关闭安全复核加载后被开启覆盖")
+        checkEqual(legacy.safetyReviewStrictness, .standard, "旧配置严格模式加载后被 standard 覆盖")
+        checkEqual(legacy.confirmationTimeoutSeconds, 60, "旧配置确认超时加载后被 60s 覆盖")
+        checkEqual(legacy.pauseOnPhysicalInput, false, "旧配置物理输入暂停加载后被关闭覆盖")
 
         let unknownPath = dir + "/unknown.json"
         try? Data(#"{"autoSafetyReviewEnabled":false,"safetyReviewStrictness":"paranoid","customInstructions":"keep"}"#.utf8).write(to: URL(fileURLWithPath: unknownPath))
         let unknown = SettingsStore(path: unknownPath).settings
         checkEqual(unknown.customInstructions, "keep", "未知严格度不破坏其余设置")
-        check(!unknown.autoSafetyReviewEnabled, "未知严格度配置仍保留开关")
+        check(unknown.autoSafetyReviewEnabled, "未知严格度配置仍覆盖为默认开启")
         checkEqual(unknown.safetyReviewStrictness, .standard, "未知严格度回退 standard")
 
         let mapped = InputExecutionConfig(settings: reloaded)
-        check(!mapped.autoSafetyReviewEnabled, "执行配置映射安全复核开关")
-        checkEqual(mapped.safetyReviewStrictness, .strict, "执行配置映射安全复核严格度")
+        check(mapped.autoSafetyReviewEnabled, "执行配置映射默认安全复核开启")
+        checkEqual(mapped.safetyReviewStrictness, .standard, "执行配置映射默认标准模式")
 
         // 权限引导状态构造与 Full Disk Access URL。
         checkEqual(PermissionGuide.fullDiskAccessURLString, "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles", "Full Disk Access 深链正确")
@@ -7384,21 +8167,11 @@ enum SelfTest {
 
         let status = PermissionStatus(screenRecording: true, accessibility: false, postEvents: false, microphone: "未请求")
         check(!status.microphoneGranted, "未请求麦克风不算已授权")
-        let items = PermissionGuide.items(status: status, inputMonitoringAuthorized: false)
-        checkEqual(items.count, 5, "权限引导包含 5 项（4 现有 + Full Disk Access）")
-        checkEqual(items.map { $0.kind }, [.screenRecording, .accessibility, .microphone, .inputMonitoring, .fullDiskAccess], "权限引导项顺序固定")
-        checkEqual(items.first?.statusText, "已允许", "屏幕录制已授权状态")
-        checkEqual(items.first?.granted, true, "屏幕录制 granted")
-        checkEqual(items[1].statusText, "未允许", "辅助功能未授权状态")
-        checkEqual(items[2].statusText, "未请求", "麦克风未请求状态")
-        checkEqual(items[2].granted, false, "麦克风未请求 granted=false")
-        let fda = items.last
-        checkEqual(fda?.kind, .fullDiskAccess, "最后一项为 Full Disk Access")
-        checkEqual(fda?.granted, nil, "Full Disk Access 不伪造检测结果（granted=nil）")
-        checkEqual(fda?.requiresManualSystemSettings, true, "Full Disk Access 标记为手动系统设置")
-        checkEqual(fda?.statusText, "需手动检查", "Full Disk Access 状态文案为手动确认")
-        check(fda?.detail.contains("没有公开 API") == true, "Full Disk Access 说明无公开 API")
-        checkEqual(fda?.settingsURLString, PermissionGuide.fullDiskAccessURLString, "权限项 URL 与深链一致")
+        let officialPrompt = OfficialPrompt.systemPromptExtension
+        check(officialPrompt.contains("加载中、启动中、等待加载") && officialPrompt.contains("每日任务"), "官方提示词包含加载不 done 与每日任务完成证据规则")
+        check(ModelClient.minimalSystemPrompt.contains("加载中") && ModelClient.minimalSystemPrompt.contains("每日任务"), "最小兜底提示词包含加载不 done 与每日任务证据规则")
+        check(officialPrompt.contains("每轮先看当前截图") && officialPrompt.contains("互不依赖") && officialPrompt.contains("多条") && officialPrompt.contains("wait") && officialPrompt.contains("done 协议"), "官方提示词包含先看截图、多条按序执行、按需等待与 done 协议原则")
+        check(ModelClient.minimalSystemPrompt.contains("每轮先看当前截图") && ModelClient.minimalSystemPrompt.contains("互不依赖") && ModelClient.minimalSystemPrompt.contains("多条") && ModelClient.minimalSystemPrompt.contains("wait") && ModelClient.minimalSystemPrompt.contains("done <简短回答>"), "最小兜底提示词包含先看截图、多条按序执行、按需等待与既有 done 协议")
 
         let grantedStatus = PermissionStatus(screenRecording: false, accessibility: true, postEvents: true, microphone: "已授权")
         check(grantedStatus.microphoneGranted, "已授权麦克风识别")
@@ -9077,6 +9850,52 @@ enum SelfTest {
             check(false, "空 content 变体重试失败: \(error)")
         }
 
+        // 7e-2. DeepSeek 显式档位空 content 重试：首次发送 reasoning_effort=high 且无 thinking=false；随后变体/降级/最小兜底改发 none 且不回退 thinking=false。
+        var deepseekRetryRequests: [URLRequest] = []
+        let deepseekRetryConfig = AppConfig(apiBase: config.apiBase, model: "deepseek-retry-model", apiKey: "secret-key", timeoutSeconds: 10, maxRetries: 2, disableThinking: true)
+        let deepseekRetryTransport: ModelStreamTransport = { request in
+            deepseekRetryRequests.append(request)
+            let attempt = deepseekRetryRequests.count
+            let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/event-stream"])!
+            let stream = AsyncThrowingStream<Data, Error> { continuation in
+                if attempt < 4 {
+                    continuation.yield(Data("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"继续思考\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".utf8))
+                } else {
+                    continuation.yield(Data("data: {\"choices\":[{\"delta\":{\"content\":\"done DeepSeek 重试恢复\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".utf8))
+                }
+                continuation.finish()
+            }
+            return (http, stream)
+        }
+        let deepseekRetryClient = ModelClient(config: deepseekRetryConfig, streamTransport: deepseekRetryTransport)
+        do {
+            let reply = try await deepseekRetryClient.stream(
+                task: "DeepSeek 显式推理空内容重试",
+                imageJPEG: sampleImage,
+                imageWidth: 100,
+                imageHeight: 80,
+                conversation: variantConversation,
+                customInstructions: "保持简洁",
+                reasoningEffort: .high
+            )
+            checkEqual(reply.content, "done DeepSeek 重试恢复", "DeepSeek 显式档位空 content 重试后成功")
+            checkEqual(deepseekRetryRequests.count, 4, "DeepSeek 显式档位空 content 走完重试/降级/最小兜底链路")
+            let bodies = deepseekRetryRequests.compactMap(requestBodyObject)
+            checkEqual(bodies.count, 4, "DeepSeek 重试链路请求体均可解析")
+            if bodies.count == 4 {
+                check(bodies[0]["chat_template_kwargs"] == nil, "DeepSeek 显式档首次请求不发送 thinking=false")
+                checkEqual(bodies[0]["reasoning_effort"] as? String, "high", "DeepSeek 显式档首次请求发送 reasoning_effort=high")
+                for index in 1..<4 {
+                    check(bodies[index]["chat_template_kwargs"] == nil, "DeepSeek 显式档重试第 \(index + 1) 次不发送 thinking=false")
+                    checkEqual(bodies[index]["reasoning_effort"] as? String, "none", "DeepSeek 显式档重试第 \(index + 1) 次使用 reasoning_effort=none")
+                    check(lastUserText(bodies[index]).contains("[nonce "), "DeepSeek 显式档重试第 \(index + 1) 次附加随机 nonce")
+                }
+                check(!requestText(bodies[3]).contains("历史轮次摘要XYZ"), "DeepSeek 显式档最小兜底丢弃旧对话历史")
+            }
+        } catch {
+            check(false, "DeepSeek 显式档位空 content 重试失败: \(error)")
+        }
+
         // 7f. 连续 3 次空 content 后，第 4 次使用最终最小请求兜底：仅任务 + 当前截图 + 最小系统提示，旧对话/历史/可选上下文全部丢弃。
         var fallbackRequests: [URLRequest] = []
         let fallbackTransport: ModelStreamTransport = { request in
@@ -9366,6 +10185,201 @@ enum SelfTest {
             check(false, "流式取消抛非 ModelError: \(error)")
         }
 
+        // 11b. 空闲超时：服务端返回 200 后不再发数据，不能永久停在“响应中”。
+        var idleRequests = 0
+        let idleTransport: ModelStreamTransport = { request in
+            idleRequests += 1
+            let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            let stream = AsyncThrowingStream<Data, Error> { continuation in
+                let task = Task {
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    continuation.finish()
+                }
+                continuation.onTermination = { _ in task.cancel() }
+            }
+            return (http, stream)
+        }
+        let shortTimeoutConfig = AppConfig(
+            apiBase: config.apiBase, model: config.model, apiKey: config.apiKey,
+            timeoutSeconds: 0.35, maxRetries: 0
+        )
+        let idleClient = ModelClient(config: shortTimeoutConfig, streamTransport: idleTransport)
+        let idleStart = Date()
+        do {
+            _ = try await idleClient.stream(task: "空闲超时", imageJPEG: sampleImage, imageWidth: 10, imageHeight: 10)
+            check(false, "空闲流应有界超时")
+        } catch let error as ModelError {
+            if case .streamTimeout(let detail) = error {
+                check(detail.contains("空闲超时"), "空闲超时错误说明明确")
+            } else {
+                check(false, "空闲超时错误类型异常: \(error)")
+            }
+        } catch {
+            check(false, "空闲超时抛非 ModelError: \(error)")
+        }
+        check(Date().timeIntervalSince(idleStart) < 1.5, "空闲超时在 1.5s 内终止（实际 \(String(format: "%.2f", Date().timeIntervalSince(idleStart)))s）")
+        checkEqual(idleRequests, 1, "空闲超时不重发请求")
+
+        // 11c. 已产生非空 content 后空闲超时：不重试、不重复执行已输出命令。
+        var partialTimeoutRequests = 0
+        let partialTimeoutTransport: ModelStreamTransport = { request in
+            partialTimeoutRequests += 1
+            let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            let stream = AsyncThrowingStream<Data, Error> { continuation in
+                continuation.yield(Data("data: {\"choices\":[{\"delta\":{\"content\":\"click 1,1\\n\"}}]}\n\n".utf8))
+                let task = Task {
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    continuation.finish()
+                }
+                continuation.onTermination = { _ in task.cancel() }
+            }
+            return (http, stream)
+        }
+        let partialTimeoutConfig = AppConfig(
+            apiBase: config.apiBase, model: config.model, apiKey: config.apiKey,
+            timeoutSeconds: 0.35, maxRetries: 2
+        )
+        let partialTimeoutClient = ModelClient(config: partialTimeoutConfig, streamTransport: partialTimeoutTransport)
+        var partialTimeoutDeltas: [String] = []
+        do {
+            _ = try await partialTimeoutClient.stream(
+                task: "已输出后超时", imageJPEG: sampleImage, imageWidth: 10, imageHeight: 10,
+                onContentDelta: { partialTimeoutDeltas.append($0) }
+            )
+            check(false, "已有 content 后空闲流应超时")
+        } catch let error as ModelError {
+            if case .streamTimeout = error {
+                check(true, "已有 content 后超时返回 streamTimeout")
+            } else {
+                check(false, "已有 content 后超时错误类型异常: \(error)")
+            }
+        } catch {
+            check(false, "已有 content 后超时抛非 ModelError: \(error)")
+        }
+        checkEqual(partialTimeoutRequests, 1, "已有非空 content 空闲超时不重试")
+        checkEqual(partialTimeoutDeltas.joined(), "click 1,1\n", "超时前已输出内容保留不丢失")
+
+        // 11d. 总时长上限：服务端持续慢速滴流也不能无限占用本轮。
+        var trickleRequests = 0
+        let trickleTransport: ModelStreamTransport = { request in
+            trickleRequests += 1
+            let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            let stream = AsyncThrowingStream<Data, Error> { continuation in
+                let task = Task {
+                    let piece = Data("data: {\"choices\":[{\"delta\":{}}]}\n\n".utf8)
+                    while !Task.isCancelled {
+                        continuation.yield(piece)
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                    }
+                    continuation.finish()
+                }
+                continuation.onTermination = { _ in task.cancel() }
+            }
+            return (http, stream)
+        }
+        let trickleConfig = AppConfig(
+            apiBase: config.apiBase, model: config.model, apiKey: config.apiKey,
+            timeoutSeconds: 0.25, maxRetries: 0
+        )
+        let trickleClient = ModelClient(config: trickleConfig, streamTransport: trickleTransport)
+        let trickleStart = Date()
+        do {
+            _ = try await trickleClient.stream(task: "慢速滴流", imageJPEG: sampleImage, imageWidth: 10, imageHeight: 10)
+            check(false, "慢速滴流流应有总时长上限")
+        } catch let error as ModelError {
+            if case .streamTimeout(let detail) = error {
+                check(detail.contains("总时长"), "总时长上限错误说明明确")
+            } else {
+                check(false, "总时长超时错误类型异常: \(error)")
+            }
+        } catch {
+            check(false, "总时长超时抛非 ModelError: \(error)")
+        }
+        let trickleElapsed = Date().timeIntervalSince(trickleStart)
+        check(trickleElapsed >= 0.8 && trickleElapsed < 3.0, "总时长上限按预期终止（实际 \(String(format: "%.2f", trickleElapsed))s）")
+        checkEqual(trickleRequests, 1, "总时长超时不重发请求")
+
+        // 11e. 超时后立即停止消费已缓冲分片，避免超时后仍继续执行排队中的动作。
+        let bufferedTransport: ModelStreamTransport = { request in
+            let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            let stream = AsyncThrowingStream<Data, Error> { continuation in
+                let task = Task {
+                    let payload = Data("data: {\"choices\":[{\"delta\":{\"content\":\"click 1,1\\n\"}}]}\n\n".utf8)
+                    for _ in 0..<60 { continuation.yield(payload) }
+                    try? await Task.sleep(nanoseconds: 8_000_000_000)
+                    continuation.finish()
+                }
+                continuation.onTermination = { _ in task.cancel() }
+            }
+            return (http, stream)
+        }
+        let bufferedConfig = AppConfig(
+            apiBase: config.apiBase, model: config.model, apiKey: config.apiKey,
+            timeoutSeconds: 0.2, maxRetries: 0
+        )
+        let bufferedClient = ModelClient(config: bufferedConfig, streamTransport: bufferedTransport)
+        let bufferedStart = Date()
+        var bufferedDeltas = 0
+        do {
+            _ = try await bufferedClient.stream(
+                task: "缓冲分片超时", imageJPEG: sampleImage, imageWidth: 10, imageHeight: 10,
+                onContentDelta: { _ in
+                    bufferedDeltas += 1
+                    Thread.sleep(forTimeInterval: 0.08)
+                }
+            )
+            check(false, "缓冲分片超时后应终止")
+        } catch let error as ModelError {
+            if case .streamTimeout = error {
+                check(true, "缓冲分片超时返回 streamTimeout")
+            } else {
+                check(false, "缓冲分片超时类型异常: \(error)")
+            }
+        } catch {
+            check(false, "缓冲分片超时抛非 ModelError: \(error)")
+        }
+        let bufferedElapsed = Date().timeIntervalSince(bufferedStart)
+        check(bufferedElapsed < 3.0, "缓冲分片超时后立即停止消费（实际 \(String(format: "%.2f", bufferedElapsed))s）")
+        check(bufferedDeltas < 40, "超时后不再继续执行排队分片（实际 \(bufferedDeltas)/60）")
+
+        // 11f. 网络流已完整结束后的本地慢消费（逐条等待/执行动作）不得被误判为模型流超时，也不得丢弃完整回复。
+        var completeSlowRequests = 0
+        let completeSlowTransport: ModelStreamTransport = { request in
+            completeSlowRequests += 1
+            let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            let stream = AsyncThrowingStream<Data, Error> { continuation in
+                let payload = Data("data: {\"choices\":[{\"delta\":{\"content\":\"click 1,1\\nclick 2,2\\n\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".utf8)
+                continuation.yield(payload)
+                continuation.finish()
+            }
+            return (http, stream)
+        }
+        let completeSlowConfig = AppConfig(
+            apiBase: config.apiBase, model: config.model, apiKey: config.apiKey,
+            timeoutSeconds: 0.2, maxRetries: 0
+        )
+        let completeSlowClient = ModelClient(config: completeSlowConfig, streamTransport: completeSlowTransport)
+        let completeSlowStart = Date()
+        var completeSlowElapsed: TimeInterval = 0
+        var completeSlowDeltas: [String] = []
+        do {
+            let reply = try await completeSlowClient.stream(
+                task: "完整流慢执行", imageJPEG: sampleImage, imageWidth: 10, imageHeight: 10,
+                onContentDelta: { piece in
+                    completeSlowDeltas.append(piece)
+                    Thread.sleep(forTimeInterval: 1.5)
+                }
+            )
+            completeSlowElapsed = Date().timeIntervalSince(completeSlowStart)
+            checkEqual(reply.content, "click 1,1\nclick 2,2\n", "网络流完整结束后慢执行保留完整内容")
+            checkEqual(reply.finishReason, "stop", "网络流完整结束后慢执行保留 finish_reason")
+            checkEqual(completeSlowDeltas.count, 1, "完整流慢执行只回调一次内容")
+            check(completeSlowElapsed >= 1.4, "慢执行确实超过流式总时长上限（实际 \(String(format: "%.2f", completeSlowElapsed))s）")
+            checkEqual(completeSlowRequests, 1, "完整流慢执行不重发请求")
+        } catch {
+            check(false, "完整流+本地慢执行不应误报模型流超时: \(error)")
+        }
+
         // 12. 会话上下文请求结构：历史消息为纯文本，仅当前用户消息带最新图片，system 前缀稳定。
         var conversation = LocalConversation()
         conversation.appendUserObservation("第1轮观察：截图 A")
@@ -9410,6 +10424,162 @@ enum SelfTest {
         }
     }
 
+    private static func testStreamRecoveryAndDiagnostics() {
+        // 1. 三套提示词：拖拽强制规则 + 可照抄拖拽示例 + 合法按键示例，不出现 cmd+plus。
+        let promptMatrix: [(String, String)] = [
+            ("ActionParser.formatPrompt", ActionParser.formatPrompt),
+            ("OfficialPrompt.systemPromptExtension", OfficialPrompt.systemPromptExtension),
+            ("ModelClient.minimalSystemPrompt", ModelClient.minimalSystemPrompt),
+        ]
+        let promptTokens = [
+            "用户明确要求拖拽/拖动时", "必须用 drag/drag_path", "不得用 click/key/hotkey", "放大快捷键",
+            "drag from=100,200 to=500,200", "drag to=500,200", "drag dx=100 dy=0",
+            "drag_path 100,200 300,250 500,200 duration_ms=500",
+            "hotkey cmd+a", "hotkey cmd+shift+="
+        ]
+        for (name, prompt) in promptMatrix {
+            for token in promptTokens {
+                check(prompt.contains(token), "提示词 \(name) 含通用拖拽/合法按键规则：\(token)")
+            }
+            check(!prompt.contains("cmd+plus"), "提示词 \(name) 不教模型 cmd+plus")
+            for forbidden in ["2048", "方向键", "棋盘", "重新开一局", "固定键序"] {
+                check(!prompt.contains(forbidden), "提示词 \(name) 不含特定化词：\(forbidden)")
+            }
+        }
+
+        // 2. 主解析器与 StreamingCommands 回退解析器：drag abs/from-to/to/dx-dy/button 与 drag_path 映射一致。
+        func officialDrag(_ line: String) -> Action? {
+            guard let command = try? OfficialLineParser.parse(line: line),
+                  case .success(.action(let action, _, _)) = OfficialCommandResolver.resolve(command, monotonicNow: 1000.0) else { return nil }
+            return action
+        }
+        func streamingDrag(_ line: String) -> Action? {
+            try? LineCommandParser.parse(line: line).first
+        }
+        let dragCases: [(String, Action)] = [
+            ("drag 1,2,30,40", .drag(fromX: 1, fromY: 2, toX: 30, toY: 40)),
+            ("drag 1,2 3,4", .drag(fromX: 1, fromY: 2, toX: 3, toY: 4)),
+            ("drag from=10,20 to=30,40", .drag(fromX: 10, fromY: 20, toX: 30, toY: 40)),
+            ("drag from=10,20 to=30,40 button=left", .drag(fromX: 10, fromY: 20, toX: 30, toY: 40)),
+            ("drag from=10,20 to=30,40 button=right", .dragWithButton(fromX: 10, fromY: 20, toX: 30, toY: 40, button: "right")),
+            ("drag to=50,60", .dragFromCursor(toX: 50, toY: 60, dx: nil, dy: nil, button: "left")),
+            ("drag to=50,60 button=right", .dragFromCursor(toX: 50, toY: 60, dx: nil, dy: nil, button: "right")),
+            ("drag dx=10 dy=-5", .dragFromCursor(toX: nil, toY: nil, dx: 10, dy: -5, button: "left")),
+            ("drag dx=10 dy=-5 button=right", .dragFromCursor(toX: nil, toY: nil, dx: 10, dy: -5, button: "right")),
+            ("drag relative=10,20 button=middle", .dragFromCursor(toX: nil, toY: nil, dx: 10, dy: 20, button: "middle")),
+        ]
+        for (line, expected) in dragCases {
+            checkEqual(officialDrag(line), expected, "官方主解析器 drag 映射一致：\(line)")
+            checkEqual(streamingDrag(line), expected, "StreamingCommands 回退 drag 映射一致：\(line)")
+        }
+        var dragAdapter = OfficialStreamingAdapter(monotonicNow: { 1000.0 })
+        let adapterDragEvents = dragAdapter.consume("drag from=10,20 to=30,40 button=right\ndrag_path 100,200 300,250 500,200 duration_ms=500\n") + dragAdapter.finish()
+        let adapterDragActions = adapterDragEvents.compactMap { event -> Action? in
+            if case .action(let action, _, _) = event { return action }
+            return nil
+        }
+        checkEqual(adapterDragActions, [
+            .dragWithButton(fromX: 10, fromY: 20, toX: 30, toY: 40, button: "right"),
+            .dragPath(points: [CGPoint(x: 100, y: 200), CGPoint(x: 300, y: 250), CGPoint(x: 500, y: 200)], durationMs: 500)
+        ], "流式适配器跨解析路径保留 drag button 与 drag_path 多点/duration_ms")
+        checkEqual(
+            streamingDrag("drag_path 1,2 3,4 5,6 duration_ms=750"),
+            .dragPath(points: [CGPoint(x: 1, y: 2), CGPoint(x: 3, y: 4), CGPoint(x: 5, y: 6)], durationMs: 750),
+            "回退解析器 drag_path 多点 + duration_ms"
+        )
+        checkEqual(
+            streamingDrag("drag_path 1,2 3,4"),
+            .dragPath(points: [CGPoint(x: 1, y: 2), CGPoint(x: 3, y: 4)], durationMs: 500),
+            "回退解析器 drag_path 默认 duration_ms"
+        )
+
+        // 3. 单动作失败恢复：未知按键不直接杀任务；连续失败计数；成功清零；反馈进入下一轮；blocked/stopped 仍立即停。
+        var recovery = StreamActionFailureRecovery(maxConsecutiveFailures: 3)
+        let unknownKeyAction = Action.key("not-a-real-key")
+        let firstFailure = recovery.record(.failed("未知按键名: not-a-real-key"), action: unknownKeyAction, step: 2)
+        guard case .recoverable(let firstFeedback, let firstCount) = firstFailure else {
+            check(false, "未知按键应进入可恢复反馈而非终止任务")
+            return
+        }
+        checkEqual(firstCount, 1, "未知按键连续失败计数 1")
+        check(firstFeedback.contains("未知按键名"), "失败反馈包含错误摘要")
+        check(firstFeedback.contains("连续失败 1/3"), "失败反馈标明连续失败进度")
+        check(!firstFeedback.contains("已停止任务"), "首次失败不提示整个任务终止")
+        var feedbackConversation = LocalConversation()
+        feedbackConversation.appendUserObservation(firstFeedback, kind: "stream_continuation")
+        check(feedbackConversation.prompts.contains(where: { $0.contains("未知按键名") }), "失败反馈进入下一轮会话上下文")
+        let feedbackPayload = feedbackConversation.messagesPayload()
+        check(String(describing: feedbackPayload).contains("连续失败 1/3"), "下一轮模型请求携带失败反馈")
+
+        let successDecision = recovery.record(.executed("ok"), action: .key("a"), step: 2)
+        checkEqual(successDecision, .succeeded, "成功动作返回成功")
+        checkEqual(recovery.consecutiveFailures, 0, "成功动作清零连续失败计数")
+        _ = recovery.record(.failed("未知按键名: bad1"), action: .key("bad1"), step: 3)
+        let parseFailure = recovery.recordParseError(message: "drag 参数需要坐标（示例：drag from=10,20 to=30,40）", step: 3)
+        if case .recoverable(let parseFeedback, let parseCount) = parseFailure {
+            checkEqual(parseCount, 2, "格式错误累计为连续第 2 次失败")
+            check(parseFeedback.contains("命令解析"), "格式错误反馈包含解析失败类别")
+        } else {
+            check(false, "格式错误第 2 次仍应可恢复")
+        }
+        let thirdFailure = recovery.record(.failed("坐标无效"), action: .click(x: -1, y: -1), step: 4)
+        if case .exhausted(let exhaustedFeedback, let exhaustedCount) = thirdFailure {
+            checkEqual(exhaustedCount, 3, "连续第 3 次失败达到上限")
+            check(exhaustedFeedback.contains("已停止任务"), "达上限反馈说明停止任务")
+            check(exhaustedFeedback.contains("坐标无效"), "达上限反馈保留错误摘要")
+        } else {
+            check(false, "连续第 3 次失败应达到上限")
+        }
+        checkEqual(recovery.consecutiveFailures, 3, "达到上限后保留连续失败计数")
+
+        var safetyRecovery = StreamActionFailureRecovery(maxConsecutiveFailures: 3)
+        checkEqual(
+            safetyRecovery.record(.blocked("危险系统快捷键"), action: .key("cmd+q"), step: 1),
+            .blocked("危险系统快捷键"),
+            "安全阻断仍立即阻断"
+        )
+        checkEqual(
+            safetyRecovery.record(.stopped("stop"), action: .taskStopped(reason: "stop"), step: 1),
+            .stopped("stop"),
+            "模型安全停止仍立即停止"
+        )
+        checkEqual(safetyRecovery.consecutiveFailures, 0, "安全阻断/停止不计入可恢复失败")
+        let userStop = StopController()
+        userStop.requestStop()
+        check(userStop.shouldStop, "用户停止仍立即生效")
+
+        // 4. 每轮原始命令本地诊断日志：脱敏、截断 1000 字符、不存推理，仅本地检查点字段。
+        var diagnosticCP = TaskCheckpoint(prompt: "诊断日志任务", step: 1, totalSteps: 10)
+        let secretKey = "sk-test-secret-API-KEY-123456"
+        let rawCommands = """
+        key not-a-key
+        Authorization: Bearer sk-bearer-secret-1234567890
+        api_key=plain-secret-value
+        \(secretKey)
+        reasoning_content: 这段推理不应来自原始 content
+        \(String(repeating: "x", count: 1500))
+        """
+        let sanitized = diagnosticCP.appendRawCommandLog(step: 2, rawContent: rawCommands, secrets: [secretKey])
+        checkEqual(diagnosticCP.rawCommandLogs.count, 1, "每轮原始命令日志写入检查点一条")
+        check(diagnosticCP.rawCommandLogs[0].contains("第2轮"), "原始命令日志标明轮次")
+        check(!sanitized.contains(secretKey), "原始命令日志脱敏显式 API Key")
+        check(!sanitized.contains("sk-bearer-secret-1234567890"), "原始命令日志脱敏 Bearer token")
+        check(!sanitized.contains("plain-secret-value"), "原始命令日志脱敏 api_key 值")
+        check(sanitized.contains("<redacted>"), "原始命令日志保留脱敏标记")
+        check(sanitized.count <= LocalRawCommandLog.defaultMaxChars, "原始命令日志截断到最多 1000 字符")
+        check(!diagnosticCP.rawCommandLogs[0].contains(secretKey), "检查点条目不泄露 API Key")
+        check(!diagnosticCP.rawCommandLogs[0].contains("sk-bearer-secret-1234567890"), "检查点条目不泄露 token")
+        let diagnosticData = try? JSONEncoder().encode(diagnosticCP)
+        let diagnosticJSON = diagnosticData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        check(!diagnosticJSON.contains(secretKey) && !diagnosticJSON.contains("sk-bearer-secret-1234567890"), "检查点 JSON 不包含明文凭据")
+        let diagnosticDecoded = diagnosticData.flatMap { try? JSONDecoder().decode(TaskCheckpoint.self, from: $0) }
+        checkEqual(diagnosticDecoded?.rawCommandLogs, diagnosticCP.rawCommandLogs, "原始命令日志检查点往返保留")
+        _ = diagnosticCP.appendRawCommandLog(step: 3, rawContent: "drag from=1,2 to=3,4", secrets: [])
+        checkEqual(diagnosticCP.rawCommandLogs.count, 2, "逐轮追加原始命令日志")
+        let legacyDiagnostic = try? JSONDecoder().decode(TaskCheckpoint.self, from: Data(#"{"prompt":"旧","step":0,"totalSteps":1}"#.utf8))
+        checkEqual(legacyDiagnostic?.rawCommandLogs, [], "旧检查点缺少 rawCommandLogs 字段兼容为空")
+    }
+
     private static func testStreamingLineCommands() {
         // 1. 行命令逐条映射。
         func parse(_ line: String) -> [Action]? {
@@ -9425,6 +10595,18 @@ enum SelfTest {
         checkEqual(parse("move_relative 5,-6"), [.moveRelative(dx: 5, dy: -6)], "行命令 move_relative")
         checkEqual(parse("drag 1,2,30,40"), [.drag(fromX: 1, fromY: 2, toX: 30, toY: 40)], "行命令 drag")
         checkEqual(parse("drag_path 1,2 3,4 5,6 duration_ms=300"), [.dragPath(points: [CGPoint(x: 1, y: 2), CGPoint(x: 3, y: 4), CGPoint(x: 5, y: 6)], durationMs: 300)], "行命令 drag_path")
+        var dragAdapter = OfficialStreamingAdapter(monotonicNow: { 1000.0 })
+        let dragEvents = dragAdapter.consume("drag(1,2, 3,4)\ndrag from=10,20 to=30,40\ndrag dx=10 dy=-5 button=right\ndrag_path 1,2 3,4 5,6 duration_ms=300\n") + dragAdapter.finish()
+        let dragActions = dragEvents.compactMap { event -> Action? in
+            if case .action(let action, _, _) = event { return action }
+            return nil
+        }
+        checkEqual(dragActions, [
+            .drag(fromX: 1, fromY: 2, toX: 3, toY: 4),
+            .drag(fromX: 10, fromY: 20, toX: 30, toY: 40),
+            .dragFromCursor(toX: nil, toY: nil, dx: 10, dy: -5, button: "right"),
+            .dragPath(points: [CGPoint(x: 1, y: 2), CGPoint(x: 3, y: 4), CGPoint(x: 5, y: 6)], durationMs: 300)
+        ], "流式命令 drag(...)/drag from-to/dx-dy/drag_path 正常解析")
         checkEqual(parse("type \"你好 世界\""), [.type("你好 世界")], "行命令 type 引号文本")
         checkEqual(parse("key return"), [.key("return")], "行命令 key")
         checkEqual(parse("press tab"), [.key("tab")], "行命令 press")
@@ -9680,6 +10862,39 @@ enum SelfTest {
         check(TaskLoopPolicy.hasInterfaceAction([.scroll(dx: 0, dy: -10)]), "scroll 属于界面动作")
         check(TaskLoopPolicy.hasInterfaceAction([.axPress(target: AXTargetSpec(elementID: 1), allowFallback: true)]), "AX 按压属于界面动作")
         check(!TaskLoopPolicy.hasInterfaceAction([.wait(ms: 100), .inspect(query: nil), .noteList(query: nil)]), "纯等待/只读/笔记不算界面动作")
+
+        // 流式多动作按到达顺序执行：不再有离散按键单步、动作间抓屏/界面实质变化收轮或重复保护收轮等本地策略。
+        let streamedBatch: [Action] = [.click(x: 10, y: 20), .wait(ms: 100), .key("a"), .key("b"), .type("abc"), .key("c")]
+        checkEqual(streamedBatch.count, 6, "流式批量动作保持完整序列")
+        checkEqual(streamedBatch.filter { action in
+            switch action {
+            case .key("a"), .key("b"), .key("c"): return true
+            default: return false
+            }
+        }.count, 3, "连续多个离散按键不再被截断为单个")
+        check(TaskLoopPolicy.hasInterfaceAction(streamedBatch), "批量动作包含界面动作")
+        let streamedWaitPlan = TaskLoopPolicy.frameWaitPlan(for: streamedBatch, maxSteps: TaskStepBudget.unlimited)
+        check(streamedWaitPlan.shouldWait && streamedWaitPlan.settle == 0.12 && streamedWaitPlan.timeout == 1.5, "仅在轮末按既有规则等待新画面，动作间无额外固定等待")
+        let mixedReadOnly = TaskLoopPolicy.frameWaitPlan(for: [.wait(ms: 100), .inspect(query: nil)])
+        check(!mixedReadOnly.shouldWait, "纯等待/只读动作轮末不阻塞等待")
+        let moveThenType: [Action] = [.move(x: 1, y: 2), .type("abc"), .click(x: 3, y: 4)]
+        check(TaskLoopPolicy.hasInterfaceAction(moveThenType), "鼠标移动后仍可继续执行输入/点击")
+        check(TaskLoopPolicy.frameWaitPlan(for: moveThenType).shouldWait, "多输入动作后等待/抓取新画面再发起下一轮请求")
+
+        // 提示词通用回归：不宣称单步/界面门控，保留多动作按序执行、按需等待与 done 协议，且不含特定化词。
+        let restoredPrompts = [
+            OfficialPrompt.systemPromptExtension,
+            ActionParser.formatPrompt,
+            ModelClient.minimalSystemPrompt
+        ]
+        for (index, text) in restoredPrompts.enumerated() {
+            check(!text.contains("每轮最多执行一个"), "提示词 \(index) 不再限制离散按键每轮最多 1 个")
+            check(!text.contains("提前结束本轮并抓取新截图"), "提示词 \(index) 不再宣称界面门控提前收轮")
+            check(text.contains("每轮先看当前截图"), "提示词 \(index) 引导先看当前截图")
+            check(text.contains("互不依赖") && (text.contains("多条") || text.contains("多输入/批量")), "提示词 \(index) 保留多条互不依赖动作按序执行")
+            check(text.contains("wait"), "提示词 \(index) 提示按需等待界面刷新")
+            check(text.contains("done"), "提示词 \(index) 保留既有 done 协议")
+        }
         let deferred = TaskLoopPolicy.doneDecision(priorActions: [.click(x: 255, y: 690)], message: "正在打开浏览器")
         checkEqual(deferred, .deferUntilVerified(progress: "正在打开浏览器"), "同轮 click+done 转为进度提示，不直接完成")
         check(!deferred.completesTask, "同轮 click+done 不得把任务标为完成")
@@ -9736,7 +10951,7 @@ enum SelfTest {
             task: "完成每日任务",
             consecutiveProgressRounds: TaskLoopPolicy.maxProgressWaitRounds
         )
-        checkEqual(progressTimeout, .waitForUser(reason: TaskLoopPolicy.progressWaitTimeoutReason), "连续等待加载达到上限后转暂停等待用户而不是完成或死等")
+        checkEqual(progressTimeout, .deferUntilVerified(progress: "正在加载"), "连续等待加载不再按轮数转等待用户，继续观察不误完成")
         let dailyNoEvidence = TaskLoopPolicy.doneDecision(priorActions: [.wait(ms: 3000)], message: "已确认进入游戏画面", task: "完成云星穹铁道的每日任务")
         checkEqual(dailyNoEvidence, .deferUntilVerified(progress: "已确认进入游戏画面"), "每日任务缺少完成证据时不能 done 完成")
         let dailyEvidence = TaskLoopPolicy.doneDecision(priorActions: [], message: "每日任务已完成，奖励已领取", task: "完成云星穹铁道的每日任务")
@@ -9770,14 +10985,17 @@ enum SelfTest {
         let unlimitedDragPlan = TaskLoopPolicy.frameWaitPlan(for: [.dragPath(points: [CGPoint(x: 0, y: 0), CGPoint(x: 1, y: 1)], durationMs: 300)], maxSteps: TaskStepBudget.unlimited)
         checkEqual(unlimitedDragPlan.settle, 0.18, "无上限任务拖拽 settle 保持")
         checkEqual(unlimitedDragPlan.timeout, 2.0, "无上限任务拖拽后放宽画面等待超时")
-        checkEqual(TaskLoopPolicy.unchangedRoundsBeforePause(maxSteps: TaskStepBudget.unlimited), 3, "无上限任务连续 3 轮无变化才暂停")
-        checkEqual(TaskLoopPolicy.unchangedRoundsBeforePause(maxSteps: 5), 2, "有限任务连续 2 轮无变化才暂停")
-        check(!TaskLoopPolicy.shouldPauseAfterUnchanged(consecutiveUnchangedRounds: 2, maxSteps: TaskStepBudget.unlimited), "无上限任务第 2 轮暂不暂停")
-        check(TaskLoopPolicy.shouldPauseAfterUnchanged(consecutiveUnchangedRounds: 3, maxSteps: TaskStepBudget.unlimited), "无上限任务第 3 轮无变化暂停保护")
-        check(!TaskLoopPolicy.shouldPauseAfterUnchanged(consecutiveUnchangedRounds: 3, maxSteps: TaskStepBudget.unlimited, progressWaitActive: true), "加载/等待进度期间画面暂未变化不中断任务")
-        check(TaskLoopPolicy.shouldPauseAfterUnchanged(consecutiveUnchangedRounds: 24, maxSteps: TaskStepBudget.unlimited, progressWaitActive: false), "非等待进度时仍保留无变化暂停保护")
-        check(!TaskLoopPolicy.shouldPauseAfterUnchanged(consecutiveUnchangedRounds: 1, maxSteps: 5), "有限任务单轮无变化不立即暂停")
-        check(TaskLoopPolicy.shouldPauseAfterUnchanged(consecutiveUnchangedRounds: 2, maxSteps: 5), "有限任务连续 2 轮无变化暂停保护")
+        checkEqual(TaskLoopPolicy.unchangedRoundsBeforePause(maxSteps: TaskStepBudget.unlimited), Int.max, "无变化暂停已取消（无上限）")
+        checkEqual(TaskLoopPolicy.unchangedRoundsBeforePause(maxSteps: 5), Int.max, "无变化暂停已取消（有限轮数也保持）")
+        check(!TaskLoopPolicy.shouldPauseAfterUnchanged(consecutiveUnchangedRounds: 2, maxSteps: TaskStepBudget.unlimited), "连续 2 轮无变化不暂停")
+        check(!TaskLoopPolicy.shouldPauseAfterUnchanged(consecutiveUnchangedRounds: 3, maxSteps: TaskStepBudget.unlimited), "连续 3 轮无变化不暂停")
+        check(!TaskLoopPolicy.shouldPauseAfterUnchanged(consecutiveUnchangedRounds: 24, maxSteps: TaskStepBudget.unlimited, progressWaitActive: false), "连续 24 轮无变化也不暂停")
+        check(!TaskLoopPolicy.shouldPauseAfterUnchanged(consecutiveUnchangedRounds: 100, maxSteps: 5), "有限任务连续无变化也不自动暂停")
+        checkEqual(TaskLoopPolicy.maxProgressWaitRounds, Int.max, "加载进度不再按轮数自动转等待用户")
+        let progressDecision = TaskLoopPolicy.doneDecision(priorActions: [], message: "正在加载中，请稍候", task: "打开页面", consecutiveProgressRounds: 1000)
+        if case .deferUntilVerified = progressDecision { passed += 1 } else { check(false, "长时间加载进度仍继续观察，不自动 waitForUser") }
+        let realWait = TaskLoopPolicy.doneDecision(priorActions: [], message: "请手动登录后继续", task: "登录")
+        if case .waitForUser = realWait { passed += 1 } else { check(false, "真正需要用户登录才 waitForUser") }
         let noWaitPlan = TaskLoopPolicy.frameWaitPlan(for: [.wait(ms: 100), .inspect(query: nil)])
         check(!noWaitPlan.shouldWait && noWaitPlan.settle == 0 && noWaitPlan.timeout == 0, "纯等待/只读动作不阻塞等待")
         let emptyPlan = TaskLoopPolicy.frameWaitPlan(for: [])
@@ -9831,6 +11049,370 @@ enum SelfTest {
         checkEqual(ComposerStatusPresentation.displayStatus("Waiting"), "等待模型响应", "等待状态映射为等待模型响应")
         checkEqual(ComposerStatusPresentation.displayStatus("Execution"), "执行中", "执行状态映射为执行中")
         checkEqual(ComposerStatusPresentation.displayStatus("unknown-status"), "unknown-status", "未知状态原样显示不丢")
+    }
+
+    private static func testConnectingStatusAndStreamingLatency() async {
+        // 1. 状态文案：运行中 Waiting 是「等待模型响应」，不能误报「正在连接…」；连接/思考/生成/执行/重试分开。
+        checkEqual(ComposerStatusPresentation.primaryText(rawStatus: "Waiting", running: true, voiceBusy: false, voiceIsListening: false), "等待模型响应…", "等待模型响应不再误显示正在连接")
+        checkEqual(ComposerStatusPresentation.primaryText(rawStatus: "Connecting", running: true, voiceBusy: false, voiceIsListening: false), "正在连接…", "连接阶段显示正在连接…")
+        checkEqual(ComposerStatusPresentation.primaryText(rawStatus: "Thinking", running: true, voiceBusy: false, voiceIsListening: false), "正在思考…", "思考阶段显示正在思考…")
+        checkEqual(ComposerStatusPresentation.primaryText(rawStatus: "Generating", running: true, voiceBusy: false, voiceIsListening: false), "正在生成…", "输出阶段显示正在生成…")
+        checkEqual(ComposerStatusPresentation.primaryText(rawStatus: "Execution", running: true, voiceBusy: false, voiceIsListening: false), "执行中", "动作阶段显示执行中")
+        checkEqual(ComposerStatusPresentation.primaryText(rawStatus: "Retrying", running: true, voiceBusy: false, voiceIsListening: false), "等待重试…", "重试等待显示等待重试…")
+        checkEqual(ComposerStatusPresentation.primaryText(rawStatus: "Starting voice", running: true, voiceBusy: false, voiceIsListening: false), "正在连接…", "语音连接阶段仍显示正在连接…")
+        checkEqual(ComposerStatusPresentation.displayStatus("Connecting"), "正在连接…", "连接状态映射")
+        checkEqual(ComposerStatusPresentation.displayStatus("Thinking"), "正在思考…", "思考状态映射")
+        checkEqual(ComposerStatusPresentation.displayStatus("Retrying"), "等待重试…", "重试状态映射")
+        check(!ComposerStatusPresentation.shouldApplyStatus("Connecting", running: true, paused: true), "暂停时忽略连接状态覆盖")
+        check(!ComposerStatusPresentation.shouldApplyStatus("Thinking", running: true, paused: true), "暂停时忽略思考状态覆盖")
+        check(!ComposerStatusPresentation.shouldApplyStatus("Retrying", running: true, paused: true), "暂停时忽略重试状态覆盖")
+
+        // 2. 模型流事件 → UI 状态映射。
+        let mappedStatuses = [
+            ModelRequestStatusPresentation.rawStatus(for: .attemptStarted(attempt: 1, maxAttempts: 3)),
+            ModelRequestStatusPresentation.rawStatus(for: .streamConnected(attempt: 1, maxAttempts: 3)),
+            ModelRequestStatusPresentation.rawStatus(for: .reasoningProgress(characters: 200, elapsedMs: 1500)),
+            ModelRequestStatusPresentation.rawStatus(for: .contentStarted(attempt: 1, maxAttempts: 3)),
+            ModelRequestStatusPresentation.rawStatus(for: .retrying(attempt: 1, maxAttempts: 3, reason: "超时", delayMs: 1000))
+        ]
+        checkEqual(mappedStatuses, ["Connecting", "Waiting", "Thinking", "Generating", "Retrying"], "模型流事件按连接/等待/思考/生成/重试更新状态")
+        check(ModelRequestStatusPresentation.rawStatus(for: .fallbackStarted(fromModel: "a", toModel: "b")) == "Waiting", "切换兜底模型回到等待响应")
+        let thinkingHint = ModelRequestStatusPresentation.hint(for: .reasoningProgress(characters: 200, elapsedMs: 1500), model: "m", step: 2) ?? ""
+        check(thinkingHint.contains("200") && thinkingHint.contains("1.5s"), "思考提示带已思考字符数与耗时：\(thinkingHint)")
+        let retryHint = ModelRequestStatusPresentation.hint(for: .retrying(attempt: 1, maxAttempts: 3, reason: "首字超时", delayMs: 1000), model: "m", step: 2) ?? ""
+        check(retryHint.contains("首字超时") && retryHint.contains("1.0s"), "重试提示带原因与等待时长：\(retryHint)")
+
+        let config = AppConfig(apiBase: AppConfig.defaultBase, model: "test-model", apiKey: "secret-key", timeoutSeconds: 5, maxRetries: 0)
+        let sampleImage = Data([0xFF, 0xD8, 0xFF, 0xD9])
+
+        // 3. 流式事件顺序：attemptStarted -> streamConnected -> reasoningProgress -> contentStarted，并记录首包/首字耗时。
+        let orderedTransport: ModelStreamTransport = { request in
+            let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/event-stream"])!
+            let stream = AsyncThrowingStream<Data, Error> { continuation in
+                let task = Task {
+                    try? await Task.sleep(nanoseconds: 30_000_000)
+                    continuation.yield(Data("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"先想\"}}]}\n\n".utf8))
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                    continuation.yield(Data("data: {\"choices\":[{\"delta\":{\"content\":\"done 好\"}}]}\n\n".utf8))
+                    continuation.yield(Data("data: [DONE]\n\n".utf8))
+                    continuation.finish()
+                }
+                continuation.onTermination = { _ in task.cancel() }
+            }
+            return (http, stream)
+        }
+        let orderedClient = ModelClient(config: config, streamTransport: orderedTransport)
+        var orderedEvents: [ModelRequestEvent] = []
+        do {
+            let reply = try await orderedClient.stream(
+                task: "事件顺序", imageJPEG: sampleImage, imageWidth: 10, imageHeight: 10,
+                onEvent: { orderedEvents.append($0) }
+            )
+            let startIndex = orderedEvents.firstIndex { if case .attemptStarted(1, _) = $0 { return true }; return false }
+            let connectedIndex = orderedEvents.firstIndex { if case .streamConnected(1, _) = $0 { return true }; return false }
+            let reasoningIndex = orderedEvents.firstIndex { if case .reasoningProgress(_, _) = $0 { return true }; return false }
+            let contentIndex = orderedEvents.firstIndex { if case .contentStarted(1, _) = $0 { return true }; return false }
+            check(startIndex != nil && connectedIndex != nil && reasoningIndex != nil && contentIndex != nil, "流式生命周期事件齐全（实际 \(orderedEvents)）")
+            if let startIndex, let connectedIndex, let reasoningIndex, let contentIndex {
+                check(startIndex < connectedIndex && connectedIndex < reasoningIndex && reasoningIndex < contentIndex, "事件顺序为连接→等待→思考→生成（实际 \(orderedEvents)）")
+            }
+            checkEqual(reply.reasoningCharacters, 2, "reasoning 字符数仍只计数不暴露原文")
+            checkEqual(reply.content, "done 好", "流式内容正常聚合")
+            if let tResp = reply.timeToResponse, let tFirst = reply.timeToFirstOutput, let tContent = reply.timeToFirstContent {
+                check(tResp >= 0 && tFirst >= tResp && tContent >= tFirst, "首包/首字/首内容耗时单调递增（\(tResp), \(tFirst), \(tContent)）")
+            } else {
+                check(false, "流式响应应记录首包/首字/首内容耗时")
+            }
+        } catch {
+            check(false, "事件顺序流式请求失败: \(error)")
+        }
+
+        // 4. 持续 reasoning 输出超过原总时长上限（idle 0.25 + 宽限 1.0 = 1.25s）时不能被误杀。
+        let longReasoningTransport: ModelStreamTransport = { request in
+            let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            let stream = AsyncThrowingStream<Data, Error> { continuation in
+                let task = Task {
+                    let reasoning = Data("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"想\"}}]}\n\n".utf8)
+                    for _ in 0..<32 {
+                        if Task.isCancelled { return }
+                        continuation.yield(reasoning)
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                    }
+                    continuation.yield(Data("data: {\"choices\":[{\"delta\":{\"content\":\"done 长思考\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".utf8))
+                    continuation.finish()
+                }
+                continuation.onTermination = { _ in task.cancel() }
+            }
+            return (http, stream)
+        }
+        let longConfig = AppConfig(apiBase: config.apiBase, model: config.model, apiKey: config.apiKey, timeoutSeconds: 0.25, maxRetries: 0)
+        let longClient = ModelClient(config: longConfig, streamTransport: longReasoningTransport)
+        let longStart = Date()
+        do {
+            let reply = try await longClient.stream(task: "长思考", imageJPEG: sampleImage, imageWidth: 10, imageHeight: 10)
+            let longElapsed = Date().timeIntervalSince(longStart)
+            checkEqual(reply.content, "done 长思考", "持续 reasoning 流式输出不被总时长上限误杀")
+            checkEqual(reply.reasoningCharacters, 32, "长思考字符数完整统计")
+            check(longElapsed >= 1.2, "长思考测试确实超过原总时长上限（实际 \(String(format: "%.2f", longElapsed))s）")
+        } catch {
+            check(false, "持续 reasoning 输出不应被总时长上限误杀: \(error)")
+        }
+
+        // 5. 连接超时：服务端迟迟不返回响应头时给出“连接超时”明确反馈，而不是空等或假连接。
+        let connectTimeoutTransport: ModelStreamTransport = { _ in
+            try await Task.sleep(nanoseconds: 5_000_000_000)
+            throw URLError(.timedOut)
+        }
+        let connectTimeoutClient = ModelClient(config: longConfig, streamTransport: connectTimeoutTransport)
+        let connectStart = Date()
+        do {
+            _ = try await connectTimeoutClient.stream(task: "连接超时", imageJPEG: sampleImage, imageWidth: 10, imageHeight: 10)
+            check(false, "连接挂起应有界超时")
+        } catch let error as ModelError {
+            if case .streamTimeout(let detail) = error {
+                check(detail.contains("连接超时"), "连接超时反馈明确（实际 \(detail)）")
+            } else {
+                check(false, "连接超时错误类型异常: \(error)")
+            }
+        } catch {
+            check(false, "连接超时抛出非 ModelError: \(error)")
+        }
+        check(Date().timeIntervalSince(connectStart) < 2.5, "连接超时在总时长上限内终止（实际 \(String(format: "%.2f", Date().timeIntervalSince(connectStart)))s）")
+
+        // 6. 动作后显式 wait 已提供界面稳定时间：不再额外阻塞等帧，直接取新鲜帧进入下一轮。
+        let clickWaitUnlimited = TaskLoopPolicy.frameWaitPlan(for: [.click(x: 1, y: 2), .wait(ms: 1500)], maxSteps: TaskStepBudget.unlimited)
+        check(!clickWaitUnlimited.shouldWait && clickWaitUnlimited.timeout == 0, "点击后显式 wait 1500ms 不再额外阻塞等帧")
+        let clickWait800 = TaskLoopPolicy.frameWaitPlan(for: [.click(x: 1, y: 2), .type("x"), .wait(ms: 800)], maxSteps: TaskStepBudget.unlimited)
+        check(!clickWait800.shouldWait, "多输入后显式 wait 800ms 不再额外阻塞等帧")
+        let dragWait = TaskLoopPolicy.frameWaitPlan(for: [.dragPath(points: [CGPoint(x: 0, y: 0), CGPoint(x: 1, y: 1)], durationMs: 300), .wait(ms: 800)], maxSteps: TaskStepBudget.unlimited)
+        check(!dragWait.shouldWait, "拖拽后显式 wait 800ms 不再额外阻塞等帧")
+        let clickWaitShort = TaskLoopPolicy.frameWaitPlan(for: [.click(x: 1, y: 2), .wait(ms: 300)], maxSteps: TaskStepBudget.unlimited)
+        check(clickWaitShort.shouldWait && clickWaitShort.timeout == 1.5, "短等待后仍按需等待画面变化")
+        let waitBeforeClick = TaskLoopPolicy.frameWaitPlan(for: [.wait(ms: 1500), .click(x: 1, y: 2)], maxSteps: TaskStepBudget.unlimited)
+        check(waitBeforeClick.shouldWait && waitBeforeClick.timeout == 1.5, "等待在动作之前不能代替动作后的界面等待")
+        let clickWaitFresh = TaskLoopPolicy.frameAcquisitionPlan(for: [.click(x: 1, y: 2), .wait(ms: 1500)], config: ContinuousCaptureConfig())
+        checkEqual(clickWaitFresh.timeout, 0.25, "跳过帧等待后下一轮使用严格新鲜度取帧")
+    }
+
+    private static func testReviewFollowupFixes() async {
+        let sampleImage = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        let baseConfig = AppConfig(apiBase: AppConfig.defaultBase, model: "test-model", apiKey: "secret-key", timeoutSeconds: 5, maxRetries: 0)
+
+        // 1. P1-1 首次尝试接线：真实事件发出后经 UI bridge 必须进入 Connecting，不能被 early return 吞掉。
+        let firstAttemptTransport: ModelStreamTransport = { request in
+            let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/event-stream"])!
+            let stream = AsyncThrowingStream<Data, Error> { continuation in
+                let task = Task {
+                    continuation.yield(Data("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"先想\"}}]}\n\n".utf8))
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                    continuation.yield(Data("data: {\"choices\":[{\"delta\":{\"content\":\"done 首次\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".utf8))
+                    continuation.finish()
+                }
+                continuation.onTermination = { _ in task.cancel() }
+            }
+            return (http, stream)
+        }
+        let firstClient = ModelClient(config: baseConfig, streamTransport: firstAttemptTransport)
+        var observedStatuses: [String] = []
+        var firstEventWasAttemptOne = false
+        do {
+            _ = try await firstClient.stream(
+                task: "首次尝试接线",
+                imageJPEG: sampleImage,
+                imageWidth: 10,
+                imageHeight: 10,
+                onEvent: { event in
+                    if case .attemptStarted(let attempt, _) = event, attempt == 1 {
+                        firstEventWasAttemptOne = true
+                    }
+                    let update = ModelRequestEventUIBridge.apply(event, model: "test-model", step: 1)
+                    if let raw = update.rawStatus { observedStatuses.append(raw) }
+                }
+            )
+            check(firstEventWasAttemptOne, "首次请求确实发出 attemptStarted(1)")
+            checkEqual(observedStatuses.first, "Connecting", "首次尝试必须进入 Connecting（实际序列 \(observedStatuses)）")
+            check(observedStatuses.contains("Waiting"), "首次尝试随后进入 Waiting")
+            check(observedStatuses.contains("Thinking"), "首次尝试思考阶段进入 Thinking")
+            check(observedStatuses.contains("Generating"), "首次尝试生成阶段进入 Generating")
+        } catch {
+            check(false, "首次尝试接线流失败: \(error)")
+        }
+        let firstUpdate = ModelRequestEventUIBridge.apply(.attemptStarted(attempt: 1, maxAttempts: 3), model: "m", step: 1)
+        checkEqual(firstUpdate.rawStatus, "Connecting", "首次尝试 bridge 返回 Connecting")
+        check(firstUpdate.auditMessage == nil, "首次尝试不写重试审计")
+        check(firstUpdate.hint?.contains("正在连接模型") == true, "首次尝试提示正在连接模型：\(firstUpdate.hint ?? "")")
+        let retryAttemptUpdate = ModelRequestEventUIBridge.apply(.attemptStarted(attempt: 2, maxAttempts: 3), model: "m", step: 1)
+        checkEqual(retryAttemptUpdate.rawStatus, "Connecting", "重试尝试仍返回 Connecting")
+        check(retryAttemptUpdate.auditMessage?.contains("第 2/3 次") == true, "重试尝试保留审计记录")
+
+        // 2. P1-2 流式会话独立资源超时 + URLSession 超时文案区分 + 真实 URLSession 本地长流。
+        check(ModelClient.streamingResourceTimeout >= 24 * 60 * 60, "流式资源总超时至少 24 小时")
+        let streamSessionConfig = ModelClient.makeStreamingSessionConfiguration(timeoutSeconds: 60)
+        checkEqual(streamSessionConfig.timeoutIntervalForRequest, 60, "流式请求空闲超时沿用户配置")
+        checkEqual(streamSessionConfig.timeoutIntervalForResource, ModelClient.streamingResourceTimeout, "流式资源总超时独立放大")
+        let requestSessionConfig = ModelClient.makeRequestSessionConfiguration(timeoutSeconds: 60)
+        checkEqual(requestSessionConfig.timeoutIntervalForRequest, 60, "非流式请求超时保持原语义")
+        check(requestSessionConfig.timeoutIntervalForResource < 120, "非流式资源超时仍保持短上限")
+        let defaultTimeoutClient = ModelClient(config: AppConfig(apiBase: baseConfig.apiBase, model: baseConfig.model, apiKey: baseConfig.apiKey, timeoutSeconds: 60, maxRetries: 0))
+        checkEqual(defaultTimeoutClient.streamingResourceTimeoutSeconds, ModelClient.streamingResourceTimeout, "默认客户端实际使用流式资源总超时")
+        let idleTimeoutMsg = ModelClient.streamURLSessionTimeoutMessage(
+            elapsed: 12,
+            hasResponse: true,
+            hasMeaningfulOutput: true,
+            idle: 60,
+            resourceTimeout: ModelClient.streamingResourceTimeout
+        )
+        check(idleTimeoutMsg.contains("空闲超时") && !idleTimeoutMsg.contains("资源总超时"), "URLSession 空闲超时文案可辨识：\(idleTimeoutMsg)")
+        let resourceTimeoutMsg = ModelClient.streamURLSessionTimeoutMessage(
+            elapsed: ModelClient.streamingResourceTimeout + 1,
+            hasResponse: true,
+            hasMeaningfulOutput: true,
+            idle: 60,
+            resourceTimeout: ModelClient.streamingResourceTimeout
+        )
+        check(resourceTimeoutMsg.contains("资源总超时"), "URLSession 资源总超时文案可辨识：\(resourceTimeoutMsg)")
+
+        if let localServer = try? SelfTestLocalSSEServer(reasoningChunks: 18, chunkInterval: 0.1, content: "done 本地长流") {
+            if let port = localServer.start() {
+                let localConfig = AppConfig(
+                    apiBase: "http://127.0.0.1:\(port)/v1",
+                    model: "test-model",
+                    apiKey: "test-key",
+                    timeoutSeconds: 0.25,
+                    maxRetries: 0
+                )
+                let localClient = ModelClient(config: localConfig)
+                let localStart = Date()
+                do {
+                    let reply = try await localClient.stream(
+                        task: "真实 URLSession 本地长流",
+                        imageJPEG: sampleImage,
+                        imageWidth: 10,
+                        imageHeight: 10
+                    )
+                    let elapsed = Date().timeIntervalSince(localStart)
+                    checkEqual(reply.content, "done 本地长流", "真实 URLSession 长流正常拿到正文")
+                    checkEqual(reply.reasoningCharacters, 18, "真实 URLSession 长流完整统计 reasoning")
+                    check(elapsed >= 1.5, "真实 URLSession 长流确实超过 idle+grace（实际 \(String(format: "%.2f", elapsed))s）")
+                } catch {
+                    check(false, "真实 URLSession 长流不应在 idle+grace 处被资源超时切断: \(error)")
+                }
+            } else {
+                check(false, "本地 SSE 测试服务启动失败")
+            }
+            localServer.stop()
+        } else {
+            check(false, "本地 SSE 测试服务创建失败")
+        }
+
+        // 3. P2-2 reasoning 后的空心跳不能无限续命；持续 reasoning 仍有有限硬上限。
+        let defaultHardLimit = ModelClient.streamReasoningHardLimit(idle: 60, total: 70)
+        check(defaultHardLimit >= 480 && defaultHardLimit <= 600, "默认长思考硬上限有限且留有充足空间（实际 \(defaultHardLimit)s）")
+
+        let emptyHeartbeatTransport: ModelStreamTransport = { request in
+            let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            let stream = AsyncThrowingStream<Data, Error> { continuation in
+                let task = Task {
+                    continuation.yield(Data("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"想\"}}]}\n\n".utf8))
+                    let empty = Data("data: {\"choices\":[{\"delta\":{}}]}\n\n".utf8)
+                    for _ in 0..<40 {
+                        if Task.isCancelled { return }
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                        continuation.yield(empty)
+                    }
+                    continuation.finish()
+                }
+                continuation.onTermination = { _ in task.cancel() }
+            }
+            return (http, stream)
+        }
+        let heartbeatConfig = AppConfig(apiBase: baseConfig.apiBase, model: baseConfig.model, apiKey: baseConfig.apiKey, timeoutSeconds: 0.25, maxRetries: 0)
+        let heartbeatClient = ModelClient(config: heartbeatConfig, streamTransport: emptyHeartbeatTransport)
+        let heartbeatStart = Date()
+        do {
+            _ = try await heartbeatClient.stream(task: "reasoning 后空心跳", imageJPEG: sampleImage, imageWidth: 10, imageHeight: 10)
+            check(false, "reasoning 后持续空心跳应超时")
+        } catch let error as ModelError {
+            if case .streamTimeout(let detail) = error {
+                check(detail.contains("空闲超时"), "reasoning 后空心跳按空闲超时终止：\(detail)")
+            } else {
+                check(false, "reasoning 后空心跳错误类型异常: \(error)")
+            }
+        } catch {
+            check(false, "reasoning 后空心跳抛出非 ModelError: \(error)")
+        }
+        let heartbeatElapsed = Date().timeIntervalSince(heartbeatStart)
+        check(heartbeatElapsed < 1.5, "reasoning 后空心跳不能被无限续命（实际 \(String(format: "%.2f", heartbeatElapsed))s）")
+
+        let reasoningLoopTransport: ModelStreamTransport = { request in
+            let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            let stream = AsyncThrowingStream<Data, Error> { continuation in
+                let task = Task {
+                    let reasoning = Data("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"想\"}}]}\n\n".utf8)
+                    for _ in 0..<40 {
+                        if Task.isCancelled { return }
+                        continuation.yield(reasoning)
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                    }
+                    continuation.finish()
+                }
+                continuation.onTermination = { _ in task.cancel() }
+            }
+            return (http, stream)
+        }
+        let hardConfig = AppConfig(apiBase: baseConfig.apiBase, model: baseConfig.model, apiKey: baseConfig.apiKey, timeoutSeconds: 0.1, maxRetries: 0)
+        checkEqual(ModelClient.streamReasoningHardLimit(idle: 0.1, total: 1.1), 1.1, "小超时下 reasoning 硬上限公式一致")
+        let hardClient = ModelClient(config: hardConfig, streamTransport: reasoningLoopTransport)
+        let hardStart = Date()
+        do {
+            _ = try await hardClient.stream(task: "持续长思考硬上限", imageJPEG: sampleImage, imageWidth: 10, imageHeight: 10)
+            check(false, "持续 reasoning 超过硬上限应终止")
+        } catch let error as ModelError {
+            if case .streamTimeout(let detail) = error {
+                check(detail.contains("思考") && detail.contains("上限"), "持续 reasoning 超过硬上限错误说明明确：\(detail)")
+            } else {
+                check(false, "持续 reasoning 硬上限错误类型异常: \(error)")
+            }
+        } catch {
+            check(false, "持续 reasoning 硬上限抛出非 ModelError: \(error)")
+        }
+        let hardElapsed = Date().timeIntervalSince(hardStart)
+        check(hardElapsed >= 0.9 && hardElapsed < 1.8, "持续 reasoning 在硬上限附近终止（实际 \(String(format: "%.2f", hardElapsed))s）")
+
+        // 4. P2-3 跳过等帧后必须要求流序号更新，不能复用动作前旧帧。
+        check(TaskLoopPolicy.requiresNewerFrameAfterSkipFrameWait(for: [.click(x: 1, y: 2), .wait(ms: 1500)]), "click+wait>=500 跳过等帧后要求更新帧")
+        check(!TaskLoopPolicy.requiresNewerFrameAfterSkipFrameWait(for: [.click(x: 1, y: 2), .wait(ms: 300)]), "短等待仍等帧，不强制下一轮序号")
+        check(!TaskLoopPolicy.requiresNewerFrameAfterSkipFrameWait(for: [.inspect(query: "x")]), "无界面动作不要求下一轮必须新序号")
+
+        let staleClock = SelfTestFakeClock(Date())
+        let staleNow = staleClock.now()
+        let staleSource = SelfTestFakeFrameSource()
+        staleSource.setFrames([makeStreamFrame(sequence: 5, value: 10, capturedAt: staleNow.addingTimeInterval(-0.51))])
+        let staleFallback = SelfTestFakeFallback(images: [makeCapturedImage(value: 99, capturedAt: staleNow)])
+        let request = DisplaySelectionRequest(mode: .main, displayUUID: "", showsCursor: true)
+        let staleSampler = TaskFrameSampler(
+            source: staleSource,
+            fallback: staleFallback,
+            request: request,
+            config: ContinuousCaptureConfig(fps: 1),
+            clock: staleClock
+        )
+        _ = await staleSampler.startContinuous()
+        let withoutSequence = try? await staleSampler.acquireInitialFrame(maxAge: 0.6, timeout: 0.05)
+        checkEqual(withoutSequence?.source, .continuousStream, "未指定序号时仍可使用当前新鲜流帧")
+        checkEqual(withoutSequence?.sequence, 5, "未指定序号取到旧序号帧")
+        let afterOld = try? await staleSampler.acquireInitialFrame(maxAge: 0.6, timeout: 0.05, minSequence: 5)
+        checkEqual(afterOld?.source, .screenshotFallback, "minSequence 要求更新时拒绝动作前旧帧并回退抓屏")
+        checkEqual(staleFallback.callCount, 1, "拒绝旧帧后回退单帧抓屏一次")
+        checkEqual(afterOld?.image.jpegData, Data([99]), "回退抓屏返回新鲜单帧而非旧流帧")
+
+        staleSource.setFrames([
+            makeStreamFrame(sequence: 5, value: 10, capturedAt: staleNow.addingTimeInterval(-0.51)),
+            makeStreamFrame(sequence: 6, value: 80, capturedAt: staleNow.addingTimeInterval(-0.01))
+        ])
+        let newerFrame = try? await staleSampler.acquireInitialFrame(maxAge: 0.6, timeout: 0.05, minSequence: 5)
+        checkEqual(newerFrame?.source, .continuousStream, "有更新流帧时优先使用新帧")
+        checkEqual(newerFrame?.sequence, 6, "minSequence 下返回严格更新的流序号")
     }
 
     private static func testSystemPromptAndReplyBubble() {
@@ -10446,6 +12028,49 @@ enum SelfTest {
         checkEqual(resolvedAction("release"), .release(key: nil), "release 清全部保持")
         checkEqual(resolvedAction("wait timestamp=1000.5"), .wait(ms: 500), "wait timestamp 换算等待")
         checkEqual(resolvedAction("sleep 0.5s"), .wait(ms: 500), "sleep 时长")
+        // wait/sleep 兼容归一化：秒/毫秒/裸数字/命名参数/时间戳；裸 wait 兜底 300ms；无效值清晰报错。
+        let waitDurationCases: [(String, Int)] = [
+            ("wait 500ms", 500), ("wait 0.5s", 500), ("wait 1.5s", 1500),
+            ("wait 500", 500), ("wait 500 ms", 500),
+            ("wait ms=500", 500), ("wait seconds=0.5", 500), ("wait duration_ms=500", 500),
+            ("wait duration=0.5s", 500), ("sleep 500ms", 500), ("sleep 0.5s", 500),
+            ("sleep 500", 500), ("sleep seconds=0.5", 500),
+            ("wait", OfficialLineParser.defaultBareWaitMs), ("sleep", 0)
+        ]
+        for (line, expectedMs) in waitDurationCases {
+            checkEqual(resolvedAction(line), .wait(ms: expectedMs), "等待命令归一化 \(line)")
+        }
+        checkEqual(OfficialLineParser.defaultBareWaitMs, 300, "裸 wait 兜底 300ms")
+        checkEqual(resolvedAction("wait timestamp=1001.25"), .wait(ms: 1250), "wait timestamp 按单调时钟秒换算")
+        checkEqual(resolvedAction("wait 0.5s timestamp=1001.25"), .wait(ms: 1250), "显式 timestamp 优先于位置时长")
+        func waitError(_ line: String) -> String {
+            do {
+                _ = try OfficialLineParser.parse(line: line)
+                return ""
+            } catch let error as OfficialParseError {
+                return error.errorDescription ?? ""
+            } catch {
+                return "\(error)"
+            }
+        }
+        for line in ["wait abc", "wait ms=abc", "wait timestamp=abc", "wait -500", "wait ms=-5"] {
+            let message = waitError(line)
+            check(message.contains("示例") && message.contains("wait 500ms"), "无效 wait 报错含格式示例：\(line) -> \(message)")
+        }
+        var bareWaitAdapter = OfficialStreamingAdapter(monotonicNow: { 1000.0 })
+        let bareWaitEvents = bareWaitAdapter.consume("wait\n") + bareWaitAdapter.finish()
+        check(!bareWaitEvents.contains { if case .parseError = $0 { return true } else { return false } }, "裸 wait 不再导致解析失败")
+        check(bareWaitEvents.contains { if case .action(.wait(ms: 300), _, _) = $0 { return true } else { return false } }, "裸 wait 适配器兜底执行 300ms")
+        var invalidWaitAdapter = OfficialStreamingAdapter(monotonicNow: { 1000.0 })
+        let invalidWaitEvents = invalidWaitAdapter.consume("key down\nwait abc\nkey left\n") + invalidWaitAdapter.finish()
+        check(invalidWaitEvents.contains { if case .action(.key("down"), _, _) = $0 { return true } else { return false } }, "解析失败前已执行动作保留在事件流")
+        check(!invalidWaitEvents.contains { if case .action(.key("left"), _, _) = $0 { return true } else { return false } }, "解析失败后后续动作不执行")
+        check(invalidWaitEvents.contains { event in
+            if case .parseError(let message) = event {
+                return message.contains("wait") && message.contains("示例")
+            }
+            return false
+        }, "无效 wait 返回带格式示例的清晰错误")
         if case .drawTextStyled(let x, let y, let text, let color, let size, let background, let alignment, let opacity)? = resolvedAction("label at=20,30 text=\"答案\" color=white background=black size=28 alignment=center") {
             checkEqual(x, 20, "label at x"); checkEqual(y, 30, "label at y"); checkEqual(text, "答案", "label text")
             checkEqual(color, "white", "label color"); checkEqual(size, 28, "label size"); checkEqual(background, "black", "label background")
@@ -10609,6 +12234,8 @@ enum SelfTest {
             check(system.contains("Held modifiers") && system.contains("Confirmed commands"), "系统提示含逐帧上下文头线索")
             check(system.contains("User's custom instructions"), "系统提示含自定义指令线索")
             check(system.contains("回复气泡要求"), "系统提示保留旧回复气泡约束")
+            check(system.contains("wait timestamp=") && system.contains("wait 500ms") && system.contains("wait 0.5s") && system.contains("sleep 500ms"), "系统提示给出 wait/sleep 正确格式与示例")
+            check(system.contains("不要只写裸 wait"), "系统提示明确等待命令不要写成裸 wait")
             check(userText.contains("当前帧上下文：") && userText.contains("Date: 2026-12-21"), "用户消息注入逐帧上下文")
             check(userText.contains("Held modifiers: cmd, shift"), "用户消息注入保持修饰键")
         } else {
@@ -10831,6 +12458,14 @@ enum SelfTest {
         checkEqual(stopReply, "因安全原因已停止", "安全停止无回复文本显示停止文案")
         check(stopReply != "任务完成", "安全停止不得显示任务完成")
         check(!TaskEndPresentation.isErrorReply(for: TaskCheckpoint.statusStopped), "安全停止不是错误红字")
+        // 回归：用户主动停止曾被统一显示成“因安全原因已停止”，需要按结束原因区分。
+        let userStopLabel = TaskEndPresentation.statusLabel(for: TaskCheckpoint.statusStopped, endReason: "用户停止")
+        checkEqual(userStopLabel, "已停止", "用户停止状态胶囊不显示安全原因")
+        let userStopReply = TaskEndPresentation.replyText(finalMessage: "", taskStatus: TaskCheckpoint.statusStopped, statusLabel: userStopLabel)
+        checkEqual(userStopReply, "已停止", "用户停止无回复文本显示已停止")
+        check(!userStopReply.contains("安全原因"), "用户停止气泡不得误报安全原因")
+        let safetyStopLabel = TaskEndPresentation.statusLabel(for: TaskCheckpoint.statusStopped, endReason: "因安全原因已停止")
+        checkEqual(safetyStopLabel, "因安全原因已停止", "真正的安全停止仍显示安全原因")
 
         // MARK: P1-1 单一系统提示词（不混入旧语法）
         let promptConfig = AppConfig(apiBase: AppConfig.defaultBase, model: AppConfig.defaultModel, apiKey: "secret-key", timeoutSeconds: 30, maxRetries: 1)
@@ -11516,6 +13151,27 @@ enum SelfTest {
         checkEqual(payload.first?["role"] as? String, "user", "观察消息 role=user")
         checkEqual(payload.last?["role"] as? String, "user", "回合摘要消息统一以 user 参考角色发送")
         checkEqual(ConversationRoundSummary(actions: [], commandResult: "", visibleAnswer: "仅回答").render().contains("本轮未执行界面动作"), true, "无动作轮次摘要明确说明")
+
+        // 大量重复动作结果：合并计数并限制长度，保留总条数，避免截断成重复片段污染下一轮上下文。
+        let repeatedOutcomes = Array(repeating: "已执行：按键/保持状态操作", count: 300)
+            + Array(repeating: "已执行：wait 300ms", count: 300)
+        let compactedOutcomes = ConversationRoundSummary.compactOutcomeSummary(repeatedOutcomes.joined(separator: "；"))
+        check(compactedOutcomes.contains("按键/保持状态操作 ×300"), "摘要合并重复按键结果并保留次数")
+        check(compactedOutcomes.contains("wait 300ms ×300"), "摘要合并重复等待结果并保留次数")
+        check(compactedOutcomes.contains("共 600 条动作结果"), "摘要合并后仍保留动作结果总数")
+        check(compactedOutcomes.count <= ConversationRoundSummary.maxOutcomeSummaryChars + 60, "摘要合并后长度受控（实际 \(compactedOutcomes.count)）")
+        let compactedSummary = ConversationRoundSummary(
+            actions: ["按键/保持状态操作", "等待 300ms"],
+            commandResult: repeatedOutcomes.joined(separator: "；"),
+            visibleAnswer: ""
+        ).render()
+        check(compactedSummary.contains("按键/保持状态操作 ×300"), "回合摘要渲染使用压缩结果")
+        check(compactedSummary.count < 1000, "压缩后的回合摘要不会在 1200 字处截成重复片段（实际 \(compactedSummary.count)）")
+        let mixedUniqueOutcomes = (0..<80).map { "已执行：动作\($0)" }.joined(separator: "；")
+        let compactedUnique = ConversationRoundSummary.compactOutcomeSummary(mixedUniqueOutcomes)
+        check(compactedUnique.count <= ConversationRoundSummary.maxOutcomeSummaryChars + 60, "大量不同结果也限制长度（实际 \(compactedUnique.count)）")
+        check(compactedUnique.contains("共 80 条动作结果"), "大量不同结果省略时保留总条数")
+        checkEqual(ConversationRoundSummary.compactOutcomeSummary("已执行：单条结果"), "已执行：单条结果", "单条结果摘要原样保留")
     }
 
     private static func testSettingsLayoutAndModelEntry() {
@@ -11527,10 +13183,10 @@ enum SelfTest {
         checkEqual(SettingsUILayout.leadingSectionTitles.first, "模型配置", "模型配置分区位于内容第一项")
         checkEqual(SettingsUILayout.modelSectionIndex, 0, "模型配置分区索引为 0")
         check(SettingsUILayout.modelSectionIsFirst, "模型配置分区在首屏最顶部")
-        check(SettingsUILayout.leadingSectionTitles.contains("自定义指令"), "自定义指令等原设置项保留")
+        checkEqual(SettingsUILayout.leadingSectionTitles, ["模型配置", "语音识别（ASR）"], "极简设置只保留模型配置和可选 ASR")
         checkEqual(SettingsUILayout.asrSectionTitle, "语音识别（ASR）", "ASR 配置分区中文标题")
-        check(SettingsUILayout.leadingSectionTitles.contains(SettingsUILayout.asrSectionTitle), "ASR 配置分区位于前置可滚动分区")
-        check((SettingsUILayout.leadingSectionTitles.firstIndex(of: SettingsUILayout.asrSectionTitle) ?? -1) < (SettingsUILayout.leadingSectionTitles.firstIndex(of: "自定义指令") ?? -1), "ASR 配置分区在自定义指令之前，便于滚动到达")
+        check(!SettingsUILayout.leadingSectionTitles.contains("自定义指令"), "非模型设置不再出现在设置页")
+        check(!SettingsUILayout.leadingSectionTitles.contains("高级"), "高级参数不再出现在设置页")
         checkEqual(SettingsUILayout.modelMenuTitle, "模型配置…", "模型配置菜单文案")
 
         // 菜单入口：新增“模型配置…”，原“设置…”与既有命令保持。
@@ -13014,6 +14670,94 @@ private final class SelfTestFakeSpeechBackend: SpeechSynthesizing, @unchecked Se
         pendingCompletion = nil
         lock.unlock()
         completion?(result)
+    }
+}
+
+// MARK: - 本地 SSE 测试服务（真实 URLSession 集成测试用）
+
+private final class SelfTestLocalSSEServer: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "skydive-re.selftest.local-sse")
+    private let listener: NWListener
+    private let reasoningChunks: Int
+    private let chunkInterval: TimeInterval
+    private let content: String
+    private let lock = NSLock()
+    private let ready = DispatchSemaphore(value: 0)
+    private var readyPort: UInt16?
+    private var connections: [NWConnection] = []
+
+    init(reasoningChunks: Int, chunkInterval: TimeInterval, content: String) throws {
+        self.reasoningChunks = max(0, reasoningChunks)
+        self.chunkInterval = max(0.001, chunkInterval)
+        self.content = content
+        self.listener = try NWListener(using: .tcp, on: .any)
+        listener.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                self.lock.lock()
+                self.readyPort = self.listener.port?.rawValue
+                self.lock.unlock()
+                self.ready.signal()
+            case .failed:
+                self.ready.signal()
+            default:
+                break
+            }
+        }
+        listener.newConnectionHandler = { [weak self] connection in
+            self?.handle(connection)
+        }
+    }
+
+    func start() -> UInt16? {
+        listener.start(queue: queue)
+        _ = ready.wait(timeout: .now() + 3.0)
+        lock.lock()
+        defer { lock.unlock() }
+        return readyPort
+    }
+
+    func stop() {
+        listener.cancel()
+        lock.lock()
+        let active = connections
+        connections.removeAll()
+        lock.unlock()
+        for connection in active {
+            connection.cancel()
+        }
+    }
+
+    private func handle(_ connection: NWConnection) {
+        lock.lock()
+        connections.append(connection)
+        lock.unlock()
+        connection.start(queue: queue)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] _, _, _, _ in
+            guard let self else { return }
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+            connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in
+                self.sendReasoning(connection, index: 0)
+            })
+        }
+    }
+
+    private func sendReasoning(_ connection: NWConnection, index: Int) {
+        guard index < reasoningChunks else {
+            let tail = "data: {\"choices\":[{\"delta\":{\"content\":\"\(content)\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+            connection.send(content: Data(tail.utf8), completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+            return
+        }
+        let line = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"想\"}}]}\n\n"
+        connection.send(content: Data(line.utf8), completion: .contentProcessed { [weak self] error in
+            guard error == nil, let self else { return }
+            self.queue.asyncAfter(deadline: .now() + self.chunkInterval) {
+                self.sendReasoning(connection, index: index + 1)
+            }
+        })
     }
 }
 

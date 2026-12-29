@@ -464,7 +464,7 @@ struct SkydiveREMain {
                 return
             }
             if args.flags.contains("--version") || args.command == "version" {
-                print("skydive-re 0.5.0 (macOS 15.6.1 clean-room, swiftc build)")
+                print("skydive-re 0.5.1 (macOS 15.6.1 clean-room, swiftc build)")
                 return
             }
             if args.command == "ui" {

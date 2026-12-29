@@ -61,7 +61,7 @@ Skydive RE 是一个本地运行的 macOS 桌面代理：
 
 ## 安全模型
 
-1. 模型输出先按官方 33 词汇行命令（兼容旧行命令/JSON 回退）解析，非法输出不会直接执行；Update 预览（`begin`/`delta`）只显示临时效果，只有 `ready` 才提交执行；`cancelled`、截断、用户停止和解析失败都会取消未完成预览并清理；33 种命令全部有本地执行/渲染/交互语义（`canvas`/`canvasList`/`angle`/`activate`/`dismiss` 为 clean-room 本地等价/推断，不再有仅解析命令）；界面动作与用户回答严格分层：行命令/JSON 动作只执行界面操作，只有显式 `done <回答>`（或 JSON `{"action":"done","message":"..."}`）进入回复气泡；未标记自然语言在流中被忽略、不执行也不当作回答，整段无动作且无显式 done 时按解析失败处理。`finish` 与 `done` 是正常完成收尾；`stop`/`hangup` 是安全/强制停止，映射为非完成 `stopped` 状态，不显示“任务完成”。
+1. 模型输出先按官方 33 词汇行命令（兼容旧行命令/JSON 回退）解析，非法输出不会直接执行；Update 预览（`begin`/`delta`）只显示临时效果，只有 `ready` 才提交执行；`cancelled`、截断、用户停止和解析失败都会取消未完成预览并清理；33 种命令全部有本地执行/渲染/交互语义（`canvas`/`canvasList`/`angle`/`activate`/`dismiss` 为 clean-room 本地等价/推断，不再有仅解析命令）；界面动作与用户回答严格分层：行命令/JSON 动作只执行界面操作，只有显式 `done <回答>`（或 JSON `{"action":"done","message":"..."}`）进入回复气泡；未标记自然语言在流中不执行也不当作回答；整段无动作且无显式 done 时作为「未执行原文预览」展示并提供一键格式纠错重试（`done` 后尾随文字同样只预览不执行）。`finish` 与 `done` 是正常完成收尾；`stop`/`hangup` 是安全/强制停止，映射为非完成 `stopped` 状态，不显示“任务完成”。
 2. 动作经过 `SafetyGate` 与可选模型复核分级；模型 `confirm` 必须经过 `confirmationProvider`（运行时 OverlayUI 确认面板/Touch ID 或 CLI 确认）明确允许一次后才点击，取消、超时、任务已取消、无确认通道或缺少注入权限均安全失败且不点击；`cancelConfirmation` 取消等待中的确认并通知 `OfficialSafetyCoordinator`/写审计。`clickAtCursor`/`dragFromCursor` 在执行前按真实显示器逐块复核指针/终点（含多屏空洞），相对拖拽按 `start + delta` 计算终点。
 3. 默认支持 dry-run、Esc 紧急停止与无限轮数；物理输入默认接管当前轮（打断本轮、丢弃剩余动作、取消确认、释放键鼠、等待新帧并在下一轮帧上下文告知 `User input`），可由 `settings.json` 的 `pauseOnPhysicalInput=false` 关闭；本 App 注入事件仍使用 `.privateState` 事件源并写 `SyntheticEventMarker`，`PhysicalInputMonitor` 过滤自合成/本进程事件。本地任务队列同一时刻最多 1 个 running，避免两个任务同时抢键鼠。
 4. 不绕过系统权限，不调用私有 TCC API，不修改系统设置或受保护应用。
@@ -72,7 +72,7 @@ Skydive RE 是一个本地运行的 macOS 桌面代理：
 
 - **行为约定**：命令按行解析（`Start each command on its own line.`）；某条命令非法时会跳过该 reply 剩余内容（`The rest of the affected reply was skipped.`）；未知命令、非法换行、非法参数分别作为命令错误处理。回答文本与动作/反馈分层：历史层存在 `assistantText`/`userText` 与 `command`/`commandResult`/`observation` 等字段线索。
 - **未恢复**：官方完整系统提示词原文、官方回复气泡取文本函数、官方显式“回答”命令名（官方 `done` 字符串只见于任务状态 SQL，不能证明它是回答命令）。
-- **本实现选择**：用 clean-room 的显式 `done <简短回答>`（及旧 JSON `done.message`）作为唯一回复气泡来源；行命令/JSON 动作参数、`type`/`draw_text` 文本、未标记自然语言都不进入气泡；未标记自然语言流中忽略，整段无动作且无显式 done 时按解析失败处理。
+- **本实现选择**：用 clean-room 的显式 `done <简短回答>`（及旧 JSON `done.message`）作为唯一回复气泡来源；行命令/JSON 动作参数、`type`/`draw_text` 文本、未标记自然语言都不进入气泡；未标记自然语言流中不执行，整段无动作且无显式 done 时以「未执行原文预览」展示（可一键格式纠错重试）。
 - **UI 几何建议（非官方提示词）**：`FinalReplyText.recommendedMaxCJKCharacters = 18`、`recommendedMaxASCIICharacters = 32` 来自早期紧凑单行气泡的几何估算，仅作为建议回答简洁的长度提示；回复气泡现已支持多行自动换行、动态高度与屏幕内约束，这两个常量不再代表单行显示硬上限。
 
 ## 构建与测试

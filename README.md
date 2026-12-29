@@ -11,7 +11,7 @@
 
 当前提供 macOS 14+（arm64 / x86_64 / universal）安装包；Linux 未支持。Windows 版已下架，暂不提供安装包。
 
-**立即下载：** [最新版本（GitHub Releases）](https://github.com/Junkrat9527/skydive-re/releases/latest) — macOS 安装包（.dmg，支持 Apple Silicon 与 Intel），当前版本 `v0.5.0`
+**立即下载：** [最新版本（GitHub Releases）](https://github.com/Junkrat9527/skydive-re/releases/latest) — macOS 安装包（.dmg，支持 Apple Silicon 与 Intel），当前版本 `v0.5.1`
 
 > Skydive RE 是一个 **clean-room、独立实现、非官方** 的桌面代理应用。与 Skydive 官方、OpenAI 及任何模型/ASR 服务商均无关联、无合作、无背书；不包含、不复制任何第三方应用的二进制、界面素材或私有协议。
 
@@ -40,15 +40,15 @@ Skydive RE 是一个原生 macOS 桌面 AI 操作助手（Swift/AppKit）。它�
 
 ## 下载与安装
 
-前往 **[GitHub Releases](https://github.com/Junkrat9527/skydive-re/releases/latest)** 下载对应平台的安装包（当前版本 `v0.5.0`）。
+前往 **[GitHub Releases](https://github.com/Junkrat9527/skydive-re/releases/latest)** 下载对应平台的安装包（当前版本 `v0.5.1`）。
 
 ### macOS 安装包（arm64 / x86_64 / universal）
 
 | 你的 Mac | 下载文件 | 大小 | SHA-256 |
 |---|---|---|---|
-| Apple Silicon（M1 / M2 / M3 / M4 等） | `SkydiveRE-0.5.0-macOS-arm64.dmg` | 5,432,405 字节 | `88b957b115c81118d0b27b65c72c8ad5627b0f7dcf73c4f5dd3bc6b497aec373` |
-| Intel（x86_64） | `SkydiveRE-0.5.0-macOS-x86_64.dmg` | 5,778,550 字节 | `9b22e6e12f916766d450ada0942a8d51237640a3a6198f216383c25c923f66f8` |
-| 不确定架构，或希望一个包通用 | `SkydiveRE-0.5.0-macOS-universal.dmg` | 9,741,645 字节 | `be3116aa331fdb76b4a54a11281845e73b9ab15d800ad48a9849c111755dda75` |
+| Apple Silicon（M1 / M2 / M3 / M4 等） | `SkydiveRE-0.5.1-macOS-arm64.dmg` | 6,097,343 字节 | `21edae48f900969095f2e91427d29392fab3e83bdf15754e6fcc49e910960243` |
+| Intel（x86_64） | `SkydiveRE-0.5.1-macOS-x86_64.dmg` | 6,503,451 字节 | `b49b565fc12ceb1f4bf3ffb7b7ac65b7d086e3b4935f0b9064522daa41d38497` |
+| 不确定架构，或希望一个包通用 | `SkydiveRE-0.5.1-macOS-universal.dmg` | 11,130,959 字节 | `60af1598ec2035fa777f8e647bb9613c60093de0059112c983a991e854106067` |
 
 每个 `.dmg` 都有同名的 `.sha256` 校验文件，可在 Release 资产中一并下载。不知道自己的 Mac 是什么芯片：点屏幕左上角苹果菜单 →「关于本机」，看到「芯片 Apple M…」选 arm64；看到「处理器 Intel」选 x86_64。
 
@@ -56,7 +56,7 @@ Skydive RE 是一个原生 macOS 桌面 AI 操作助手（Swift/AppKit）。它�
 
 1. 下载对应架构的 `.dmg`，双击打开磁盘映像。
 2. 将 `SkydiveRE.app` 拖入「应用程序（Applications）」文件夹，然后推出磁盘映像。
-3. **首次打开**：本发布包使用 ad-hoc 签名，**未经 Apple 公证**。请在 Finder 中右键（或按住 Control 点击）`SkydiveRE.app`，选择「打开」，再在弹窗中确认「打开」。若仍被系统阻止，可到 **系统设置 → 隐私与安全性** 点击「仍要打开」。
+3. **首次打开**：本发布包使用本地签名证书（ScreenPilot Local Signing），**未经 Apple 公证**。请在 Finder 中右键（或按住 Control 点击）`SkydiveRE.app`，选择「打开」，再在弹窗中确认「打开」。若仍被系统阻止，可到 **系统设置 → 隐私与安全性** 点击「仍要打开」。
 4. 首次使用相关功能时，按系统提示授予所需权限。
 
 > 也可以把 `SkydiveRE.app` 放在其他目录直接运行；放到「应用程序」只是更方便管理。
@@ -65,7 +65,7 @@ Skydive RE 是一个原生 macOS 桌面 AI 操作助手（Swift/AppKit）。它�
 
 - **最低系统版本：macOS 14.0**（`LSMinimumSystemVersion = 14.0`）
 - **架构**：Apple Silicon（arm64）与 Intel（x86_64）均提供独立安装包，另提供 universal 通用包
-- **实际验证环境**：macOS 15.6.1、arm64（Apple Silicon）原生运行；当前源码离线自测 5981 项通过 / 0 失败（arm64 原生）；已发布 v0.5.0 的 x86_64 安装包与 universal 包的 x86_64 切片也在本机通过 Rosetta 2 运行当时离线自测（4884 项通过 / 0 失败），但**未在真实 Intel 硬件上运行验证**；macOS 14.x 未实测
+- **实际验证环境**：macOS 15.6.1、arm64（Apple Silicon）原生运行；当前源码离线自测 6981 项通过 / 0 失败（arm64 原生）；v0.5.1 的 x86_64 安装包与 universal 包的 x86_64 切片也在本机通过 Rosetta 2 运行离线自测（6981 项通过 / 0 失败），但**未在真实 Intel 硬件上运行验证**；macOS 14.x 未实测
 - 本表的 macOS 发布版不支持 Windows 与 Linux。
 
 > 说明：源码仓库保留了 Windows 适配的开发代码与开发记录（见 [docs/WINDOWS_PORT.md](docs/WINDOWS_PORT.md)），但 Windows 版已下架，暂不提供安装包，也不作为可用发布平台。
@@ -75,10 +75,10 @@ Skydive RE 是一个原生 macOS 桌面 AI 操作助手（Swift/AppKit）。它�
 将 `.dmg` 与同名 `.sha256` 放在同一目录，执行（以 arm64 为例）：
 
 ```bash
-shasum -a 256 -c SkydiveRE-0.5.0-macOS-arm64.dmg.sha256
+shasum -a 256 -c SkydiveRE-0.5.1-macOS-arm64.dmg.sha256
 ```
 
-输出 `OK` 即表示文件完整。也可以直接运行 `shasum -a 256 SkydiveRE-0.5.0-macOS-arm64.dmg`，与上表或 Release 页面公布的校验值比对。
+输出 `OK` 即表示文件完整。也可以直接运行 `shasum -a 256 SkydiveRE-0.5.1-macOS-arm64.dmg`，与上表或 Release 页面公布的校验值比对。
 
 ## 首次配置
 
@@ -149,7 +149,7 @@ Skydive RE 仅通过 macOS 公开 API 与标准授权流程申请权限，不绕
 - `canvas`/`canvasList`/`angle`/`activate`/`dismiss` 及本地 SQLite/附件/tool 事件/任务队列/本地遥测/历史与记忆同步均为 clean-room 本地等价或推断，不接官方私有登录、WebRTC、云端历史同步；`angle` 按角度批注保守实现，非官方物理指针语义；本地遥测只测“本地模型往返耗时/帧采集耗时/动作耗时”，不冒充官方逐帧 RTT；`memoryUpdate`/`memoryUpdateChunk` 仅做本地缓冲、校验与事务应用，不连接官方记忆服务。
 - 官方级标注外观为本地 clean-room 自绘近似：platter 圆角材质（渐变/内阴影/高光/微噪点/投影）、label 多行换行/行距/粗细/阴影/描边/圆角材质背景、line/path/ink 共用二次贝塞尔平滑、按采样间距推导墨迹压力与笔锋、荧光笔/橡皮视觉、克制的出现与回放动画；不复制官方 shader、字体、素材或配色文本，不声称像素级等同官方。
 - `canvas` 的 `origin/size` 在本地创建独立透明无边框画布窗口（跨 Space、可缩放/移动/关闭的顶部 HUD，正文区域鼠标穿透不拦截底层点击）；未提供几何的画布仍按全屏覆盖层显示；窗口移动/缩放回写全局 `CanvasGeometry`，默认最多 32 个画布，各自独立批注/墨迹/预览/可见开关。该窗口交互仅用可注入 fake 窗口工厂与纯坐标逻辑做离线自测，真实 GUI 点击/拖拽缩放/多屏负坐标/整屏覆盖行为**未实测**。
-- 本次仅实测 macOS 15.6.1 / arm64（当前源码离线自测 5981 项通过 / 0 失败）；已发布 v0.5.0 的 x86_64 安装包与 universal 包的 x86_64 切片在本机通过 Rosetta 2 运行当时离线自测（4884 项通过 / 0 失败），未在真实 Intel 硬件运行；macOS 14.x 未实测；Linux 未支持。
+- 本次仅实测 macOS 15.6.1 / arm64（当前源码离线自测 6981 项通过 / 0 失败）；v0.5.1 的 x86_64 安装包与 universal 包的 x86_64 切片在本机通过 Rosetta 2 运行离线自测（6981 项通过 / 0 失败），未在真实 Intel 硬件运行；macOS 14.x 未实测；Linux 未支持。
 
 ## 从源码构建（可选）
 
@@ -167,7 +167,12 @@ swift build
 
 # 启动应用
 open -a "$PWD/build/SkydiveRE.app"
+
+# 打包三架构发布 dmg（arm64 / x86_64 / universal + .sha256，产物位于 dist/，不进 git）
+./scripts/package_release.sh
 ```
+
+`scripts/package_release.sh` 复用 `build_app.sh` 产出的 arm64 `.app`（Info.plist 与图标），以 `swift build -c release --triple x86_64-apple-macosx14.0` 构建 x86_64 切片并用 `lipo -create` 合成 universal 包，逐架构 `hdiutil create`/`hdiutil verify` 并生成可用 `shasum -a 256 -c` 校验的 `.sha256` 文件；可传 `arm64`/`x86_64`/`universal` 只打指定架构，或 `--adhoc` 使用 ad-hoc 签名。发布前先运行 `./scripts/check_clean_room.sh`。
 
 其他文档：[架构说明](docs/ARCHITECTURE.md) · [API 兼容性](docs/API_COMPAT.md) · [权限说明](docs/PERMISSIONS.md) · [路线图](docs/ROADMAP.md) · [公开逆向参考资料](docs/REFERENCES.md)
 

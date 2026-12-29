@@ -322,6 +322,10 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     var flowerView: BlossomMarkView!
     var stepPill: PillLabelView!
     var replyBubble: PillLabelView!
+    var unexecutedPreviewCard: CapsuleBackdropView!
+    var unexecutedPreviewTitleLabel: NSTextField!
+    var unexecutedPreviewBodyLabel: NSTextField!
+    var unexecutedPreviewRetryButton: NSButton!
     var expandedContainer: NSView!
     var moreButton: NSButton!
     var recordButton: NSButton?
@@ -346,6 +350,18 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     var currentTaskPrompt = ""
     var replyText = ""
     var replyIsError = false
+    /// 当前待处理/展示的未执行原文预览（只展示，不执行，也不当作回答）。
+    var roundUnexecutedPreview: UnexecutedReplyPreview?
+    var roundUnexecutedPreviewRetryAvailable = false
+    /// 最近一次预览/可见回答/任务状态，供端到端验收读取（正常启动不创建驱动）。
+    var lastUnexecutedPreview: UnexecutedReplyPreview?
+    var lastVisibleAnswer: String?
+    var lastTaskStatus = ""
+    var lastTaskEndReason = ""
+    var lastTaskFinalMessage = ""
+    var lastFormatRetryObservation: String?
+    var e2eDriver: E2EScenarioDriver?
+    weak var activeInputExecutorForE2E: InputExecutor?
     var hotKey: GlobalHotKey?
     var stopHotKey: GlobalHotKey?
     var controlShiftHotKey: ControlShiftHotKey?
@@ -533,6 +549,14 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     let result = self.confirm(action: .key("cmd+space"), title: "确认测试钩子", reason: "按键可能触发回车提交、删除、关闭或退出", timeoutSeconds: self.settings.confirmationTimeoutSeconds)
                     fputs("UI_CONFIRM_TEST_RESULT=\(result)\n", stderr)
                 }
+            }
+        }
+        if let rawScenario = ProcessInfo.processInfo.environment["SKYDIVE_E2E_SCENARIO"] {
+            let scenario = rawScenario.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !scenario.isEmpty {
+                let driver = E2EScenarioDriver(controller: self, scenario: scenario)
+                e2eDriver = driver
+                driver.start()
             }
         }
     }
@@ -886,6 +910,48 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         replyBubble.setAccessibilityLabel("回复")
         root.addSubview(replyBubble)
 
+        // 未执行原文预览卡：只展示，不执行原文，也不把原文当作 done 回答；提供一键格式纠错重试。
+        let previewCard = CapsuleBackdropView(style: .card, cornerRadius: 16)
+        previewCard.translatesAutoresizingMaskIntoConstraints = true
+        previewCard.isHidden = true
+        root.addSubview(previewCard)
+        unexecutedPreviewCard = previewCard
+
+        let previewTitle = UIHelpers.label("未执行原文预览 · 仅展示，不会执行", size: 12, weight: .semibold, color: .labelColor)
+        previewTitle.translatesAutoresizingMaskIntoConstraints = true
+        previewTitle.lineBreakMode = .byTruncatingTail
+        previewCard.addSubview(previewTitle)
+        unexecutedPreviewTitleLabel = previewTitle
+
+        let previewBody = NSTextField(wrappingLabelWithString: "")
+        previewBody.font = .systemFont(ofSize: 12, weight: .regular)
+        previewBody.textColor = .secondaryLabelColor
+        previewBody.isEditable = false
+        previewBody.isSelectable = true
+        previewBody.lineBreakMode = .byTruncatingTail
+        previewBody.maximumNumberOfLines = 6
+        previewBody.cell?.lineBreakMode = .byTruncatingTail
+        previewBody.cell?.wraps = true
+        previewBody.cell?.isScrollable = false
+        previewBody.cell?.truncatesLastVisibleLine = true
+        previewBody.translatesAutoresizingMaskIntoConstraints = true
+        previewCard.addSubview(previewBody)
+        unexecutedPreviewBodyLabel = previewBody
+
+        let retry = NSButton(title: "格式纠错重试", target: self, action: #selector(retryUnexecutedPreviewClicked))
+        retry.translatesAutoresizingMaskIntoConstraints = true
+        retry.isBordered = false
+        retry.wantsLayer = true
+        retry.layer?.cornerRadius = 14
+        retry.layer?.backgroundColor = UITheme.accentBlue.withAlphaComponent(0.9).cgColor
+        retry.attributedTitle = NSAttributedString(string: "格式纠错重试", attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+            .foregroundColor: NSColor.white
+        ])
+        retry.setAccessibilityLabel("格式纠错重试")
+        previewCard.addSubview(retry)
+        unexecutedPreviewRetryButton = retry
+
         // 「更多」展开卡：历史/启动器、设置、推理档位、速度、语音状态、录制、Dry run、权限等。
         let card = CapsuleBackdropView(style: .card, cornerRadius: 20)
         card.translatesAutoresizingMaskIntoConstraints = true
@@ -1103,6 +1169,78 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         !replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var showsUnexecutedPreview: Bool {
+        roundUnexecutedPreview != nil
+    }
+
+    private static let previewTitleFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
+    private static let previewBodyFont = NSFont.systemFont(ofSize: 12, weight: .regular)
+    private static let previewHorizontalPadding: CGFloat = 14
+    private static let previewTitleHeight: CGFloat = 18
+    private static let previewButtonHeight: CGFloat = 28
+    private static let previewGap: CGFloat = 6
+    private static let previewButtonGap: CGFloat = 8
+    private static let previewMaxBodyHeight: CGFloat = 144
+
+    private func unexecutedPreviewReasonText(_ reason: UnexecutedReplyReason) -> String {
+        switch reason {
+        case .proseWithoutDone: return "无有效命令或 done"
+        case .textAfterDone: return "done 之后的未执行文字"
+        }
+    }
+
+    /// 未执行原文预览卡高度：与 `layoutUnexecutedPreviewContents` 使用同一套留白和折行宽度。
+    private func unexecutedPreviewCardHeight(maxWidth: CGFloat, maxHeight: CGFloat? = nil) -> CGFloat {
+        guard let preview = roundUnexecutedPreview else { return 0 }
+        let innerWidth = max(1, maxWidth - Self.previewHorizontalPadding * 2)
+        let textWidth = max(1, innerWidth - ComposerMetrics.pillCellHorizontalInset)
+        let measuredBody = ComposerMetrics.textHeight(
+            forText: preview.text,
+            width: textWidth,
+            font: Self.previewBodyFont
+        )
+        let bodyHeight = min(
+            max(ComposerMetrics.lineHeight(font: Self.previewBodyFont), ceil(measuredBody)),
+            Self.previewMaxBodyHeight
+        )
+        let chrome = Self.previewHorizontalPadding * 2
+            + Self.previewTitleHeight
+            + Self.previewGap
+            + Self.previewButtonGap
+            + Self.previewButtonHeight
+        let desired = ceil(chrome + bodyHeight)
+        guard let maxHeight else { return desired }
+        return min(desired, max(0, maxHeight))
+    }
+
+    private func layoutUnexecutedPreviewContents(in card: NSView) {
+        guard let title = unexecutedPreviewTitleLabel,
+              let body = unexecutedPreviewBodyLabel,
+              let retry = unexecutedPreviewRetryButton else { return }
+        let width = card.bounds.width
+        let height = card.bounds.height
+        guard width > 0, height > 0 else {
+            title.frame = .zero
+            body.frame = .zero
+            retry.frame = .zero
+            return
+        }
+        let pad = Self.previewHorizontalPadding
+        let innerWidth = max(1, width - pad * 2)
+        let buttonWidth = min(innerWidth, max(96, ceil(retry.intrinsicContentSize.width) + 28))
+        retry.frame = NSRect(x: pad, y: pad, width: buttonWidth, height: Self.previewButtonHeight)
+
+        let titleTop = height - pad
+        let titleHeight = min(Self.previewTitleHeight, max(0, titleTop))
+        let titleFrame = NSRect(x: pad, y: titleTop - titleHeight, width: innerWidth, height: titleHeight)
+        title.frame = titleFrame
+
+        let bodyTop = titleFrame.minY - Self.previewGap
+        let bodyBottom = retry.frame.maxY + Self.previewButtonGap
+        let bodyHeight = min(Self.previewMaxBodyHeight, max(0, bodyTop - bodyBottom))
+        body.frame = NSRect(x: pad, y: bodyTop - bodyHeight, width: innerWidth, height: bodyHeight)
+    }
+
     private var primaryStatusText: String {
         ComposerStatusPresentation.primaryText(
             rawStatus: statusText,
@@ -1181,6 +1319,22 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 }
             }
 
+            if let previewCard = self.unexecutedPreviewCard {
+                let previewVisible = self.showsUnexecutedPreview
+                previewCard.isHidden = !previewVisible
+                if let preview = self.roundUnexecutedPreview, previewVisible {
+                    let reasonText = self.unexecutedPreviewReasonText(preview.reason)
+                    let title = "未执行原文预览 · 仅展示，不会执行 · \(reasonText) · 第 \(preview.step) 步 · \(preview.rawLineCount) 行"
+                    self.unexecutedPreviewTitleLabel?.stringValue = title
+                    self.unexecutedPreviewTitleLabel?.toolTip = title
+                    self.unexecutedPreviewBodyLabel?.stringValue = preview.text
+                    self.unexecutedPreviewBodyLabel?.toolTip = preview.text
+                    let canRetry = !self.running && self.roundUnexecutedPreviewRetryAvailable
+                    self.unexecutedPreviewRetryButton?.isEnabled = canRetry
+                    self.unexecutedPreviewRetryButton?.alphaValue = canRetry ? 1.0 : 0.55
+                }
+            }
+
             self.expandedContainer?.isHidden = !self.isComposerExpanded
             self.updateMoreButtonAppearance()
             self.updateCapsuleFocus()
@@ -1194,7 +1348,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         guard let root = panel?.contentView, let capsuleBackdrop, let flowerView,
               let inputScrollView, let inputTextView, let inputPlaceholder,
               let micButton, let sendButton, let moreButton,
-              let stepPill, let replyBubble else { return }
+              let stepPill, let replyBubble, let previewCard = unexecutedPreviewCard else { return }
 
         let width = root.bounds.width
         let text = composerText
@@ -1258,8 +1412,14 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             let expandedTailHeight = (expandedContainer?.isHidden == false)
                 ? ComposerMetrics.expandedGap + ComposerMetrics.expandedCardHeight
                 : 0
+            let previewTailHeight: CGFloat = {
+                guard !previewCard.isHidden else { return 0 }
+                let previewWidth = ComposerMetrics.replyMaxWidth(forPanelWidth: width)
+                let minimumPreview = unexecutedPreviewCardHeight(maxWidth: previewWidth, maxHeight: 88)
+                return ComposerMetrics.replyGap + minimumPreview
+            }()
             let maxReplyHeight = availableComposerHeight(for: visibleComposerFrame()).map { available in
-                max(ComposerMetrics.replyHeight, available - (y + expandedTailHeight))
+                max(ComposerMetrics.replyHeight, available - (y + expandedTailHeight + previewTailHeight))
             }
             let replySize = replyBubble.fittedSize(maxWidth: replyMaxWidth, maxHeight: maxReplyHeight)
             replyBubble.frame = NSRect(
@@ -1271,6 +1431,28 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             y += replySize.height
         } else {
             replyBubble.frame = .zero
+        }
+
+        if !previewCard.isHidden {
+            y += ComposerMetrics.replyGap
+            let previewWidth = ComposerMetrics.replyMaxWidth(forPanelWidth: width)
+            let expandedTailHeight = (expandedContainer?.isHidden == false)
+                ? ComposerMetrics.expandedGap + ComposerMetrics.expandedCardHeight
+                : 0
+            let maxCardHeight = availableComposerHeight(for: visibleComposerFrame()).map { available in
+                max(64, available - (y + expandedTailHeight))
+            }
+            let cardHeight = unexecutedPreviewCardHeight(maxWidth: previewWidth, maxHeight: maxCardHeight)
+            previewCard.frame = NSRect(
+                x: round((width - previewWidth) / 2),
+                y: y,
+                width: previewWidth,
+                height: cardHeight
+            )
+            layoutUnexecutedPreviewContents(in: previewCard)
+            y += cardHeight
+        } else {
+            previewCard.frame = .zero
         }
 
         if let card = expandedContainer, !card.isHidden {
@@ -1309,9 +1491,14 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             stepText: currentTaskPrompt,
             replyText: replyText
         )
+        let previewWidth = ComposerMetrics.replyMaxWidth(forPanelWidth: base.width)
+        let previewDesired = showsUnexecutedPreview
+            ? ComposerMetrics.replyGap + unexecutedPreviewCardHeight(maxWidth: previewWidth)
+            : 0
+        let desired = NSSize(width: base.width, height: base.height + previewDesired)
         guard let available = availableComposerHeight(for: targetVisible),
-              base.height > available,
-              showsReplyBubble else { return base }
+              desired.height > available,
+              showsReplyBubble || showsUnexecutedPreview else { return desired }
         let withoutReply = ComposerMetrics.panelSize(
             forText: composerText,
             expanded: isComposerExpanded,
@@ -1320,20 +1507,30 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             showsReply: false,
             stepText: currentTaskPrompt
         )
+        let minimumPreview = showsUnexecutedPreview
+            ? ComposerMetrics.replyGap + unexecutedPreviewCardHeight(maxWidth: previewWidth, maxHeight: 88)
+            : 0
         let maxReplyHeight = max(
             ComposerMetrics.replyHeight,
-            available - withoutReply.height - ComposerMetrics.replyGap
+            available - withoutReply.height - minimumPreview - ComposerMetrics.replyGap
         )
-        return ComposerMetrics.panelSize(
+        let fittedBase = ComposerMetrics.panelSize(
             forText: composerText,
             expanded: isComposerExpanded,
             showsFlower: showsStatusStack,
             showsStep: showsStepPill,
-            showsReply: true,
+            showsReply: showsReplyBubble,
             stepText: currentTaskPrompt,
             replyText: replyText,
             maxReplyHeight: maxReplyHeight
         )
+        var fittedHeight = fittedBase.height + previewDesired
+        if fittedHeight > available, showsUnexecutedPreview {
+            let remainingPreview = max(0, available - fittedBase.height - ComposerMetrics.replyGap)
+            let previewHeight = unexecutedPreviewCardHeight(maxWidth: previewWidth, maxHeight: remainingPreview)
+            fittedHeight = fittedBase.height + ComposerMetrics.replyGap + previewHeight
+        }
+        return NSSize(width: fittedBase.width, height: min(available, fittedHeight))
     }
 
     private func preparePanelFrame(_ panel: NSPanel, size: NSSize) {
@@ -1369,6 +1566,94 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     private func updateCapsuleFocus() {
         let focused = panel?.isKeyWindow == true && panel?.firstResponder === inputTextView
         capsuleBackdrop?.focused = focused
+    }
+
+    @objc private func retryUnexecutedPreviewClicked() {
+        performUnexecutedPreviewRetry()
+    }
+
+    /// 端到端验收钩子：走与「格式纠错重试」按钮完全相同的路径。
+    func triggerFormatRetryForE2E() {
+        UIHelpers.runOnMain { [weak self] in
+            self?.performUnexecutedPreviewRetry()
+        }
+    }
+
+    /// 格式纠错只追加 role=user, kind=format_retry 观察并恢复原断点；原文绝不执行，也不当作 done。
+    private func performUnexecutedPreviewRetry() {
+        guard !running, let preview = roundUnexecutedPreview ?? lastUnexecutedPreview else { return }
+        let checkpoint: TaskCheckpoint?
+        if let current = recoveryCheckpoint, current.isRecoverable {
+            checkpoint = current
+        } else {
+            checkpoint = checkpointStore.load()
+        }
+        guard var cp = checkpoint else {
+            workspace.appendAudit(kind: "format-retry", message: "无法格式纠错重试：没有可恢复断点")
+            setStatus("Ready", color: .systemOrange, hint: "未执行原文预览已保留；当前任务没有可恢复断点，无法重试")
+            return
+        }
+        let reasonText = unexecutedPreviewReasonText(preview.reason)
+        let instruction = "上一轮模型输出为未执行原文预览（原因：\(reasonText)，第 \(preview.step) 步，\(preview.rawLineCount) 行）。原文未执行，也没有当作回答。请仅用合法官方命令或 done <简短回答> 重新输出；不要直接输出无标记文字，也不要执行下面这段原文。"
+        let observation = instruction + "\n未执行原文预览：\n" + preview.text
+        var conversation = LocalConversation()
+        conversation.importEntries(cp.conversation)
+        conversation.appendUserObservation(observation, kind: "format_retry")
+        cp.conversation = conversation.entries
+        cp.status = TaskCheckpoint.statusPaused
+        cp.wasPaused = true
+        cp.updatedAt = Date()
+        checkpointStore.save(cp)
+        recoveryCheckpoint = cp
+        lastFormatRetryObservation = observation
+        if let store = localStore {
+            let sessionID = cp.taskID.flatMap { store.historySessionID(forTaskID: $0) }
+                ?? store.historySessionID(forCheckpointID: cp.id)
+                ?? "task:\(cp.id)"
+            try? store.appendHistoryEntry(
+                sessionID: sessionID,
+                role: "user",
+                kind: "format_retry",
+                text: observation,
+                metadata: [
+                    "checkpoint_id": cp.id,
+                    "preview_reason": preview.reason.rawValue,
+                    "step": String(preview.step)
+                ]
+            )
+        }
+        workspace.appendAudit(
+            kind: "format-retry",
+            message: "已追加 format_retry 观察并恢复任务（原文未执行、未当作回答）：第\(preview.step)步，\(preview.rawLineCount)行，原因=\(preview.reason.rawValue)"
+        )
+        roundUnexecutedPreview = nil
+        roundUnexecutedPreviewRetryAvailable = false
+        refreshComposerPresentation()
+        resumeTaskFromCheckpoint(cp)
+    }
+
+    /// 端到端驱动提交固定任务：仍走真实 `startTask` 入口。
+    func runE2ETask(prompt: String, dryRun: Bool = false) {
+        UIHelpers.runOnMain { [weak self] in
+            guard let self, !self.running else { return }
+            self.startTask(prompt: prompt, dryRun: dryRun)
+        }
+    }
+
+    /// 端到端结束时释放可能保持的键鼠（当前由运行中的执行器持有）。
+    func releaseAllHeldInputsForE2E() {
+        UIHelpers.runOnMain { [weak self] in
+            guard let self, let executor = self.activeInputExecutorForE2E, !executor.dryRun else { return }
+            _ = executor.execute(.release(key: nil), index: 0, total: 1)
+        }
+    }
+
+    func heldInputSnapshotForE2E() -> (heldKeys: [String], heldMouseButtons: [String]) {
+        guard let executor = activeInputExecutorForE2E else { return ([], []) }
+        let snapshot = executor.heldModifierSnapshot(includeSystemFlags: false)
+        let keys = snapshot.filter { !$0.hasPrefix("mouse:") }
+        let mouse = snapshot.filter { $0.hasPrefix("mouse:") }.map { String($0.dropFirst("mouse:".count)) }
+        return (keys, mouse)
     }
 
     @objc private func capsuleBackgroundClicked() {
@@ -2945,6 +3230,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         currentTaskPrompt = prompt
         replyText = ""
         replyIsError = false
+        roundUnexecutedPreview = nil
+        roundUnexecutedPreviewRetryAvailable = false
         running = true
         physicalInputAutoPaused = false
         physicalInputGraceUntil = Date().addingTimeInterval(1.5)
@@ -3110,6 +3397,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             var activeOrigin = initialCheckpoint.speechOrigin
             var endReason = "达到最大轮数"
             var finalMessage = ""
+            var finalUnexecutedPreview: UnexecutedReplyPreview?
+            var finalVisibleAnswer: String?
             var stepsDone = max(0, initialCheckpoint.step)
             var pendingFrame: AcquiredFrame?
             var consecutiveUnchangedRounds = 0
@@ -3338,6 +3627,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         notesHandler: WorkspaceNotesActionHandler(workspace: self.workspace, taskID: runRecordID),
                         taskQueueHandler: self
                     )
+                    self.activeInputExecutorForE2E = executor
                     var stopRound = false
                     var roundReason: String?
                     let axBaseline = Date().timeIntervalSince1970
@@ -3572,6 +3862,36 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                                 applyPreviewUpdate(update)
                                 continue
                             }
+                            if case .unexecutedPreview(let preview) = event {
+                                // 未执行原文只展示、记录预览，不执行、不当回答；即使 done 已结束本轮也保留尾随文字预览。
+                                finalUnexecutedPreview = preview
+                                let reasonText = preview.reason == .proseWithoutDone ? "无有效命令或 done" : "done 后的未执行文字"
+                                self.workspace.appendAudit(
+                                    kind: "model",
+                                    message: "第\(preview.step)轮未执行原文预览（\(reasonText)，\(preview.rawLineCount) 行，仅展示，不会执行，也不会当作回答）：\(self.safeHistorySummary(preview.text, maxChars: 240))"
+                                )
+                                self.recordRuntimeHistory(
+                                    sessionID: historySessionID,
+                                    taskID: runRecordID,
+                                    checkpointID: cp.id,
+                                    role: "assistant",
+                                    kind: "unexecuted_preview",
+                                    text: "未执行原文预览（仅展示，不会执行；原因: \(preview.reason.rawValue)，第 \(preview.step) 步，\(preview.rawLineCount) 行）：\n\(preview.text)",
+                                    metadata: [
+                                        "reason": preview.reason.rawValue,
+                                        "step": String(preview.step),
+                                        "raw_line_count": String(preview.rawLineCount)
+                                    ]
+                                )
+                                if streamAbortReason == nil {
+                                    recordStreamAbort(
+                                        "unexecutedPreview",
+                                        stopReason: "等待格式纠错",
+                                        status: TaskCheckpoint.statusPaused
+                                    )
+                                }
+                                continue
+                            }
                             if stopRound || streamAbortReason != nil { break }
                             switch event {
                             case .action(let action, _, let rawLine):
@@ -3593,6 +3913,9 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                                 history.append(line)
                                 self.workspace.appendAudit(kind: "safety", message: line)
                             case .reply(let answer, let rawLine):
+                                if !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    finalVisibleAnswer = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+                                }
                                 let action = Action.done(message: answer.isEmpty ? nil : answer)
                                 _ = executeStreamedAction(action, rawLine: rawLine)
                             case .modelOnly(let command, let rawLine, let reason):
@@ -3626,6 +3949,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                                 }
                             case .update:
                                 break
+                            case .unexecutedPreview:
+                                break
                             }
                         }
                     }
@@ -3650,7 +3975,11 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                                 streamAbortReason = "truncated"
                             }
                             tail = officialAdapter.finish(truncated: true)
-                        } else if streamAbortReason == nil {
+                        } else if streamAbortReason == nil
+                                    || streamAbortReason == "done"
+                                    || streamAbortReason == "deferredDone"
+                                    || streamAbortReason == "waitForUser" {
+                            // 显式 done 之后的尾随文字仍由 finish() 产出一次未执行预览，不能走 cancel 丢掉。
                             tail = officialAdapter.finish(truncated: false)
                         } else {
                             tail = officialAdapter.cancel()
@@ -3896,7 +4225,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         endReason = roundReason ?? "对话已结束"
                         switch endReason {
                         case "模型完成": taskStatus = "completed"
-                        case "等待用户处理", "模型未按 done 协议回复", "模型流式响应超时，已暂停":
+                        case "等待用户处理", "模型未按 done 协议回复", "模型流式响应超时，已暂停", "等待格式纠错":
                             taskStatus = TaskCheckpoint.statusPaused
                         case "安全阻断": taskStatus = "blocked"
                         case "动作失败", "模型输出解析失败": taskStatus = "failed"
@@ -4087,6 +4416,15 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 self.runTask = nil
                 self.currentTaskID = nil
                 self.recoveryCheckpoint = finalCheckpoint
+                self.roundUnexecutedPreview = finalUnexecutedPreview
+                self.roundUnexecutedPreviewRetryAvailable = finalUnexecutedPreview != nil && finalCheckpoint != nil
+                if let finalUnexecutedPreview {
+                    self.lastUnexecutedPreview = finalUnexecutedPreview
+                }
+                self.lastVisibleAnswer = finalVisibleAnswer
+                self.lastTaskStatus = taskStatus
+                self.lastTaskEndReason = elapsedText
+                self.lastTaskFinalMessage = finalMessage
                 self.pauseController.reset()
                 self.stopController.reset()
                 let activationID = self.takePendingActivation()
@@ -4112,6 +4450,13 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     ? "主任务已保存断点 · \(finalMessage.isEmpty ? prompt : finalMessage) · 处理后发送「继续」或点恢复，屏幕变化也会自动继续"
                     : "\(elapsedText) · \(finalMessage.isEmpty ? prompt : finalMessage)"
                 if recoverable && !waitingForUser { hint += " · 可在历史记录中恢复" }
+                if let preview = finalUnexecutedPreview {
+                    if taskStatus == TaskCheckpoint.statusCompleted {
+                        hint = "\(elapsedText) · 另有未执行原文预览（仅展示，不会执行）"
+                    } else {
+                        hint = "未执行原文预览 · 仅展示，不会执行 · 可点击「格式纠错重试」或继续"
+                    }
+                }
                 // 收尾竞态：任务刚结束、主线程还没清理时到达的语音/文字补充，不能丢。
                 let lateItems = self.steeringQueue.takeAll()
                 var nextFollowPrompt = finalFollowUpPrompt

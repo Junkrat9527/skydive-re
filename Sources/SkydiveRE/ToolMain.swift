@@ -882,6 +882,40 @@ struct SkydiveREMain {
         print(AXContextRenderer.section(for: payload))
     }
 
+    static func printModelReplyDiagnostics(_ reply: ModelReply) {
+        if let visibleAnswer = reply.visibleAnswer {
+            print("可见回答:")
+            print(visibleAnswer.isEmpty ? "（空）" : visibleAnswer)
+        }
+        if let preview = reply.unexecutedPreview {
+            print("未执行原文预览（仅展示，不会执行，也不会当作回答；原因: \(preview.reason.rawValue)，第 \(preview.step) 步，\(preview.rawLineCount) 行）:")
+            print(preview.text.isEmpty ? "（空）" : preview.text)
+        }
+        if !reply.parseErrors.isEmpty {
+            print("解析错误:")
+            for error in reply.parseErrors {
+                print("  - \(error)")
+            }
+        }
+    }
+
+    static func cliActionPlan(for reply: ModelReply) throws -> [Action] {
+        var actions = reply.actions
+        if let visibleAnswer = reply.visibleAnswer {
+            actions.append(.done(message: visibleAnswer))
+        }
+        guard !actions.isEmpty else {
+            if let preview = reply.unexecutedPreview {
+                throw ModelError.actionParse(.invalidAction("模型输出为未执行原文预览：\(preview.reason.rawValue)"))
+            }
+            if let firstError = reply.parseErrors.first {
+                throw ModelError.actionParse(.invalidAction("模型输出无法解析：\(firstError)"))
+            }
+            throw ModelError.actionParse(.invalidAction("模型输出未包含可执行命令或显式 done"))
+        }
+        return actions
+    }
+
     static func commandAsk(_ args: CLIArgs) async throws {
         let task = args.positionals.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !task.isEmpty else {
@@ -954,6 +988,7 @@ struct SkydiveREMain {
         print("模型返回 HTTP \(reply.httpStatus)，耗时 \(String(format: "%.2f", reply.elapsed))s")
         print("模型原始输出:")
         print(reply.content)
+        printModelReplyDiagnostics(reply)
         print("解析到的动作:")
         for (index, action) in reply.actions.enumerated() {
             print("  [\(index + 1)/\(reply.actions.count)] \(action.summary)")
@@ -1154,7 +1189,9 @@ struct SkydiveREMain {
                 fputs("模型请求失败: \(error.localizedDescription)\n", stderr)
                 throw error
             }
-            print("模型: HTTP \(reply.httpStatus)，\(String(format: "%.2f", reply.elapsed))s，返回 \(reply.actions.count) 个动作")
+            printModelReplyDiagnostics(reply)
+            let actions = try cliActionPlan(for: reply)
+            print("模型: HTTP \(reply.httpStatus)，\(String(format: "%.2f", reply.elapsed))s，返回 \(actions.count) 个动作")
 
             let mapper = CoordinateMapper(
                 imageWidth: Double(frame.width),
@@ -1193,7 +1230,7 @@ struct SkydiveREMain {
             var stopRound = false
             var roundEndReason: String?
             var roundExecutedActions: [Action] = []
-            for (index, action) in reply.actions.enumerated() {
+            for (index, action) in actions.enumerated() {
                 if stop.shouldStop {
                     print("已停止（连续两次 Esc 或停止请求）")
                     stopRound = true
@@ -1212,8 +1249,8 @@ struct SkydiveREMain {
                     workspace.appendAudit(kind: "execution", message: line)
                     break
                 }
-                let record = executor.execute(action, index: index, total: reply.actions.count)
-                printRecord(record, index: index, total: reply.actions.count)
+                let record = executor.execute(action, index: index, total: actions.count)
+                printRecord(record, index: index, total: actions.count)
                 history.append("第\(step)轮 \(action.summary) -> \(outcomeText(record.outcome))")
                 if step > 1 { checkpoint.step = max(checkpoint.step, step - 1) }
                 checkpoint.nextStep = checkpoint.step + 1
@@ -1757,7 +1794,9 @@ struct SkydiveREMain {
                 accessibilityContext: axContext.payload,
                 frameContext: resumeFrameContext
             )
-            print("模型: HTTP \(reply.httpStatus)，\(String(format: "%.2f", reply.elapsed))s，返回 \(reply.actions.count) 个动作")
+            printModelReplyDiagnostics(reply)
+            let actions = try cliActionPlan(for: reply)
+            print("模型: HTTP \(reply.httpStatus)，\(String(format: "%.2f", reply.elapsed))s，返回 \(actions.count) 个动作")
 
             let mapper = CoordinateMapper(
                 imageWidth: Double(frame.width),
@@ -1796,7 +1835,7 @@ struct SkydiveREMain {
             var stopRound = false
             var roundEndReason: String?
             var roundExecutedActions: [Action] = []
-            for (index, action) in reply.actions.enumerated() {
+            for (index, action) in actions.enumerated() {
                 if stop.shouldStop {
                     stopRound = true
                     roundEndReason = "用户停止"
@@ -1814,8 +1853,8 @@ struct SkydiveREMain {
                     workspace.appendAudit(kind: "execution", message: line)
                     break
                 }
-                let record = executor.execute(action, index: index, total: reply.actions.count)
-                printRecord(record, index: index, total: reply.actions.count)
+                let record = executor.execute(action, index: index, total: actions.count)
+                printRecord(record, index: index, total: actions.count)
                 history.append("第\(step)轮 \(action.summary) -> \(outcomeText(record.outcome))")
                 if step > 1 { cp.step = max(cp.step, step - 1) }
                 cp.nextStep = cp.step + 1

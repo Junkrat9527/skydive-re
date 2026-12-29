@@ -2,6 +2,11 @@ import Foundation
 import CoreFoundation
 import CoreGraphics
 
+public enum MoveAxis: Equatable, Sendable {
+    case absolute(Double)
+    case relative(Double)
+}
+
 public enum Action: Equatable, Sendable {
     case click(x: Double, y: Double)
     case doubleClick(x: Double, y: Double)
@@ -12,6 +17,7 @@ public enum Action: Equatable, Sendable {
     case dragFromCursor(toX: Double?, toY: Double?, dx: Double?, dy: Double?, button: String)
     case move(x: Double, y: Double)
     case moveRelative(dx: Double, dy: Double)
+    case moveAxes(x: MoveAxis?, y: MoveAxis?)
     case drag(fromX: Double, fromY: Double, toX: Double, toY: Double)
     case dragWithButton(fromX: Double, fromY: Double, toX: Double, toY: Double, button: String)
     case dragPath(points: [CGPoint], durationMs: Int)
@@ -83,6 +89,7 @@ public enum Action: Equatable, Sendable {
         case .dragFromCursor: return "drag_from_cursor"
         case .move: return "move"
         case .moveRelative: return "move_relative"
+        case .moveAxes: return "move"
         case .drag: return "drag"
         case .dragWithButton: return "drag"
         case .dragPath: return "drag_path"
@@ -167,6 +174,15 @@ public enum Action: Equatable, Sendable {
             return "move(x: \(fmt(x)), y: \(fmt(y)))"
         case .moveRelative(let dx, let dy):
             return "move_relative(dx: \(fmt(dx)), dy: \(fmt(dy)))"
+        case .moveAxes(let x, let y):
+            func axis(_ value: MoveAxis?) -> String {
+                switch value {
+                case .absolute(let number): return "absolute(\(fmt(number)))"
+                case .relative(let number): return "relative(\(fmt(number)))"
+                case nil: return "current"
+                }
+            }
+            return "move(x: \(axis(x)), y: \(axis(y)))"
         case .drag(let fromX, let fromY, let toX, let toY):
             return "drag(from: (\(fmt(fromX)), \(fmt(fromY))), to: (\(fmt(toX)), \(fmt(toY))))"
         case .dragWithButton(let fromX, let fromY, let toX, let toY, let button):
@@ -321,6 +337,25 @@ public enum Action: Equatable, Sendable {
             return ["action": "move", "x": x, "y": y]
         case .moveRelative(let dx, let dy):
             return ["action": "move", "dx": dx, "dy": dy, "relative": true]
+        case .moveAxes(let x, let y):
+            var obj: [String: Any] = ["action": "move"]
+            if let x {
+                switch x {
+                case .absolute(let value):
+                    obj["x"] = ["absolute": value]
+                case .relative(let value):
+                    obj["x"] = ["relative": value]
+                }
+            }
+            if let y {
+                switch y {
+                case .absolute(let value):
+                    obj["y"] = ["absolute": value]
+                case .relative(let value):
+                    obj["y"] = ["relative": value]
+                }
+            }
+            return obj
         case .drag(let fromX, let fromY, let toX, let toY):
             return ["action": "drag", "from_x": fromX, "from_y": fromY, "to_x": toX, "to_y": toY]
         case .dragWithButton(let fromX, let fromY, let toX, let toY, let button):
@@ -1386,6 +1421,22 @@ public struct CoordinateMapper: Equatable, Sendable {
         case .move(let x, let y):
             let p = map(x: x, y: y)
             return .move(x: p.x, y: p.y)
+        case .moveAxes(let x, let y):
+            let mappedX: MoveAxis?
+            switch x {
+            case .absolute(let value)?:
+                mappedX = .absolute(Double(map(x: value, y: 0).x))
+            case .relative, nil:
+                mappedX = x
+            }
+            let mappedY: MoveAxis?
+            switch y {
+            case .absolute(let value)?:
+                mappedY = .absolute(Double(map(x: 0, y: value).y))
+            case .relative, nil:
+                mappedY = y
+            }
+            return .moveAxes(x: mappedX, y: mappedY)
         case .drag(let fromX, let fromY, let toX, let toY):
             let a = map(x: fromX, y: fromY)
             let b = map(x: toX, y: toY)

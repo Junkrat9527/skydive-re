@@ -90,6 +90,7 @@ enum SelfTest {
         testCommandFormatCompatibilityMatrix()
         await testAuditRemainingFixes()
         testAuditFixRegressions()
+        await testV051Slice1ParseAndStreamBoundaries()
         testSettingsLayoutAndModelEntry()
         testClientParityCommandsCanvasesRendering()
         testOfficialParityCanvasWindowsAndRendering()
@@ -272,7 +273,11 @@ enum SelfTest {
             expectAction(line, expected, "move/drag/scroll 兼容")
         }
         for line in ["move", "drag", "scroll", "scroll 0,0", "scroll dx=0 dy=0"] {
-            expectError(line, ["示例"], "移动/滚动缺参或零位移")
+            if line == "move" {
+                expectError(line, ["move 需要", "absolute", "relative"], "移动缺参")
+            } else {
+                expectError(line, ["示例"], "滚动/拖拽缺参或零位移")
+            }
         }
 
         // 4. type / text。
@@ -446,7 +451,13 @@ enum SelfTest {
         let cancelEvents = adapterEvents("cancelConfirmation\n")
         check(cancelEvents.contains { if case .cancelConfirmation = $0 { return true }; return false }, "适配器：cancelConfirmation 事件")
         let confirmMissingEvents = adapterEvents("confirm\n")
-        check(confirmMissingEvents.contains { if case .modelOnly = $0 { return true }; return false }, "适配器：confirm 缺坐标转 modelOnly")
+        check(confirmMissingEvents.contains { event in
+            if case .parseError(let message) = event {
+                return message.contains("confirm 需要 at 坐标") && message.contains("confirm at=100,200")
+            }
+            return false
+        }, "适配器：confirm 缺坐标报可展示参数错误")
+        check(!confirmMissingEvents.contains { if case .modelOnly = $0 { return true }; return false }, "适配器：confirm 缺坐标不再走 modelOnly")
 
         // 10. 三套提示词均含合法示例且无游戏/方向键特定化。
         let promptMatrix: [(String, String)] = [
@@ -2198,7 +2209,8 @@ enum SelfTest {
             onEvent: { retryEvents.append($0) }
         )
         checkEqual(SelfTestModelURLProtocol.requestCount, 2, "HTTP 500 后重试一次")
-        checkEqual(reply?.actions, [.done(message: "ok")], "重试成功后解析动作")
+        checkEqual(reply?.actions, [], "重试成功后旧 JSON done 不再产出动作")
+        checkEqual(reply?.visibleAnswer, "ok", "重试成功后旧 JSON done 进入可见回答")
         check(retryEvents.contains(.attemptStarted(attempt: 1, maxAttempts: 2)), "重试事件记录第 1 次尝试")
         check(retryEvents.contains(.attemptStarted(attempt: 2, maxAttempts: 2)), "重试事件记录第 2 次尝试")
         check(retryEvents.contains(.retrying(attempt: 1, maxAttempts: 2, reason: "HTTP 500", delayMs: 500)), "重试事件包含 HTTP 状态与退避时长")
@@ -2235,7 +2247,7 @@ enum SelfTest {
         check(backoffElapsed < 1.0, "重试退避期间取消不等待退避完成（实际 \(String(format: "%.2f", backoffElapsed))s）")
         checkEqual(SelfTestModelURLProtocol.requestCount, 1, "退避期间取消不再发起第 2 次请求")
 
-        // 4. 非流式入口（CLI ask/run/resume）兼容优先行命令输出；非法行命令不返回部分动作。
+        // 4. 非流式入口（CLI ask/run/resume）走统一官方解析；合法行转动作，done 行进可见回答。
         SelfTestModelURLProtocol.configure { _, _ in
             SelfTestModelURLProtocol.Response(
                 status: 200,
@@ -2251,7 +2263,8 @@ enum SelfTest {
             imageWidth: 10,
             imageHeight: 10
         )
-        checkEqual(lineReply?.actions, [.click(x: 12, y: 34), .done(message: "完成")], "非流式 send 回退解析行命令")
+        checkEqual(lineReply?.actions, [.click(x: 12, y: 34)], "非流式 send 解析行命令动作")
+        checkEqual(lineReply?.visibleAnswer, "完成", "非流式 send 解析 done 可见回答")
 
         SelfTestModelURLProtocol.configure { _, _ in
             SelfTestModelURLProtocol.Response(
@@ -2261,23 +2274,18 @@ enum SelfTest {
                 hang: false
             )
         }
-        do {
-            _ = try await lineClient.send(
-                task: "测试非法行命令",
-                imageJPEG: fakeJPEG,
-                imageWidth: 10,
-                imageHeight: 10
-            )
-            check(false, "非流式非法行命令应失败")
-        } catch let error as ModelError {
-            if case .actionParse = error {
-                check(true, "非流式非法行命令报 actionParse，不返回部分动作")
-            } else {
-                check(false, "非流式非法行命令错误类型异常：\(error.localizedDescription)")
-            }
-        } catch {
-            check(false, "非流式非法行命令抛非 ModelError：\(error.localizedDescription)")
-        }
+        let badLineReply = try? await lineClient.send(
+            task: "测试非法行命令",
+            imageJPEG: fakeJPEG,
+            imageWidth: 10,
+            imageHeight: 10
+        )
+        checkEqual(badLineReply?.actions, [.click(x: 1, y: 2)], "非流式非法行命令保留此前完整解析的动作")
+        check(
+            badLineReply?.parseErrors.contains { $0.contains("unknown_cmd") } == true,
+            "非流式非法行命令记录 parseError"
+        )
+        checkEqual(badLineReply?.visibleAnswer, nil, "非流式非法行命令不产出可见回答")
     }
 
     private static func testImageEncode() {
@@ -9438,7 +9446,8 @@ enum SelfTest {
         checkEqual(crlf.feed(Data("data: ok\r\n\r\n".utf8)), [.data("ok")], "SSE 兼容 CRLF")
         var partial = SSEParser()
         checkEqual(partial.feed(Data("data: incomplete".utf8)), [], "SSE 未以空行结束不派发")
-        checkEqual(partial.finish(), [], "SSE finish 不派发半截事件")
+        checkEqual(partial.finish(), [.data("incomplete")], "SSE finish 派发末尾缺空行的完整事件")
+        checkEqual(partial.finish(), [], "SSE finish 再次调用不重复派发")
 
         var utf8Parser = SSEParser()
         let chineseData = Data("data: 你好\n\n".utf8)
@@ -11459,9 +11468,10 @@ enum SelfTest {
                 "不要 emoji",
                 "不要 Markdown",
                 "内部推理",
-                "无标记文字会被忽略",
-                "不会显示给用户也不会执行",
-                "不要靠裸文字回答",
+                "未标记文字不会执行",
+                "进入未执行原文预览",
+                "用户可一键格式纠错",
+                "程序只把 done 后的文本当作回答",
                 "click 10,20",
                 "type 你好",
                 "done 已输入内容",
@@ -12156,7 +12166,16 @@ enum SelfTest {
         checkEqual(doneAdapter.emittedCommandCount, 1, "done 后不增加命令执行计数")
         var proseAdapter = OfficialStreamingAdapter(monotonicNow: { 1000.0 })
         let proseEvents = proseAdapter.consume("这是普通说明，不是命令。\n") + proseAdapter.finish()
-        check(proseEvents.contains { if case .parseError = $0 { return true } else { return false } }, "仅未标记文字 finish 报解析错误")
+        let prosePreviews = proseEvents.compactMap { event -> UnexecutedReplyPreview? in
+            if case .unexecutedPreview(let preview) = event { return preview }
+            return nil
+        }
+        checkEqual(prosePreviews.count, 1, "仅未标记文字 finish 产出一次未执行原文预览")
+        checkEqual(prosePreviews.first?.reason, .proseWithoutDone, "未执行原文预览原因为 proseWithoutDone")
+        checkEqual(prosePreviews.first?.text, "这是普通说明，不是命令。", "未执行原文预览保留原文")
+        checkEqual(prosePreviews.first?.rawLineCount, 1, "未执行原文预览记录原文行数")
+        check(!proseEvents.contains { if case .parseError = $0 { return true } else { return false } }, "纯文字不再报 parseError")
+        check(!proseEvents.contains { if case .reply = $0 { return true } else { return false } }, "纯文字不当作 done 回答")
         checkEqual(proseAdapter.ignoredUnmarkedLineCount, 1, "未标记文字审计计数")
         var badAdapter = OfficialStreamingAdapter(monotonicNow: { 1000.0 })
         let badEvents = badAdapter.consume("fly to moon\n") + badAdapter.finish()
@@ -12492,7 +12511,7 @@ enum SelfTest {
             let system = systemMessages.first?["content"] as? String ?? ""
             for token in [
                 "move dx=10 dy=-5", "drag dx=10 dy=-5",
-                "confirm x,y ms=N", "cancelConfirmation",
+                "confirm at=x,y [ms=N]", "cancelConfirmation",
                 "stop / hangup", "不视为任务完成", "不要用 stop 表示"
             ] {
                 check(system.contains(token), "P1-1 提示词统一官方语法：\(token)")
@@ -12908,7 +12927,8 @@ enum SelfTest {
                 customInstructions: "回答不超过10字",
                 frameContext: liveContext
             )
-            checkEqual(sendReply.actions, [.done(message: "收到")], "send() 带帧上下文正常返回")
+            checkEqual(sendReply.actions, [], "send() 带帧上下文不再把 done 当动作")
+            checkEqual(sendReply.visibleAnswer, "收到", "send() 带帧上下文解析可见回答")
             checkInjectedContext(capturedSendBody, label: "send()")
         } catch {
             check(false, "send() 帧上下文注入失败: \(error)")
@@ -13172,6 +13192,728 @@ enum SelfTest {
         check(compactedUnique.count <= ConversationRoundSummary.maxOutcomeSummaryChars + 60, "大量不同结果也限制长度（实际 \(compactedUnique.count)）")
         check(compactedUnique.contains("共 80 条动作结果"), "大量不同结果省略时保留总条数")
         checkEqual(ConversationRoundSummary.compactOutcomeSummary("已执行：单条结果"), "已执行：单条结果", "单条结果摘要原样保留")
+    }
+
+    // MARK: - v0.5.1 s1 解析与流边界回归（CONTRACT A1/A2/A3/B6）
+
+    private static func testV051Slice1ParseAndStreamBoundaries() async {
+        // 1. SSEParser：尾事件缺空行 / EOF 无换行 / event: error 大小写不敏感 / 注释与 id/retry 不破坏事件。
+        var tailParser = SSEParser()
+        checkEqual(tailParser.feed(Data("data: {\"a\":1}\n".utf8)), [], "s1 SSE 缺空行 data 不提前派发")
+        checkEqual(tailParser.finish(), [.data("{\"a\":1}")], "s1 SSE finish 派发末尾缺空行事件恰好一次")
+        checkEqual(tailParser.finish(), [], "s1 SSE 第二次 finish 不重复派发")
+
+        var noNewlineParser = SSEParser()
+        checkEqual(noNewlineParser.feed(Data("data: 末尾没有换行".utf8)), [], "s1 SSE 末行缺换行先缓存")
+        checkEqual(noNewlineParser.finish(), [.data("末尾没有换行")], "s1 SSE finish 先处理末行无换行再派发")
+        checkEqual(noNewlineParser.finish(), [], "s1 SSE 末行无换行只派发一次")
+
+        var tailDoneParser = SSEParser()
+        checkEqual(tailDoneParser.feed(Data("data: [DONE]".utf8)), [], "s1 SSE 尾 [DONE] 不提前派发")
+        checkEqual(tailDoneParser.finish(), [.done], "s1 SSE 尾 [DONE] 识别为 done")
+        checkEqual(tailDoneParser.finish(), [], "s1 SSE 尾 done 不重复")
+
+        var tailErrorParser = SSEParser()
+        checkEqual(tailErrorParser.feed(Data("event: Error\ndata: boom".utf8)), [], "s1 SSE 尾 error 不提前派发")
+        checkEqual(tailErrorParser.finish(), [.error("boom")], "s1 SSE 尾 error 派发")
+
+        var upperErrorParser = SSEParser()
+        checkEqual(
+            upperErrorParser.feed(Data("EVENT: ERROR\ndata: first\ndata: second\n\n".utf8)),
+            [.error("first\nsecond")],
+            "s1 SSE event: error 大小写不敏感且多行拼接"
+        )
+
+        var mixedParser = SSEParser()
+        let mixedEvents = mixedParser.feed(Data(": ping\nid: 7\nretry: 10\ndata: part1\n: note\ndata: part2\n\nevent: error\ndata: bad\n\ndata: after\n\n".utf8))
+        checkEqual(mixedEvents, [.data("part1\npart2"), .error("bad"), .data("after")], "s1 SSE 注释/id/retry 不破坏事件且 error 后可继续")
+        checkEqual(mixedParser.ignoredLines, 2, "s1 SSE 忽略注释行计数")
+
+        var utf8Parser = SSEParser()
+        let utf8Data = Data("data: 中文\n\n".utf8)
+        let utf8Cut = utf8Data.firstIndex(of: 0xE4)! + 1
+        checkEqual(utf8Parser.feed(utf8Data.prefix(utf8Cut)), [], "s1 SSE UTF-8 半截字符不提前派发")
+        checkEqual(utf8Parser.feed(utf8Data.suffix(from: utf8Cut)), [.data("中文")], "s1 SSE UTF-8 跨分片正确解码")
+
+        // 2. streamErrorSummary / processSSEPayload：错误摘要与 data JSON 错误语义。
+        checkEqual(
+            ModelClient.streamErrorSummary(#"{"error":{"message":"line1\nline2","code":"E_IGNORED"}}"#),
+            "line1 line2",
+            "s1 流错误摘要优先 error.message 并压平换行"
+        )
+        checkEqual(ModelClient.streamErrorSummary("plain\nerror\tmessage"), "plain error message", "s1 流错误摘要压平纯文本")
+        let longErrorPayload = String(repeating: "x", count: 400)
+        let longErrorSummary = ModelClient.streamErrorSummary(longErrorPayload)
+        checkEqual(longErrorSummary.count, 300, "s1 流错误摘要最多 300 字")
+        check(longErrorSummary.hasSuffix("…"), "s1 超长流错误摘要以省略号结尾")
+        checkEqual(ModelClient.streamErrorSummary(#"{"error":"short"}"#), "short", "s1 字符串 error 摘要")
+        checkEqual(ModelClient.streamErrorSummary(#"{"code":"E401","message":"unauthorized"}"#), "unauthorized", "s1 无 error 时优先 message")
+        checkEqual(ModelClient.streamErrorSummary(#"{"code":"E401"}"#), "E401", "s1 无 message 时取 code")
+
+        let s1Config = AppConfig(apiBase: AppConfig.defaultBase, model: "test-model", apiKey: "secret-key", timeoutSeconds: 10, maxRetries: 0)
+        let payloadClient = ModelClient(config: s1Config)
+        func runSSEPayload(_ payload: String) -> (content: String, reasoning: Int, finish: String?, error: ModelError?) {
+            var content = ""
+            var reasoningChars = 0
+            var finishReason: String?
+            var captured: ModelError?
+            do {
+                try payloadClient.processSSEPayload(
+                    payload,
+                    content: &content,
+                    reasoningChars: &reasoningChars,
+                    finishReason: &finishReason,
+                    onReasoningDelta: nil,
+                    onContentDelta: nil
+                )
+            } catch let error as ModelError {
+                captured = error
+            } catch {
+                captured = .invalidResponse("\(error)")
+            }
+            return (content, reasoningChars, finishReason, captured)
+        }
+        let invalidPayload = runSSEPayload("not-json")
+        if case .invalidResponse(let detail)? = invalidPayload.error {
+            check(detail.contains("不是有效 JSON"), "s1 processSSEPayload 无效 JSON 抛 invalidResponse")
+        } else {
+            check(false, "s1 processSSEPayload 无效 JSON 应抛 invalidResponse")
+        }
+        let topLevelErrorWithChoices = runSSEPayload(#"{"error":{"message":"boom"},"choices":[{"delta":{"content":"x"}}]}"#)
+        if case .invalidResponse(let detail)? = topLevelErrorWithChoices.error {
+            check(detail == "模型流式错误: boom", "s1 顶层 error 有无 choices 均按 error.message 抛错")
+        } else {
+            check(false, "s1 带 choices 的顶层 error 应抛错")
+        }
+        checkEqual(topLevelErrorWithChoices.content, "", "s1 顶层 error 不增量提取 content")
+        let topLevelErrorNoChoices = runSSEPayload(#"{"error":"bad"}"#)
+        if case .invalidResponse(let detail)? = topLevelErrorNoChoices.error {
+            check(detail == "模型流式错误: bad", "s1 无 choices 顶层 error 抛错")
+        } else {
+            check(false, "s1 无 choices 顶层 error 应抛错")
+        }
+        let errorLikeNoChoices = runSSEPayload(#"{"code":"E401","message":"unauthorized","type":"error"}"#)
+        if case .invalidResponse(let detail)? = errorLikeNoChoices.error {
+            check(detail == "模型流式错误: unauthorized", "s1 无 choices 错误类 code+message 抛错")
+        } else {
+            check(false, "s1 无 choices 错误类 code+message 应抛错")
+        }
+        let keepAliveEmptyChoices = runSSEPayload(#"{"choices":[]}"#)
+        check(keepAliveEmptyChoices.error == nil, "s1 无 choices keep-alive 忽略")
+        let keepAliveMeta = runSSEPayload(#"{"id":"1","object":"chat.completion.chunk"}"#)
+        check(keepAliveMeta.error == nil, "s1 无 choices 元数据 keep-alive 忽略")
+        let normalDelta = runSSEPayload(#"{"choices":[{"delta":{"reasoning_content":"think","content":"你好"},"finish_reason":"stop"}]}"#)
+        check(normalDelta.error == nil, "s1 正常 delta 不报错")
+        checkEqual(normalDelta.content, "你好", "s1 正常 delta 提取 content")
+        checkEqual(normalDelta.reasoning, 5, "s1 正常 delta 统计 reasoning 字符")
+        checkEqual(normalDelta.finish, "stop", "s1 正常 delta 记录 finish_reason")
+        let emptyDelta = runSSEPayload(#"{"choices":[{"delta":{"content":""}}]}"#)
+        check(emptyDelta.error == nil && emptyDelta.content.isEmpty, "s1 空 content delta 忽略")
+
+        // 3. ModelClient.stream：feed 与 finish 同一分支消费，event: error 直接抛错。
+        let sampleImage = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        func makeChunkStreamClient(_ chunks: [String]) -> ModelClient {
+            let transport: ModelStreamTransport = { request in
+                let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/event-stream"])!
+                let stream = AsyncThrowingStream<Data, Error> { continuation in
+                    for chunk in chunks {
+                        continuation.yield(Data(chunk.utf8))
+                    }
+                    continuation.finish()
+                }
+                return (http, stream)
+            }
+            return ModelClient(config: s1Config, streamTransport: transport)
+        }
+        let tailStreamClient = makeChunkStreamClient([
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done 尾\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"事件\"},\"finish_reason\":\"stop\"}]}"
+        ])
+        do {
+            let reply = try await tailStreamClient.stream(task: "s1 尾事件", imageJPEG: sampleImage, imageWidth: 100, imageHeight: 80)
+            checkEqual(reply.content, "done 尾事件", "s1 ModelClient.stream 消费 finish 尾事件")
+            checkEqual(reply.finishReason, "stop", "s1 ModelClient.stream 尾事件读取 finish_reason")
+        } catch {
+            check(false, "s1 ModelClient.stream 尾事件请求失败: \(error)")
+        }
+        let errorStreamClient = makeChunkStreamClient([
+            "event: error\ndata: {\"error\":{\"message\":\"s1_fake_error_401\",\"code\":\"IGNORED\"}}\n\n"
+        ])
+        do {
+            _ = try await errorStreamClient.stream(task: "s1 error", imageJPEG: sampleImage, imageWidth: 100, imageHeight: 80)
+            check(false, "s1 ModelClient.stream event: error 应抛错")
+        } catch let error as ModelError {
+            if case .invalidResponse(let detail) = error {
+                check(detail == "模型流式错误: s1_fake_error_401", "s1 ModelClient.stream event: error 抛 invalidResponse 且 error.message 优先")
+            } else {
+                check(false, "s1 ModelClient.stream event: error 错误类型异常: \(error.localizedDescription)")
+            }
+        } catch {
+            check(false, "s1 ModelClient.stream event: error 非 ModelError: \(error)")
+        }
+        let tailErrorStreamClient = makeChunkStreamClient([
+            "event: error\ndata: \(String(repeating: "e", count: 400))"
+        ])
+        do {
+            _ = try await tailErrorStreamClient.stream(task: "s1 尾 error", imageJPEG: sampleImage, imageWidth: 100, imageHeight: 80)
+            check(false, "s1 ModelClient.stream 尾 error 应抛错")
+        } catch let error as ModelError {
+            if case .invalidResponse(let detail) = error {
+                let prefix = "模型流式错误: "
+                check(detail.hasPrefix(prefix), "s1 ModelClient.stream 尾 error 前缀")
+                let summary = String(detail.dropFirst(prefix.count))
+                checkEqual(summary.count, 300, "s1 ModelClient.stream 尾 error 摘要最多 300 字")
+                check(summary.hasSuffix("…"), "s1 ModelClient.stream 超长尾 error 摘要截断")
+            } else {
+                check(false, "s1 ModelClient.stream 尾 error 错误类型异常: \(error.localizedDescription)")
+            }
+        } catch {
+            check(false, "s1 ModelClient.stream 尾 error 非 ModelError: \(error)")
+        }
+
+        // 4. OfficialReplyParser 与未执行原文预览。
+        let mixedReply = OfficialReplyParser.parse("click 10,20\ndone 完成\n", step: 2)
+        checkEqual(mixedReply.actions, [.click(x: 10, y: 20)], "s1 OfficialReplyParser 汇总动作")
+        checkEqual(mixedReply.visibleAnswer, "完成", "s1 OfficialReplyParser 汇总可见回答")
+        checkEqual(mixedReply.unexecutedPreview, nil, "s1 有动作有 done 不产出未执行预览")
+        checkEqual(mixedReply.parseErrors, [], "s1 合法输出无 parseErrors")
+
+        let proseReply = OfficialReplyParser.parse("这是第一行说明\n这是第二行说明", step: 3)
+        checkEqual(proseReply.actions, [], "s1 无 done 纯文字不产出动作")
+        checkEqual(proseReply.visibleAnswer, nil, "s1 无 done 纯文字不当回答")
+        checkEqual(proseReply.parseErrors, [], "s1 无 done 纯文字不报 parseError")
+        checkEqual(proseReply.unexecutedPreview?.reason, .proseWithoutDone, "s1 纯文字预览原因 proseWithoutDone")
+        checkEqual(proseReply.unexecutedPreview?.text, "这是第一行说明\n这是第二行说明", "s1 纯文字预览保留全文")
+        checkEqual(proseReply.unexecutedPreview?.rawLineCount, 2, "s1 纯文字预览行数")
+        checkEqual(proseReply.unexecutedPreview?.step, 3, "s1 纯文字预览 step")
+
+        let afterDoneReply = OfficialReplyParser.parse("done 完成\n后面还有解释\nclick 1,1\n")
+        checkEqual(afterDoneReply.actions, [], "s1 done 后尾随命令不执行")
+        checkEqual(afterDoneReply.visibleAnswer, "完成", "s1 done 后可见回答保留")
+        checkEqual(afterDoneReply.unexecutedPreview?.reason, .textAfterDone, "s1 done 后尾随文字预览原因 textAfterDone")
+        checkEqual(afterDoneReply.unexecutedPreview?.text, "后面还有解释\nclick 1,1", "s1 done 后尾随文字保留原文")
+        checkEqual(afterDoneReply.unexecutedPreview?.rawLineCount, 2, "s1 done 后尾随文字行数")
+        checkEqual(afterDoneReply.parseErrors, [], "s1 done 后尾随文字不报 parseError")
+
+        var doneTailAdapter = OfficialStreamingAdapter(monotonicNow: { 1000.0 })
+        let doneTailEvents = doneTailAdapter.consume("done 完成\nclick 1,1\n") + doneTailAdapter.finish()
+        let doneTailPreviews = doneTailEvents.compactMap { event -> UnexecutedReplyPreview? in
+            if case .unexecutedPreview(let preview) = event { return preview }
+            return nil
+        }
+        checkEqual(doneTailPreviews.count, 1, "s1 done 后尾随文本 finish 只产出一次预览")
+        checkEqual(doneTailAdapter.finish(), [], "s1 finish 幂等不再产出尾随预览")
+        check(!doneTailEvents.contains { if case .action = $0 { return true } else { return false } }, "s1 done 后不产出 action")
+
+        let longProse = "  " + String(repeating: "啊", count: 2500) + "  \n"
+        let longReply = OfficialReplyParser.parse(longProse)
+        checkEqual(longReply.unexecutedPreview?.text.count, UnexecutedReplyPreview.maxCharacters, "s1 未执行原文预览最多 2000 字")
+        check(longReply.unexecutedPreview?.text.hasSuffix("…") == true, "s1 超长未执行原文预览以省略号结尾")
+        check(longReply.unexecutedPreview?.text.hasPrefix(" ") == false, "s1 未执行原文预览去掉首尾空白")
+
+        let parseErrorPriorityReply = OfficialReplyParser.parse("这是说明\npress\n")
+        checkEqual(parseErrorPriorityReply.unexecutedPreview, nil, "s1 显式语法错误优先 parseError 不产预览")
+        check(!parseErrorPriorityReply.parseErrors.isEmpty, "s1 显式语法错误进入 parseErrors")
+
+        checkEqual(OfficialReplyParser.parse("done 已打开").visibleAnswer, "已打开", "s1 末尾无换行 done 正常解析")
+        checkEqual(OfficialReplyParser.parse("done 已打开").unexecutedPreview, nil, "s1 正常 done 无未执行预览")
+        checkEqual(OfficialReplyParser.parse("done\n").visibleAnswer, nil, "s1 空 done 不设置可见回答")
+        checkEqual(OfficialReplyParser.parse("先说明\nclick 1,1\n").unexecutedPreview, nil, "s1 有工具动作时不把过程文字当预览")
+
+        // 5. 能力表与提示词统一来源。
+        let canonicalLocalExtensions: [String] = [
+            "clipboard_read", "clipboard_write", "clipboard_release", "note_list", "note_read",
+            "note_link", "note_write", "note_append", "ax_query", "ax_actions", "ax_press",
+            "ax_focus", "ax_set_value", "ax_select", "ax_show_menu", "ax_confirm", "ax_raise_window"
+        ]
+        checkEqual(OfficialCommandResolver.implementedLocalExtensionNames, canonicalLocalExtensions, "s1 本地扩展能力表为 17 个规范词")
+        checkEqual(OfficialPrompt.implementedLocalExtensionNames, OfficialCommandResolver.implementedLocalExtensionNames, "s1 提示词本地扩展来源一致")
+        checkEqual(OfficialPrompt.implementedCommandNames, OfficialCommandResolver.implementedKinds.map(\.rawValue), "s1 implementedCommandNames 由 implementedKinds 生成")
+        checkEqual(OfficialPrompt.implementedCommandNames.count, 33, "s1 能力表仍为 33 词")
+        check(OfficialCommandKind.allCases.allSatisfy { !$0.isLocalModelOnly }, "s1 能力表不含 modelOnly")
+        let s1Prompt = OfficialPrompt.systemPromptExtension
+        for ext in canonicalLocalExtensions {
+            check(s1Prompt.contains(ext), "s1 提示词本地扩展段含 \(ext)")
+        }
+        check(s1Prompt.contains("clipboard_clear 是 clipboard_release 的别名"), "s1 提示词说明 clipboard_clear 别名")
+        for token in [
+            "未执行原文预览", "一键格式纠错", "move x={\"absolute\":100} y={\"relative\":-20}",
+            "confirm at=x,y [ms=N]", "本地扩展行命令"
+        ] {
+            check(s1Prompt.contains(token), "s1 提示词同步：\(token)")
+        }
+
+        // 6. 本地扩展 17 词 + clipboard_clear 别名：parseLine 识别并由 resolver 原生产出等价 Action。
+        let extensionSamples: [(String, OfficialLocalExtension)] = [
+            ("clipboard_read", .clipboardRead),
+            ("clipboard_write 你好 世界", .clipboardWrite),
+            ("clipboard_write \"你好\"", .clipboardWrite),
+            ("clipboard_release", .clipboardRelease),
+            ("clipboard_clear", .clipboardRelease),
+            ("note_list", .noteList),
+            ("note_list 会议", .noteList),
+            ("note_read 标题", .noteRead),
+            ("note_link id=n1", .noteLink),
+            ("note_write id=n1 title=标题 body=正文", .noteWrite),
+            ("note_append id=n1 text=补充", .noteAppend),
+            ("ax_query role=button", .axQuery),
+            ("ax_actions id=12", .axActions),
+            ("ax_press query=保存", .axPress),
+            ("ax_focus query=地址栏", .axFocus),
+            ("ax_set_value query=搜索框 value=你好", .axSetValue),
+            ("ax_select id=3 value=选项一", .axSelect),
+            ("ax_show_menu query=文件", .axShowMenu),
+            ("ax_confirm query=删除", .axConfirm),
+            ("ax_raise_window 主窗口", .axRaiseWindow)
+        ]
+        for (line, expectedKind) in extensionSamples {
+            do {
+                let parsed = try OfficialLineParser.parseLine(line)
+                guard case .localExtension(let command) = parsed else {
+                    check(false, "s1 parseLine 应识别为本地扩展 [\(line)]")
+                    continue
+                }
+                checkEqual(command.extensionKind, expectedKind, "s1 本地扩展类型 [\(line)]")
+                switch OfficialCommandResolver.resolve(command) {
+                case .success(let action):
+                    let legacyAction = (try? LineCommandParser.parse(line: line))?.first
+                    checkEqual(action, legacyAction, "s1 本地扩展 resolver 与旧解析器等价 [\(line)]")
+                case .failure(let error):
+                    check(false, "s1 本地扩展 resolver 失败 [\(line)]: \(error.errorDescription ?? "")")
+                }
+            } catch {
+                check(false, "s1 parseLine 本地扩展失败 [\(line)]: \(error)")
+            }
+        }
+
+        func s1AdapterEvents(_ content: String) -> [OfficialAdapterEvent] {
+            var adapter = OfficialStreamingAdapter(monotonicNow: { 1000.0 })
+            return adapter.consume(content) + adapter.finish()
+        }
+        func s1Actions(_ content: String) -> [Action] {
+            s1AdapterEvents(content).compactMap { event in
+                if case .action(let action, _, _) = event { return action }
+                return nil
+            }
+        }
+        func s1HasParseError(_ events: [OfficialAdapterEvent]) -> Bool {
+            events.contains { if case .parseError = $0 { return true } else { return false } }
+        }
+        checkEqual(s1Actions("clipboard_read\n"), [.clipboardRead], "s1 适配器走本地扩展 clipboard_read")
+        checkEqual(s1Actions("clipboard_clear\n"), [.clipboardClear], "s1 适配器走 clipboard_clear 别名")
+        let axQueryEvents = s1AdapterEvents("ax_query 搜索\n")
+        check(axQueryEvents.contains { event in
+            if case .action(.axQuery(let spec), _, _) = event { return spec.text == "搜索" }
+            return false
+        }, "s1 适配器走本地扩展 ax_query")
+        let noteInvalidEvents = s1AdapterEvents("note_read\n")
+        check(s1HasParseError(noteInvalidEvents), "s1 本地扩展缺参直接报 parseError")
+        check(!noteInvalidEvents.contains { if case .action = $0 { return true } else { return false } }, "s1 本地扩展缺参不产出动作")
+
+        // 7. 旧别名白名单：白名单词/旧 fill 文本/旧 JSON 行仍走 LineCommandParser 回退。
+        checkEqual(s1Actions("move_relative 10,-5\n"), [.moveRelative(dx: 10, dy: -5)], "s1 白名单 move_relative 可用")
+        checkEqual(s1Actions("focus application app=Safari\n"), [.focus(target: "application", app: "Safari")], "s1 白名单 focus 可用")
+        checkEqual(s1Actions("fill 你好\n"), [.type("你好")], "s1 白名单 fill 文本可用")
+        checkEqual(s1Actions("inspect_displays\n"), [.inspect(query: "displays")], "s1 白名单 inspect_displays 可用")
+        check(s1AdapterEvents("drag_path 1,2 3,4\n").contains { event in
+            if case .action(.dragPath(let points, _), _, _) = event { return points.count == 2 }
+            return false
+        }, "s1 白名单 drag_path 可用")
+        check(s1AdapterEvents("mouse_hold left\n").contains { event in
+            if case .action(.holdMouse(let button), _, _) = event { return button == "left" }
+            return false
+        }, "s1 白名单 mouse_hold 可用")
+        check(s1AdapterEvents("draw_text 100,100,标注 color=red size=24\n").contains { event in
+            switch event {
+            case .action(.drawText(_, _, let text, _, _), _, _): return text == "标注"
+            case .action(.drawTextStyled(_, _, let text, _, _, _, _, _), _, _): return text == "标注"
+            default: return false
+            }
+        }, "s1 白名单 draw_text 可用")
+        check(!s1Actions(#"[{"action":"click","x":1,"y":2},{"action":"done","message":"ok"}]"#).isEmpty, "s1 旧 JSON 行兼容回退")
+        checkEqual(s1Actions(#"[{"action":"done","message":"ok"}]"#), [], "s1 旧 JSON done 不产出动作")
+        let jsonDoneReply = OfficialReplyParser.parse(#"[{"action":"done","message":"ok"}]"#)
+        checkEqual(jsonDoneReply.visibleAnswer, "ok", "s1 旧 JSON done 进入可见回答")
+
+        // 8. 官方映射别名不走旧回退；非白名单未知词直接 parseError；已识别词参数非法不二次回退。
+        let officialMappedAliases = [
+            "double_click", "right_click", "middle_click", "click_count",
+            "mouse_button_hold", "mouse_button_release",
+            "draw_rect", "draw_line", "draw_highlight", "draw_path", "clear_annotations"
+        ]
+        for alias in officialMappedAliases {
+            check(!OfficialCommandResolver.legacyFallbackCommandNames.contains(alias), "s1 官方映射别名不在旧回退白名单：\(alias)")
+        }
+        for line in [
+            "double_click 5,6", "right_click 5,6", "middle_click 5,6", "click_count 5,6 count=3",
+            "mouse_button_hold left", "mouse_button_release left",
+            "draw_rect 1,2,10,20", "draw_line 1,2,10,20", "draw_highlight 1,2,10,20",
+            "draw_path 1,2 3,4", "clear_annotations"
+        ] {
+            do {
+                let parsed = try OfficialLineParser.parseLine(line)
+                if case .official = parsed {
+                    check(true, "s1 官方映射别名走官方解析 [\(line)]")
+                } else {
+                    check(false, "s1 官方映射别名不应落到本地扩展 [\(line)]")
+                }
+            } catch {
+                check(false, "s1 官方映射别名应可被官方解析 [\(line)]: \(error)")
+            }
+        }
+        let unknownEvents = s1AdapterEvents("fly to moon\n")
+        check(s1HasParseError(unknownEvents), "s1 非白名单未知词直接 parseError")
+        check(!unknownEvents.contains { if case .action = $0 { return true } else { return false } }, "s1 非白名单未知词不产出动作")
+        let drawRectInvalidEvents = s1AdapterEvents("draw_rect\n")
+        check(s1HasParseError(drawRectInvalidEvents), "s1 官方映射别名参数非法直接 parseError")
+        check(!drawRectInvalidEvents.contains { if case .action = $0 { return true } else { return false } }, "s1 官方映射别名参数非法不二次回退")
+        check(s1HasParseError(s1AdapterEvents("fill from=1,2\n")), "s1 fill 带几何但参数非法不二次回退")
+        checkEqual(s1Actions("fill from=1,2 to=10,20\n").count, 1, "s1 fill 几何参数走官方 fill")
+
+        // 9. move 对象坐标：5 种合法轴组合 + 旧格式兼容 + 非法对象/无坐标。
+        func resolvedS1Action(_ line: String) -> Action? {
+            guard let command = try? OfficialLineParser.parse(line: line),
+                  case .success(.action(let action, _, _)) = OfficialCommandResolver.resolve(command, monotonicNow: 1000.0) else { return nil }
+            return action
+        }
+        func resolvedS1Error(_ line: String) -> String {
+            do {
+                let command = try OfficialLineParser.parse(line: line)
+                switch OfficialCommandResolver.resolve(command, monotonicNow: 1000.0) {
+                case .failure(let error): return error.errorDescription ?? ""
+                case .success: return ""
+                }
+            } catch let error as OfficialParseError {
+                return error.errorDescription ?? ""
+            } catch {
+                return "\(error)"
+            }
+        }
+        let moveLegalCases: [(String, Action)] = [
+            ("move 100,200", .move(x: 100, y: 200)),
+            ("move x=100 y=200", .move(x: 100, y: 200)),
+            ("move dx=10 dy=-5", .moveRelative(dx: 10, dy: -5)),
+            ("move relative=10,20", .moveRelative(dx: 10, dy: 20)),
+            ("move x=100 y=200 dx=7", .moveRelative(dx: 7, dy: 0)),
+            ("move x={\"absolute\":100} y={\"absolute\":200}", .moveAxes(x: .absolute(100), y: .absolute(200))),
+            ("move x={\"relative\":10} y={\"relative\":-20}", .moveAxes(x: .relative(10), y: .relative(-20))),
+            ("move x={\"absolute\":100}", .moveAxes(x: .absolute(100), y: nil)),
+            ("move y={\"relative\":-20}", .moveAxes(x: nil, y: .relative(-20))),
+            ("move x={\"absolute\":100} y={\"relative\":-20}", .moveAxes(x: .absolute(100), y: .relative(-20))),
+            ("move x=100 y={\"relative\":-20}", .moveAxes(x: .absolute(100), y: .relative(-20))),
+            ("move x={\"relative\":10} y=200", .moveAxes(x: .relative(10), y: .absolute(200)))
+        ]
+        for (line, expected) in moveLegalCases {
+            checkEqual(resolvedS1Action(line), expected, "s1 move 合法形式 [\(line)]")
+        }
+        let moveInvalidCases = [
+            "move",
+            "move x={} y={\"absolute\":100}",
+            "move x={\"absolute\":10,\"relative\":20}",
+            "move x={\"unknown\":10} y={\"absolute\":20}",
+            "move x={\"absolute\":\"abc\"} y=100",
+            "move x={\"absolute\":-}",
+            "move x={\"absolute\":1e999}",
+            "move foo=bar"
+        ]
+        let moveInvalidMessage = "move 需要 x/y 数值或 {absolute|relative} 对象（支持单轴与混合）"
+        for line in moveInvalidCases {
+            let message = resolvedS1Error(line)
+            check(message.contains(moveInvalidMessage), "s1 move 非法形式报 invalidArgument [\(line)] -> \(message)")
+        }
+        check(s1HasParseError(s1AdapterEvents("move x={}\n")), "s1 move 非法对象直接 parseError")
+        checkEqual(s1Actions("move x={\"absolute\":100} y={\"relative\":-20}\n"), [.moveAxes(x: .absolute(100), y: .relative(-20))], "s1 适配器产出 moveAxes")
+
+        // 10. confirm 缺 at 可展示反馈。
+        check(
+            resolvedS1Error("confirm").contains("confirm 需要 at 坐标（示例：confirm at=100,200）"),
+            "s1 confirm 缺 at 报 invalidArgument"
+        )
+        checkEqual(resolvedS1Action("confirm at=100,200 ms=300"), .confirmAction(x: 100, y: 200, delayMs: 300), "s1 confirm at= 正常解析")
+        let confirmMissingEvents = s1AdapterEvents("confirm\n")
+        check(confirmMissingEvents.contains { event in
+            if case .parseError(let message) = event { return message.contains("confirm 需要 at 坐标") }
+            return false
+        }, "s1 confirm 缺 at 进入 parseError 可见反馈")
+        check(!confirmMissingEvents.contains { if case .modelOnly = $0 { return true } else { return false } }, "s1 confirm 缺 at 不再走 modelOnly")
+
+        // 11. CoordinateMapper 只映射 absolute 轴；relative/缺轴保持。
+        let s1Mapper = CoordinateMapper(imageWidth: 1440, imageHeight: 900, screenBounds: CGRect(x: -1920, y: 0, width: 2880, height: 1800))
+        checkEqual(s1Mapper.mapAction(.moveAxes(x: .absolute(720), y: .relative(-30))), .moveAxes(x: .absolute(-480), y: .relative(-30)), "s1 CoordinateMapper 只映射 absolute 轴")
+        checkEqual(s1Mapper.mapAction(.moveAxes(x: nil, y: .absolute(450))), .moveAxes(x: nil, y: .absolute(900)), "s1 CoordinateMapper 保留缺轴")
+        checkEqual(s1Mapper.mapAction(.moveAxes(x: .relative(10), y: nil)), .moveAxes(x: .relative(10), y: nil), "s1 CoordinateMapper 相对轴保持屏幕点位移")
+
+        // 12. SafetyGate：相对分量上限、最终点越界、缺指针、双绝对不依赖指针。
+        let s1Gate = SafetyGate()
+        let s1ScreenContext = SafetyContext(
+            frontmostBundleID: "com.example.target",
+            frontmostName: "Target",
+            secureInput: false,
+            screenBounds: CGRect(x: 0, y: 0, width: 1000, height: 1000),
+            pointerLocation: CGPoint(x: 100, y: 100),
+            displayBounds: [CGRect(x: 0, y: 0, width: 1000, height: 1000)]
+        )
+        let s1NoPointerContext = SafetyContext(
+            frontmostBundleID: "com.example.target",
+            frontmostName: "Target",
+            secureInput: false,
+            screenBounds: CGRect(x: 0, y: 0, width: 1000, height: 1000)
+        )
+        checkEqual(s1Gate.evaluate(action: .moveAxes(x: .relative(10), y: .relative(-20)), index: 0, total: 1, context: s1ScreenContext), .allow, "s1 SafetyGate 相对移动在屏幕内允许")
+        checkEqual(s1Gate.evaluate(action: .moveAxes(x: .absolute(900), y: .absolute(900)), index: 0, total: 1, context: s1ScreenContext), .allow, "s1 SafetyGate 双绝对移动允许")
+        checkEqual(s1Gate.evaluate(action: .moveAxes(x: .absolute(900), y: .absolute(900)), index: 0, total: 1, context: s1NoPointerContext), .allow, "s1 SafetyGate 双绝对移动无需指针")
+        if case .block(let reason) = s1Gate.evaluate(action: .moveAxes(x: .relative(10_001), y: nil), index: 0, total: 1, context: s1ScreenContext) {
+            check(reason.contains("相对移动距离过大"), "s1 SafetyGate 相对位移超 10000pt 阻断")
+        } else { check(false, "s1 SafetyGate 相对位移超 10000pt 应阻断") }
+        if case .block = s1Gate.evaluate(action: .moveAxes(x: .relative(-10_001), y: nil), index: 0, total: 1, context: s1ScreenContext) {
+            check(true, "s1 SafetyGate 负向相对位移超上限阻断")
+        } else { check(false, "s1 SafetyGate 负向相对位移超上限应阻断") }
+        if case .block(let reason) = s1Gate.evaluate(action: .moveAxes(x: .relative(950), y: nil), index: 0, total: 1, context: s1ScreenContext) {
+            check(reason.contains("不在任何有效屏幕范围内"), "s1 SafetyGate 相对位移最终点越界阻断")
+        } else { check(false, "s1 SafetyGate 相对位移最终点越界应阻断") }
+        if case .block(let reason) = s1Gate.evaluate(action: .moveAxes(x: .relative(10), y: nil), index: 0, total: 1, context: s1NoPointerContext) {
+            check(reason.contains("无法获取当前指针位置"), "s1 SafetyGate 缺当前指针阻断相对移动")
+        } else { check(false, "s1 SafetyGate 缺当前指针应阻断相对移动") }
+        if case .block = s1Gate.evaluate(action: .moveAxes(x: .absolute(2000), y: .absolute(100)), index: 0, total: 1, context: s1ScreenContext) {
+            check(true, "s1 SafetyGate 绝对越界阻断")
+        } else { check(false, "s1 SafetyGate 绝对越界应阻断") }
+        if case .block = s1Gate.evaluate(action: .moveAxes(x: .relative(.nan), y: .absolute(100)), index: 0, total: 1, context: s1ScreenContext) {
+            check(true, "s1 SafetyGate 非有限相对分量阻断")
+        } else { check(false, "s1 SafetyGate 非有限相对分量应阻断") }
+        if case .block = s1Gate.evaluate(action: .moveAxes(x: .absolute(.infinity), y: nil), index: 0, total: 1, context: s1ScreenContext) {
+            check(true, "s1 SafetyGate 非有限绝对坐标阻断")
+        } else { check(false, "s1 SafetyGate 非有限绝对坐标应阻断") }
+
+        // 13. InputExecutor：用当前指针补齐缺轴与相对轴；dryRun 支持；Reviewer/TaskLoopPolicy 归类一致。
+        let s1Deliverer = FakeEventDeliverer()
+        let s1MoveEnvironment = InputExecutorEnvironment(
+            safetyContextProvider: { s1ScreenContext },
+            postEventAccessProvider: { true },
+            targetPIDProvider: { nil },
+            processAliveProvider: { _ in false },
+            lastPhysicalInputProvider: { nil },
+            nowProvider: { 1000 },
+            sleepMicroseconds: { _ in },
+            deliverer: s1Deliverer,
+            cancelProvider: { false },
+            pointerLocationProvider: { CGPoint(x: 100, y: 100) }
+        )
+        let s1ExecConfig = InputExecutionConfig(
+            textEventDelayMs: 0,
+            clickQuietPeriodMs: 0,
+            pointerQuietPeriodMs: 0,
+            keyboardQuietPeriodMs: 0,
+            quietPeriodMaxWaitMs: 0,
+            autoSafetyReviewEnabled: false
+        )
+        let s1FullMapper = CoordinateMapper(imageWidth: 1000, imageHeight: 1000, screenBounds: CGRect(x: 0, y: 0, width: 1000, height: 1000))
+        let s1MoveExecutor = InputExecutor(
+            dryRun: false,
+            safetyGate: SafetyGate(),
+            mapper: s1FullMapper,
+            config: s1ExecConfig,
+            keyboardLayout: KeyboardLayoutMapper(table: .usANSI),
+            environment: s1MoveEnvironment
+        )
+        let relativeMoveRecord = s1MoveExecutor.execute(.moveAxes(x: .relative(10), y: nil), index: 0, total: 1)
+        if case .executed(let detail) = relativeMoveRecord.outcome {
+            check(detail.contains("屏幕(110, 100)"), "s1 InputExecutor 用当前指针补缺轴与相对轴")
+        } else {
+            check(false, "s1 InputExecutor 相对移动应执行成功: \(relativeMoveRecord.outcome)")
+        }
+        check(s1Deliverer.deliveries.last?.event.location == CGPoint(x: 110, y: 100), "s1 InputExecutor 相对移动注入点 (110,100)")
+        _ = s1MoveExecutor.execute(.moveAxes(x: nil, y: .relative(-20)), index: 1, total: 1)
+        check(s1Deliverer.deliveries.last?.event.location == CGPoint(x: 100, y: 80), "s1 InputExecutor 单轴相对移动补齐 x 轴")
+        _ = s1MoveExecutor.execute(.moveAxes(x: .absolute(200), y: .relative(5)), index: 2, total: 1)
+        check(s1Deliverer.deliveries.last?.event.location == CGPoint(x: 200, y: 105), "s1 InputExecutor 混合轴合成最终坐标")
+        _ = s1MoveExecutor.execute(.moveAxes(x: nil, y: .absolute(300)), index: 3, total: 1)
+        check(s1Deliverer.deliveries.last?.event.location == CGPoint(x: 100, y: 300), "s1 InputExecutor 单轴绝对移动保持另一轴当前值")
+        let deliveriesBeforeBlock = s1Deliverer.deliveries.count
+        let blockedMoveRecord = s1MoveExecutor.execute(.moveAxes(x: .relative(950), y: nil), index: 4, total: 1)
+        if case .blocked = blockedMoveRecord.outcome {
+            check(true, "s1 InputExecutor 越界 moveAxes 被 SafetyGate 阻断")
+        } else {
+            check(false, "s1 InputExecutor 越界 moveAxes 应被阻断")
+        }
+        checkEqual(s1Deliverer.deliveries.count, deliveriesBeforeBlock, "s1 InputExecutor 被阻断的 moveAxes 不注入事件")
+
+        let s1DryExecutor = InputExecutor(
+            dryRun: true,
+            safetyGate: SafetyGate(),
+            mapper: s1FullMapper,
+            config: s1ExecConfig,
+            keyboardLayout: KeyboardLayoutMapper(table: .usANSI),
+            environment: s1MoveEnvironment
+        )
+        let dryMoveRecord = s1DryExecutor.execute(.moveAxes(x: .absolute(100), y: .relative(5)), index: 0, total: 1)
+        if case .dryRun(let detail) = dryMoveRecord.outcome {
+            check(detail.contains("move"), "s1 InputExecutor dryRun 支持 moveAxes")
+        } else {
+            check(false, "s1 InputExecutor dryRun moveAxes 应返回 dryRun")
+        }
+
+        let s1Reviewer = ActionSafetyReviewer(config: SafetyReviewConfig(enabled: true, strictness: .standard))
+        _ = s1Reviewer.review(action: .type("hello"))
+        check(!s1Reviewer.accumulatedTypedText.isEmpty, "s1 Reviewer 累积输入文本")
+        _ = s1Reviewer.review(action: .moveAxes(x: .relative(10), y: nil))
+        checkEqual(s1Reviewer.accumulatedTypedText, "", "s1 Reviewer moveAxes 与 move 同等清空累积文本")
+        checkEqual(TaskLoopPolicy.needsFrameChange(.moveAxes(x: .absolute(1), y: nil)), false, "s1 TaskLoopPolicy.needsFrameChange(.moveAxes) == false")
+        checkEqual(TaskLoopPolicy.needsFrameChange(.moveAxes(x: .relative(10), y: .relative(-5))), false, "s1 TaskLoopPolicy 相对 moveAxes 不需要等帧")
+
+        // 14. buildChatRequest 任何组合都不输出 JSON-only 提示；历史/会话/显示上下文仍注入。
+        let s1Captured = CapturedImage(
+            jpegData: sampleImage,
+            pixelWidth: 100,
+            pixelHeight: 80,
+            originalWidth: 100,
+            originalHeight: 80,
+            displayID: 1,
+            displayBounds: CGRect(x: 0, y: 0, width: 100, height: 80),
+            capturedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            displayUUID: "s1-test-display",
+            displayScale: 1,
+            displayPixelWidth: 100,
+            displayPixelHeight: 80,
+            cursorLocation: CGPoint(x: 10, y: 10),
+            cursorDisplayID: 1,
+            cursorOnSelectedDisplay: true
+        )
+        let s1DisplayContext = ScreenshotContext(captured: s1Captured, displays: [])
+        var s1Conversation = LocalConversation()
+        s1Conversation.appendUserObservation("上一轮观察 s1_marker", kind: "round_observation")
+        let promptCombos: [(stream: Bool, useConversation: Bool, useDisplay: Bool)] = [
+            (false, false, false), (true, false, false), (false, true, true), (true, true, true)
+        ]
+        for combo in promptCombos {
+            do {
+                let request = try ModelClient.buildChatRequest(
+                    config: s1Config,
+                    task: "s1 提示词",
+                    imageJPEG: sampleImage,
+                    imageWidth: 100,
+                    imageHeight: 80,
+                    step: 1,
+                    maxSteps: 3,
+                    history: ["历史记录标记 s1_history"],
+                    displayContext: combo.useDisplay ? s1DisplayContext : nil,
+                    stream: combo.stream,
+                    conversation: combo.useConversation ? s1Conversation : nil
+                )
+                guard let body = request.httpBody,
+                      let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                      let messages = obj["messages"] as? [[String: Any]] else {
+                    check(false, "s1 buildChatRequest 组合请求体不是 JSON: \(combo)")
+                    continue
+                }
+                let system = messages
+                    .filter { ($0["role"] as? String) == "system" }
+                    .map { $0["content"] as? String ?? "" }
+                    .joined(separator: "\n")
+                let allText = messages.map { message -> String in
+                    if let text = message["content"] as? String { return text }
+                    if let parts = message["content"] as? [[String: Any]] {
+                        return parts.compactMap { $0["text"] as? String }.joined(separator: "\n")
+                    }
+                    return ""
+                }.joined(separator: "\n")
+                let label = "stream=\(combo.stream),conv=\(combo.useConversation),display=\(combo.useDisplay)"
+                check(system.contains("本地可执行/可渲染命令"), "s1 buildChatRequest 注入官方提示词 [\(label)]")
+                check(!system.contains("请只输出 JSON 动作数组") && !system.contains("复杂动作可用 JSON 兼容格式"), "s1 buildChatRequest 无 JSON-only 系统提示 [\(label)]")
+                check(!allText.contains("请只输出 JSON 动作数组") && !allText.contains("复杂动作可用 JSON 兼容格式"), "s1 buildChatRequest 全文无 JSON-only 提示 [\(label)]")
+                check(allText.contains("历史记录标记 s1_history"), "s1 buildChatRequest 保留 history 注入 [\(label)]")
+                if combo.useConversation {
+                    check(allText.contains("上一轮观察 s1_marker"), "s1 buildChatRequest 保留 conversation 注入 [\(label)]")
+                }
+                if combo.useDisplay {
+                    check(allText.contains("本轮截图实际像素"), "s1 buildChatRequest 保留 displayContext 注入 [\(label)]")
+                }
+            } catch {
+                check(false, "s1 buildChatRequest 组合构造失败 [\(combo)]: \(error)")
+            }
+        }
+
+        // 15. ModelReply 新字段默认值/旧构造器兼容；send 填充新字段；CLI 动作计划；format_retry 只写观察。
+        let legacyModelReply = ModelReply(content: "raw", actions: [], elapsed: 0.1, httpStatus: 200)
+        checkEqual(legacyModelReply.visibleAnswer, nil, "s1 ModelReply 旧构造器默认 visibleAnswer 为 nil")
+        checkEqual(legacyModelReply.unexecutedPreview, nil, "s1 ModelReply 旧构造器默认 unexecutedPreview 为 nil")
+        checkEqual(legacyModelReply.parseErrors, [], "s1 ModelReply 旧构造器默认 parseErrors 为空")
+
+        SelfTestModelURLProtocol.configure { _, _ in
+            SelfTestModelURLProtocol.Response(
+                status: 200,
+                body: Data(#"{"choices":[{"message":{"content":"这是纯文字说明"},"finish_reason":"stop"}]}"#.utf8),
+                delay: 0,
+                hang: false
+            )
+        }
+        let s1SessionConfig = URLSessionConfiguration.ephemeral
+        s1SessionConfig.protocolClasses = [SelfTestModelURLProtocol.self]
+        let s1SendClient = ModelClient(config: s1Config, session: URLSession(configuration: s1SessionConfig))
+        do {
+            let reply = try await s1SendClient.send(task: "s1 send", imageJPEG: sampleImage, imageWidth: 100, imageHeight: 80, step: 3)
+            checkEqual(reply.actions, [], "s1 send 纯文字不产出动作")
+            checkEqual(reply.visibleAnswer, nil, "s1 send 纯文字不当可见回答")
+            checkEqual(reply.parseErrors, [], "s1 send 纯文字不报 parseError")
+            checkEqual(reply.unexecutedPreview?.reason, .proseWithoutDone, "s1 send 填充未执行原文预览原因")
+            checkEqual(reply.unexecutedPreview?.text, "这是纯文字说明", "s1 send 未执行原文预览保留原文")
+            checkEqual(reply.unexecutedPreview?.rawLineCount, 1, "s1 send 未执行原文预览行数")
+            checkEqual(reply.unexecutedPreview?.step, 3, "s1 send 未执行原文预览 step")
+        } catch {
+            check(false, "s1 send 请求失败: \(error)")
+        }
+
+        do {
+            let plan = try SkydiveREMain.cliActionPlan(for: ModelReply(
+                content: "click 1,2\ndone 完成",
+                actions: [.click(x: 1, y: 2)],
+                elapsed: 0,
+                httpStatus: 200,
+                visibleAnswer: "完成"
+            ))
+            checkEqual(plan, [.click(x: 1, y: 2), .done(message: "完成")], "s1 CLI 动作计划保留动作并追加可见回答 done")
+        } catch {
+            check(false, "s1 CLI 正常动作计划异常: \(error)")
+        }
+        do {
+            _ = try SkydiveREMain.cliActionPlan(for: ModelReply(
+                content: "纯文字",
+                actions: [],
+                elapsed: 0,
+                httpStatus: 200,
+                unexecutedPreview: UnexecutedReplyPreview(text: "纯文字", reason: .proseWithoutDone, rawLineCount: 1, step: 1)
+            ))
+            check(false, "s1 CLI 无动作且有未执行预览应抛 actionParse")
+        } catch let error as ModelError {
+            if case .actionParse(let parseError) = error {
+                check(parseError.errorDescription?.contains("未执行原文预览") == true, "s1 CLI actionParse 提示未执行原文预览")
+            } else {
+                check(false, "s1 CLI 预览错误类型异常: \(error.localizedDescription)")
+            }
+        } catch {
+            check(false, "s1 CLI 预览错误非 ModelError: \(error)")
+        }
+        do {
+            _ = try SkydiveREMain.cliActionPlan(for: ModelReply(content: "bad", actions: [], elapsed: 0, httpStatus: 200, parseErrors: ["坏命令"]))
+            check(false, "s1 CLI 只有 parseErrors 应抛 actionParse")
+        } catch let error as ModelError {
+            if case .actionParse = error {
+                check(true, "s1 CLI 只有 parseErrors 抛 actionParse")
+            } else {
+                check(false, "s1 CLI parseErrors 错误类型异常: \(error.localizedDescription)")
+            }
+        } catch {
+            check(false, "s1 CLI parseErrors 非 ModelError: \(error)")
+        }
+
+        var retryConversation = LocalConversation()
+        retryConversation.appendUserObservation("上一轮观察", kind: "round_observation")
+        let retryObservation = "上一轮模型输出为未执行原文预览（原因：proseWithoutDone，第 3 步，2 行）。原文未执行，也没有当作回答。请仅用合法官方命令或 done <简短回答> 重新输出。\n未执行原文预览：\n\(proseReply.unexecutedPreview?.text ?? "")"
+        retryConversation.appendUserObservation(retryObservation, kind: "format_retry")
+        checkEqual(retryConversation.entries.last?.role, .user, "s1 format_retry 观察角色为 user")
+        checkEqual(retryConversation.entries.last?.kind, "format_retry", "s1 format_retry 观察 kind")
+        check(retryConversation.entries.last?.text.contains("未执行原文预览") == true, "s1 format_retry 观察含未执行原文预览")
+        check(retryConversation.entries.last?.text.contains("仅用合法官方命令或 done") == true, "s1 format_retry 观察含重新输出指示")
+        check(!retryConversation.entries.contains { $0.kind == "assistant_output" || $0.kind == "command_result" || $0.kind == "round_summary" }, "s1 format_retry 不写回答/动作结果条目")
     }
 
     private static func testSettingsLayoutAndModelEntry() {

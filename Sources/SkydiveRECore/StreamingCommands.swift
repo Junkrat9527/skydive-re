@@ -7,6 +7,7 @@ public struct SSEParser: Sendable {
     public enum Event: Equatable, Sendable {
         case data(String)
         case done
+        case error(String)
     }
 
     private var lineBuffer = Data()
@@ -33,52 +34,42 @@ public struct SSEParser: Sendable {
         process(line: line)
     }
 
-    /// 流结束时冲刷未以换行结尾的行；SSE 规范要求未空行分隔的数据不派发，这里保守丢弃未完成事件。
+    /// 流结束时先处理 EOF 前未换行的最后一行，再按空行同一规则派发尚未提交的 data。
     public mutating func finish() -> [Event] {
+        var events: [Event] = []
         if !lineBuffer.isEmpty {
             var lineData = lineBuffer
             if lineData.last == 0x0D { lineData.removeLast() }
             lineBuffer.removeAll()
-            _ = process(line: String(decoding: lineData, as: UTF8.self))
+            events.append(contentsOf: process(line: String(decoding: lineData, as: UTF8.self)))
         }
-        // 半截事件不派发，避免解析不完整 JSON。
+        events.append(contentsOf: dispatchPendingData())
         dataLines.removeAll()
         lastEventName = nil
-        return []
+        return events
     }
 
     private mutating func process(line rawLine: String) -> [Event] {
         let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
         if line.isEmpty {
-            defer {
-                dataLines.removeAll()
-                lastEventName = nil
-            }
-            guard !dataLines.isEmpty else { return [] }
-            let payload = dataLines.joined(separator: "\n")
-            let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed == "[DONE]" { return [.done] }
-            if lastEventName?.lowercased() == "error" {
-                // 错误事件仍以 data 返回，由上层识别。
-                return [.data(payload)]
-            }
-            return [.data(payload)]
+            return dispatchPendingData()
         }
         if line.hasPrefix(":") {
             ignoredLines += 1
             return []
         }
         guard let colon = line.firstIndex(of: ":") else {
-            if line == "data" {
+            let bareField = line.lowercased()
+            if bareField == "data" {
                 dataLines.append("")
-            } else if line.hasPrefix("event") {
+            } else if bareField == "event" {
                 lastEventName = ""
             } else {
                 ignoredLines += 1
             }
             return []
         }
-        let field = String(line[..<colon])
+        let field = String(line[..<colon]).lowercased()
         var value = String(line[line.index(after: colon)...])
         if value.hasPrefix(" ") { value.removeFirst() }
         switch field {
@@ -92,6 +83,21 @@ public struct SSEParser: Sendable {
             ignoredLines += 1
         }
         return []
+    }
+
+    private mutating func dispatchPendingData() -> [Event] {
+        guard !dataLines.isEmpty else {
+            lastEventName = nil
+            return []
+        }
+        let payload = dataLines.joined(separator: "\n")
+        let eventName = lastEventName?.lowercased()
+        dataLines.removeAll()
+        lastEventName = nil
+        if eventName == "error" { return [.error(payload)] }
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "[DONE]" { return [.done] }
+        return [.data(payload)]
     }
 }
 

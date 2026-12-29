@@ -43,6 +43,27 @@ public struct ModelReply: Sendable {
     public let actions: [Action]
     public let elapsed: TimeInterval
     public let httpStatus: Int
+    public let visibleAnswer: String?
+    public let unexecutedPreview: UnexecutedReplyPreview?
+    public let parseErrors: [String]
+
+    public init(
+        content: String,
+        actions: [Action],
+        elapsed: TimeInterval,
+        httpStatus: Int,
+        visibleAnswer: String? = nil,
+        unexecutedPreview: UnexecutedReplyPreview? = nil,
+        parseErrors: [String] = []
+    ) {
+        self.content = content
+        self.actions = actions
+        self.elapsed = elapsed
+        self.httpStatus = httpStatus
+        self.visibleAnswer = visibleAnswer
+        self.unexecutedPreview = unexecutedPreview
+        self.parseErrors = parseErrors
+    }
 }
 
 public struct ModelStreamReply: Sendable {
@@ -388,7 +409,6 @@ public final class ModelClient {
             systemPrompt = fullSystemPrompt
         }
 
-        let modernFormat = minimalPrompt || stream || conversation != nil || screenshotDescription != nil
         var userText = "用户任务：\(task)\n"
         if minimalPrompt {
             if TaskStepBudget.isUnlimited(maxSteps) {
@@ -424,23 +444,19 @@ public final class ModelClient {
             if let localMemorySection {
                 userText += "\n" + localMemorySection + "\n"
             }
-            if modernFormat {
-                if stream {
-                    userText += "请按系统提示逐行输出行命令（每行一条，不要解释/计划；给用户的回答只放在 done <简短回答>）；复杂动作可使用兼容 JSON；每轮先看当前截图再决定动作，互不依赖的必要动作可一次输出多条（程序按到达顺序直接执行，动作之间不额外等待）；依赖前一步界面变化时先 wait 或结束本轮等新截图，不要盲发长串，也不要机械地每个小步骤只输出一条；一次只输出当前截图能确定的少量必要动作（通常 1~3 条），需要观察时及时停止输出等待下一轮新截图，绝不要一次输出几十上百条重复动作或长串 wait。"
-                } else {
-                    userText += "请按系统提示输出动作。"
+            if !history.isEmpty {
+                var trimmed = SessionHistory()
+                for entry in history {
+                    trimmed.append(entry)
                 }
+                if !trimmed.promptText.isEmpty {
+                    userText += "之前的执行记录（已裁剪）：\n" + trimmed.promptText + "\n"
+                }
+            }
+            if stream {
+                userText += "请按系统提示逐行输出行命令（每行一条，不要解释/计划；给用户的回答只放在 done <简短回答>）；每轮先看当前截图再决定动作，互不依赖的必要动作可一次输出多条（程序按到达顺序直接执行，动作之间不额外等待）；依赖前一步界面变化时先 wait 或结束本轮等新截图，不要盲发长串，也不要机械地每个小步骤只输出一条；一次只输出当前截图能确定的少量必要动作（通常 1~3 条），需要观察时及时停止输出等待下一轮新截图，绝不要一次输出几十上百条重复动作或长串 wait。"
             } else {
-                if !history.isEmpty {
-                    var trimmed = SessionHistory()
-                    for entry in history {
-                        trimmed.append(entry)
-                    }
-                    if !trimmed.promptText.isEmpty {
-                        userText += "之前的执行记录（已裁剪）：\n" + trimmed.promptText + "\n"
-                    }
-                }
-                userText += "请只输出 JSON 动作数组。"
+                userText += "请按系统提示输出动作。"
             }
         }
 
@@ -453,15 +469,11 @@ public final class ModelClient {
             ]
         ]
         var messages: [[String: Any]] = [["role": "system", "content": systemPrompt]]
-        if modernFormat {
-            if !minimalPrompt, let conversation {
-                // 历史仅作为用户侧参考文本注入；不使用 assistant 角色（部分兼容模型遇到 assistant 历史摘要会只输出 reasoning、content 为空）。
-                messages.append(contentsOf: conversation.messagesPayload())
-            }
-            messages.append(currentUserMessage)
-        } else {
-            messages.append(currentUserMessage)
+        if !minimalPrompt, let conversation {
+            // 历史仅作为用户侧参考文本注入；不使用 assistant 角色（部分兼容模型遇到 assistant 历史摘要会只输出 reasoning、content 为空）。
+            messages.append(contentsOf: conversation.messagesPayload())
         }
+        messages.append(currentUserMessage)
         var body: [String: Any] = [
             "model": config.model,
             "messages": messages,
@@ -664,22 +676,15 @@ public final class ModelClient {
                 } catch {
                     throw ModelError.invalidResponse(sanitize(error.localizedDescription, key: key))
                 }
-                let actions: [Action]
-                do {
-                    actions = try ActionParser.parse(content)
-                } catch let parseError as ActionParseError {
-                    // 系统提示已改为优先行命令；非流式入口（CLI ask/run/resume）保持兼容。
-                    if let lineActions = ModelClient.parseLineCommandActions(content) {
-                        actions = lineActions
-                    } else {
-                        throw ModelError.actionParse(parseError)
-                    }
-                }
+                let parsed = OfficialReplyParser.parse(content, step: step)
                 return ModelReply(
                     content: content,
-                    actions: actions,
+                    actions: parsed.actions,
                     elapsed: Date().timeIntervalSince(started),
-                    httpStatus: http.statusCode
+                    httpStatus: http.statusCode,
+                    visibleAnswer: parsed.visibleAnswer,
+                    unexecutedPreview: parsed.unexecutedPreview,
+                    parseErrors: parsed.parseErrors
                 )
             } catch let error as ModelError {
                 if case .cancelled = error { throw error }
@@ -1255,6 +1260,37 @@ public final class ModelClient {
             return ModelError.transport(sanitize(error.localizedDescription, key: key))
         }
 
+        func handleSSEEvents(_ events: [SSEParser.Event]) throws -> Bool {
+            for event in events {
+                switch event {
+                case .done:
+                    sawDone = true
+                    return true
+                case .error(let payload):
+                    throw ModelError.invalidResponse("模型流式错误: \(ModelClient.streamErrorSummary(payload))")
+                case .data(let payload):
+                    sawSSEData = true
+                    try processSSEPayload(
+                        payload,
+                        content: &content,
+                        reasoningChars: &reasoningChars,
+                        finishReason: &finishReason,
+                        onReasoningDelta: { totalCharacters in
+                            let now = Date()
+                            if timeToFirstOutput == nil {
+                                timeToFirstOutput = now.timeIntervalSince(attemptStarted)
+                            }
+                            activity.markReasoningOutput()
+                            activity.touchMeaningful()
+                            reportReasoningProgress(totalCharacters: totalCharacters)
+                        },
+                        onContentDelta: trackedDelta
+                    )
+                }
+            }
+            return false
+        }
+
         loop: for await signal in signals {
             if let expiredReason = activity.expired {
                 // 关键：超时后即使 signals 里还有已缓冲分片，也立即停止消费，避免继续执行排队动作。
@@ -1304,35 +1340,13 @@ public final class ModelClient {
                 }
                 raw.append(chunk)
                 let events = sse.feed(chunk)
-                for event in events {
-                    switch event {
-                    case .done:
-                        sawDone = true
+                do {
+                    if try handleSSEEvents(events) {
                         break loop
-                    case .data(let payload):
-                        sawSSEData = true
-                        do {
-                            try processSSEPayload(
-                                payload,
-                                content: &content,
-                                reasoningChars: &reasoningChars,
-                                finishReason: &finishReason,
-                                onReasoningDelta: { totalCharacters in
-                                    let now = Date()
-                                    if timeToFirstOutput == nil {
-                                        timeToFirstOutput = now.timeIntervalSince(attemptStarted)
-                                    }
-                                    activity.markReasoningOutput()
-                                    activity.touchMeaningful()
-                                    reportReasoningProgress(totalCharacters: totalCharacters)
-                                },
-                                onContentDelta: trackedDelta
-                            )
-                        } catch {
-                            streamFailure = error
-                            break loop
-                        }
                     }
+                } catch {
+                    streamFailure = error
+                    break loop
                 }
             }
         }
@@ -1353,11 +1367,18 @@ public final class ModelClient {
             let snippet = sanitize(bodySnippet(non2xxBody), key: key)
             throw StreamAttemptFailure(error: ModelError.httpError(status: httpStatus, body: snippet), hadDelta: false)
         }
-        _ = sse.finish()
-        _ = sawDone
+        let tailEvents = sse.finish()
+        do {
+            _ = try handleSSEEvents(tailEvents)
+        } catch {
+            throw StreamAttemptFailure(
+                error: error,
+                hadDelta: !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            )
+        }
 
         // 兼容个别网关忽略 stream:true 直接返回普通 JSON 响应。
-        if content.isEmpty && !sawSSEData {
+        if content.isEmpty && !sawSSEData && !sawDone {
             let rawText = String(decoding: raw, as: UTF8.self)
             if let parsed = try? ModelClient.parseChatCompletionContent(Data(rawText.utf8)),
                !parsed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1387,7 +1408,91 @@ public final class ModelClient {
         )
     }
 
-    private func processSSEPayload(
+    /// 把 event:error/错误 JSON 载荷压成单行可展示摘要（最多 300 字符）。
+    public static func streamErrorSummary(_ payload: String) -> String {
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = trimmed.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
+            return sanitizeStreamErrorText(trimmed)
+        }
+        if let dict = object as? [String: Any] {
+            return streamErrorSummary(from: dict)
+        }
+        if let text = object as? String {
+            return sanitizeStreamErrorText(text)
+        }
+        return sanitizeStreamErrorText(trimmed)
+    }
+
+    private static func streamErrorSummary(from dict: [String: Any]) -> String {
+        if let errorValue = dict["error"] {
+            if let errorDict = errorValue as? [String: Any] {
+                if let message = errorDict["message"] {
+                    return sanitizeStreamErrorText(stringValue(message))
+                }
+                if let code = errorDict["code"], !(code is NSNull) {
+                    return sanitizeStreamErrorText(stringValue(code))
+                }
+                if let message = dict["message"] {
+                    return sanitizeStreamErrorText(stringValue(message))
+                }
+                return sanitizeStreamErrorText(String(describing: errorDict))
+            }
+            if let errorText = errorValue as? String {
+                return sanitizeStreamErrorText(errorText)
+            }
+            return sanitizeStreamErrorText(stringValue(errorValue))
+        }
+        if let message = dict["message"] {
+            return sanitizeStreamErrorText(stringValue(message))
+        }
+        if let code = dict["code"], !(code is NSNull) {
+            return sanitizeStreamErrorText(stringValue(code))
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: dict, options: []),
+           let text = String(data: data, encoding: .utf8) {
+            return sanitizeStreamErrorText(text)
+        }
+        return sanitizeStreamErrorText(String(describing: dict))
+    }
+
+    private static func stringValue(_ value: Any) -> String {
+        if value is NSNull { return "" }
+        if let text = value as? String { return text }
+        if let number = value as? NSNumber { return number.stringValue }
+        if let data = try? JSONSerialization.data(withJSONObject: value, options: []),
+           let text = String(data: data, encoding: .utf8) {
+            return text
+        }
+        return String(describing: value)
+    }
+
+    private static func sanitizeStreamErrorText(_ raw: String) -> String {
+        var flattened = ""
+        flattened.reserveCapacity(raw.count)
+        for scalar in raw.unicodeScalars {
+            if CharacterSet.controlCharacters.contains(scalar) || CharacterSet.newlines.contains(scalar) {
+                flattened.append(" ")
+            } else {
+                flattened.unicodeScalars.append(scalar)
+            }
+        }
+        let normalized = flattened.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        let text = normalized.isEmpty ? "未知错误" : normalized
+        guard text.count > 300 else { return text }
+        return String(text.prefix(299)) + "…"
+    }
+
+    private static func isErrorPayloadType(_ dict: [String: Any]) -> Bool {
+        let rawType = (dict["type"] as? String)
+            ?? (dict["errorType"] as? String)
+            ?? (dict["error_type"] as? String)
+            ?? ""
+        let lowered = rawType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lowered.contains("error") || lowered.contains("exception") || lowered == "failed" || lowered == "failure"
+    }
+
+    public func processSSEPayload(
         _ payload: String,
         content: inout String,
         reasoningChars: inout Int,
@@ -1404,14 +1509,18 @@ public final class ModelClient {
         guard let dict = object as? [String: Any] else {
             throw ModelError.invalidResponse("流式数据顶层不是对象")
         }
-        if let errorValue = dict["error"] {
-            let message = (errorValue as? [String: Any])?["message"] as? String
-                ?? (errorValue as? String)
-                ?? String(describing: errorValue)
-            throw ModelError.invalidResponse("模型流式错误: \(message)")
+        if dict["error"] != nil {
+            throw ModelError.invalidResponse("模型流式错误: \(ModelClient.streamErrorSummary(from: dict))")
         }
-        guard let choices = dict["choices"] as? [[String: Any]] else { return }
-        guard let choice = choices.first else { return }
+        let choices = dict["choices"] as? [[String: Any]] ?? []
+        guard let choice = choices.first else {
+            let hasCode = dict["code"] != nil && !(dict["code"] is NSNull)
+            let hasMessage = dict["message"] != nil && !(dict["message"] is NSNull)
+            if hasCode, hasMessage, ModelClient.isErrorPayloadType(dict) {
+                throw ModelError.invalidResponse("模型流式错误: \(ModelClient.streamErrorSummary(from: dict))")
+            }
+            return
+        }
         if let finish = choice["finish_reason"] as? String {
             finishReason = finish
         }

@@ -238,6 +238,51 @@ public struct SafetyGate: Equatable, Sendable {
                 return .block("相对移动距离过大或非法: dx=\(dx), dy=\(dy)")
             }
             return .allow
+        case .moveAxes(let xAxis, let yAxis):
+            for axis in [xAxis, yAxis] {
+                if case .relative(let delta)? = axis {
+                    guard delta.isFinite, abs(delta) <= 10_000 else {
+                        return .block("相对移动距离过大或非法: \(delta)（上限 10000pt）")
+                    }
+                } else if case .absolute(let value)? = axis {
+                    guard value.isFinite else { return .block("移动坐标非法: \(value)") }
+                }
+            }
+            let needsPointer = [xAxis, yAxis].contains { axis in
+                switch axis {
+                case .relative?, nil: return true
+                case .absolute?: return false
+                }
+            }
+            var pointer: CGPoint?
+            if needsPointer {
+                pointer = pointerLocation ?? context.pointerLocation
+                guard pointer != nil else {
+                    return .block("无法获取当前指针位置，请重新观察后重试 move")
+                }
+            }
+            let resolvedX: Double
+            switch xAxis {
+            case .absolute(let value)?:
+                resolvedX = value
+            case .relative(let delta)?:
+                resolvedX = Double(pointer!.x) + delta
+            case nil:
+                resolvedX = Double(pointer!.x)
+            }
+            let resolvedY: Double
+            switch yAxis {
+            case .absolute(let value)?:
+                resolvedY = value
+            case .relative(let delta)?:
+                resolvedY = Double(pointer!.y) + delta
+            case nil:
+                resolvedY = Double(pointer!.y)
+            }
+            guard resolvedX.isFinite, resolvedY.isFinite else {
+                return .block("move 最终坐标非法")
+            }
+            return checkDisplayBounds(x: resolvedX, y: resolvedY, context: context)
         case .drag(let fromX, let fromY, let toX, let toY):
             let first = checkBounds(x: fromX, y: fromY, context: context)
             if case .block = first { return first }
@@ -479,7 +524,7 @@ public enum RiskPolicy {
             return "AX 选中/弹出菜单/抬起窗口可能改变界面状态"
         case .axFocus:
             return "AX 聚焦元素可能切换输入焦点"
-        case .move, .moveRelative, .scroll, .wait, .inspect, .release, .taskStopped, .done,
+        case .move, .moveRelative, .moveAxes, .scroll, .wait, .inspect, .release, .taskStopped, .done,
              .clipboardRead, .screenshotRegion, .drawArrow, .drawText, .clearAnnotations, .clearAnnotationsOn,
              .invertScreen, .drawArrowStyled, .drawTextStyled, .drawLine, .drawRect, .drawEllipse,
              .drawHighlight, .drawPath, .drawPlatter, .drawArc, .drawAngle, .drawInk,
@@ -1460,7 +1505,7 @@ public struct PhysicalInputQuietGate: Equatable, Sendable {
              .confirmAction, .drag, .dragWithButton, .dragPath, .dragFromCursor, .holdMouse,
              .axPress, .axConfirm, .axSelect, .axShowMenu, .axRaiseWindow:
             return "click"
-        case .move, .moveRelative, .scroll:
+        case .move, .moveRelative, .moveAxes, .scroll:
             return "pointer"
         case .type, .key, .hold, .axSetValue:
             return "keyboard"
@@ -1883,6 +1928,8 @@ public final class InputExecutor {
                 detail = "would right_click -> 屏幕(\(fmt(x)), \(fmt(y)))"
             case .move(let x, let y):
                 detail = "would move -> 屏幕(\(fmt(x)), \(fmt(y)))"
+            case .moveAxes:
+                detail = "would \(mapped.summary)"
             case .drag(let fromX, let fromY, let toX, let toY):
                 detail = "would drag -> 屏幕(\(fmt(fromX)), \(fmt(fromY))) -> (\(fmt(toX)), \(fmt(toY)))"
             case .dragWithButton(let fromX, let fromY, let toX, let toY, let button):
@@ -2019,6 +2066,15 @@ public final class InputExecutor {
         case .move(let x, let y):
             postMouse(type: .mouseMoved, at: CGPoint(x: x, y: y), clickState: 0)
             return ExecutionRecord(action: action, outcome: .executed("move 屏幕(\(fmt(x)), \(fmt(y)))"))
+        case .moveAxes(let xAxis, let yAxis):
+            let current = environment.pointerLocationProvider()
+            let point = Self.resolveMoveAxes(xAxis, yAxis, current: current)
+            let recheck = safetyGate.checkDisplayPoint(point, context: context)
+            if case .block(let reason) = recheck {
+                return ExecutionRecord(action: action, outcome: .blocked(reason))
+            }
+            postMouse(type: .mouseMoved, at: point, clickState: 0)
+            return ExecutionRecord(action: action, outcome: .executed("move 屏幕(\(fmt(point.x)), \(fmt(point.y)))"))
         case .drag(let fromX, let fromY, let toX, let toY):
             let start = CGPoint(x: fromX, y: fromY)
             let end = CGPoint(x: toX, y: toY)
@@ -2429,6 +2485,20 @@ public final class InputExecutor {
         default:
             return ""
         }
+    }
+
+    private static func resolveMoveAxes(_ xAxis: MoveAxis?, _ yAxis: MoveAxis?, current: CGPoint) -> CGPoint {
+        func coordinate(_ axis: MoveAxis?, current: CGFloat) -> CGFloat {
+            switch axis {
+            case .absolute(let value): return CGFloat(value)
+            case .relative(let delta): return current + CGFloat(delta)
+            case nil: return current
+            }
+        }
+        return CGPoint(
+            x: coordinate(xAxis, current: current.x),
+            y: coordinate(yAxis, current: current.y)
+        )
     }
 
     private func fmt(_ value: Double) -> String {

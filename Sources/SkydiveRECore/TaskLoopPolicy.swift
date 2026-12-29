@@ -101,7 +101,7 @@ public enum TaskLoopPolicy {
              .confirmAction, .focus,
              .axPress, .axFocus, .axSetValue, .axSelect, .axShowMenu, .axConfirm, .axRaiseWindow:
             return true
-        case .move, .moveRelative, .release, .releaseMouse,
+        case .move, .moveRelative, .moveAxes, .release, .releaseMouse,
              .wait, .inspect,
              .clipboardRead, .clipboardWrite, .clipboardClear,
              .screenshotRegion,

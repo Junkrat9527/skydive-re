@@ -57,3 +57,5 @@ dist/
 
 # 本地 agent 任务输入/报告（个人任务摘要与审查记录，不提交）
 .agent-tasks/
+# 本地 agent 审查记录目录（与 .agent-tasks/ 同类，可能引用本机路径，不提交、不属于公开产品文件）
+.review/

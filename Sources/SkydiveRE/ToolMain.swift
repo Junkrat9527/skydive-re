@@ -620,7 +620,7 @@ struct SkydiveREMain {
         }
         print(PermissionService.formattedStatus())
         print(PermissionGuide.manualFullDiskAccessCLILine())
-        print("Input Monitoring（Ctrl + Shift 全局热键 / 旧版物理输入暂停兼容）: \(PhysicalInputPermission.isListeningAuthorized ? "已授权" : "未授权")")
+        print("Input Monitoring（Ctrl + Shift 全局热键 / 物理输入接管）: \(PhysicalInputPermission.isListeningAuthorized ? "已授权" : "未授权")")
         if !PhysicalInputPermission.isListeningAuthorized {
             print("提示: 请在 系统设置 → 隐私与安全性 → 输入监控 勾选 SkydiveRE.app，然后退出并重新打开 app（Ctrl + Shift 的轮询后端仍可工作）。")
         }
@@ -1077,6 +1077,44 @@ struct SkydiveREMain {
         let quietPeriodsEnabled = preferences.clickQuietPeriodMs > 0 || preferences.pointerQuietPeriodMs > 0 || preferences.keyboardQuietPeriodMs > 0
         if quietPeriodsEnabled { _ = physicalMonitor.start() }
         defer { physicalMonitor.stop() }
+        // 任务级执行器/复核器/安全门：跨轮保留 held 键鼠与复核状态，任务结束统一释放并清空。
+        let cliConfirmation = CLIConfirmationProvider(stop: stop)
+        let cliSafetyReviewer = ActionSafetyReviewer(
+            config: SafetyReviewConfig(
+                enabled: preferences.autoSafetyReviewEnabled,
+                strictness: preferences.safetyReviewStrictness
+            ),
+            modelReviewer: preferences.autoSafetyReviewEnabled ? ModelSafetyReviewAdapter(config: config) : nil
+        )
+        let executor = InputExecutor(
+            dryRun: dryRun,
+            safetyGate: gate,
+            mapper: CoordinateMapper(
+                imageWidth: 1,
+                imageHeight: 1,
+                screenBounds: CGRect(x: 0, y: 0, width: 1, height: 1)
+            ),
+            confirmationProvider: cliConfirmation,
+            confirmationTimeout: preferences.confirmationTimeoutSeconds,
+            config: InputExecutionConfig(settings: preferences),
+            environment: InputExecutorEnvironment(
+                lastPhysicalInputProvider: { physicalMonitor.lastPhysicalInputTimestamp() },
+                cancelProvider: { stop.shouldStop },
+                auditLog: { line in print(line) },
+                lastExternalTargetPIDProvider: { ExternalApplicationTracker.shared.lastPID() },
+                targetPIDAtPointProvider: { point in
+                    WindowTargetResolver.ownerPID(at: point, excluding: Int32(getpid()))
+                },
+                externalTargetObserver: { pid in ExternalApplicationTracker.shared.record(pid) }
+            ),
+            safetyReviewer: cliSafetyReviewer,
+            notesHandler: WorkspaceNotesActionHandler(workspace: workspace, taskID: workspaceRecord.id)
+        )
+        defer {
+            _ = executor.releaseAllHeldInputs()
+            executor.resetTaskState()
+            cliSafetyReviewer.reset()
+        }
 
         var history = SessionHistory()
         var axErrorPrinted = false
@@ -1198,34 +1236,8 @@ struct SkydiveREMain {
                 imageHeight: Double(frame.height),
                 screenBounds: frame.bounds
             )
-            let cliConfirmation = CLIConfirmationProvider(stop: stop)
-            let cliSafetyReviewer = ActionSafetyReviewer(
-                config: SafetyReviewConfig(
-                    enabled: preferences.autoSafetyReviewEnabled,
-                    strictness: preferences.safetyReviewStrictness
-                ),
-                modelReviewer: preferences.autoSafetyReviewEnabled ? ModelSafetyReviewAdapter(config: config) : nil
-            )
-            let executor = InputExecutor(
-                dryRun: dryRun,
-                safetyGate: gate,
-                mapper: mapper,
-                confirmationProvider: cliConfirmation,
-                confirmationTimeout: preferences.confirmationTimeoutSeconds,
-                config: InputExecutionConfig(settings: preferences),
-                environment: InputExecutorEnvironment(
-                    lastPhysicalInputProvider: { physicalMonitor.lastPhysicalInputTimestamp() },
-                    cancelProvider: { stop.shouldStop },
-                    auditLog: { line in print(line) },
-                    lastExternalTargetPIDProvider: { ExternalApplicationTracker.shared.lastPID() },
-                    targetPIDAtPointProvider: { point in
-                        WindowTargetResolver.ownerPID(at: point, excluding: Int32(getpid()))
-                    },
-                    externalTargetObserver: { pid in ExternalApplicationTracker.shared.record(pid) }
-                ),
-                safetyReviewer: cliSafetyReviewer,
-                notesHandler: WorkspaceNotesActionHandler(workspace: workspace, taskID: workspaceRecord.id)
-            )
+            // 任务级执行器跨轮复用；每轮只更新坐标映射器。
+            executor.mapper = mapper
 
             var stopRound = false
             var roundEndReason: String?
@@ -1249,7 +1261,13 @@ struct SkydiveREMain {
                     workspace.appendAudit(kind: "execution", message: line)
                     break
                 }
-                let record = executor.execute(action, index: index, total: actions.count)
+                let context = ActionExecutionContext(
+                    commandID: "r\(step)-c\(index + 1)",
+                    round: step,
+                    streamSeq: UInt64(index + 1),
+                    frameToken: nil
+                )
+                let record = executor.execute(action, index: index, total: actions.count, context: context)
                 printRecord(record, index: index, total: actions.count)
                 history.append("第\(step)轮 \(action.summary) -> \(outcomeText(record.outcome))")
                 if step > 1 { checkpoint.step = max(checkpoint.step, step - 1) }
@@ -1686,6 +1704,44 @@ struct SkydiveREMain {
         let quietPeriodsEnabled = runSettings.clickQuietPeriodMs > 0 || runSettings.pointerQuietPeriodMs > 0 || runSettings.keyboardQuietPeriodMs > 0
         if quietPeriodsEnabled { _ = physicalMonitor.start() }
         defer { physicalMonitor.stop() }
+        // 任务级执行器/复核器/安全门：恢复任务同样跨轮保留并统一收尾。
+        let safetyReviewer = ActionSafetyReviewer(
+            config: SafetyReviewConfig(
+                enabled: runSettings.autoSafetyReviewEnabled,
+                strictness: runSettings.safetyReviewStrictness
+            ),
+            modelReviewer: runSettings.autoSafetyReviewEnabled ? ModelSafetyReviewAdapter(config: config) : nil
+        )
+        let safetyGate = SafetyGate()
+        let executor = InputExecutor(
+            dryRun: dryRun,
+            safetyGate: safetyGate,
+            mapper: CoordinateMapper(
+                imageWidth: 1,
+                imageHeight: 1,
+                screenBounds: CGRect(x: 0, y: 0, width: 1, height: 1)
+            ),
+            confirmationProvider: CLIConfirmationProvider(stop: stop),
+            confirmationTimeout: runSettings.confirmationTimeoutSeconds,
+            config: InputExecutionConfig(settings: runSettings),
+            environment: InputExecutorEnvironment(
+                lastPhysicalInputProvider: { physicalMonitor.lastPhysicalInputTimestamp() },
+                cancelProvider: { stop.shouldStop },
+                auditLog: { line in print(line) },
+                lastExternalTargetPIDProvider: { ExternalApplicationTracker.shared.lastPID() },
+                targetPIDAtPointProvider: { point in
+                    WindowTargetResolver.ownerPID(at: point, excluding: Int32(getpid()))
+                },
+                externalTargetObserver: { pid in ExternalApplicationTracker.shared.record(pid) }
+            ),
+            safetyReviewer: safetyReviewer,
+            notesHandler: WorkspaceNotesActionHandler(workspace: workspace, taskID: taskID)
+        )
+        defer {
+            _ = executor.releaseAllHeldInputs()
+            executor.resetTaskState()
+            safetyReviewer.reset()
+        }
 
         var history = SessionHistory()
         for entry in plan.history { history.append(entry) }
@@ -1803,34 +1859,8 @@ struct SkydiveREMain {
                 imageHeight: Double(frame.height),
                 screenBounds: frame.bounds
             )
-            let safetyReviewer = ActionSafetyReviewer(
-                config: SafetyReviewConfig(
-                    enabled: runSettings.autoSafetyReviewEnabled,
-                    strictness: runSettings.safetyReviewStrictness
-                ),
-                modelReviewer: runSettings.autoSafetyReviewEnabled ? ModelSafetyReviewAdapter(config: config) : nil
-            )
-            let safetyGate = SafetyGate()
-            let executor = InputExecutor(
-                dryRun: dryRun,
-                safetyGate: safetyGate,
-                mapper: mapper,
-                confirmationProvider: CLIConfirmationProvider(stop: stop),
-                confirmationTimeout: runSettings.confirmationTimeoutSeconds,
-                config: InputExecutionConfig(settings: runSettings),
-                environment: InputExecutorEnvironment(
-                    lastPhysicalInputProvider: { physicalMonitor.lastPhysicalInputTimestamp() },
-                    cancelProvider: { stop.shouldStop },
-                    auditLog: { line in print(line) },
-                    lastExternalTargetPIDProvider: { ExternalApplicationTracker.shared.lastPID() },
-                    targetPIDAtPointProvider: { point in
-                        WindowTargetResolver.ownerPID(at: point, excluding: Int32(getpid()))
-                    },
-                    externalTargetObserver: { pid in ExternalApplicationTracker.shared.record(pid) }
-                ),
-                safetyReviewer: safetyReviewer,
-                notesHandler: WorkspaceNotesActionHandler(workspace: workspace, taskID: taskID)
-            )
+            // 任务级执行器跨轮复用；每轮只更新坐标映射器。
+            executor.mapper = mapper
 
             var stopRound = false
             var roundEndReason: String?
@@ -1853,7 +1883,13 @@ struct SkydiveREMain {
                     workspace.appendAudit(kind: "execution", message: line)
                     break
                 }
-                let record = executor.execute(action, index: index, total: actions.count)
+                let context = ActionExecutionContext(
+                    commandID: "r\(step)-c\(index + 1)",
+                    round: step,
+                    streamSeq: UInt64(index + 1),
+                    frameToken: nil
+                )
+                let record = executor.execute(action, index: index, total: actions.count, context: context)
                 printRecord(record, index: index, total: actions.count)
                 history.append("第\(step)轮 \(action.summary) -> \(outcomeText(record.outcome))")
                 if step > 1 { cp.step = max(cp.step, step - 1) }

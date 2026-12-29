@@ -7,6 +7,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -78,6 +79,12 @@ def make_handler(state, recorder):
             recorder.write(seq, parsed.path, body)
             if state.scenario == "s1_sse":
                 self._serve_s1_sse(seq)
+            elif state.scenario == "s2_confirm":
+                self._serve_s2_confirm(seq)
+            elif state.scenario == "s2_hold":
+                self._serve_s2_hold(seq)
+            elif state.scenario == "s2_physical":
+                self._serve_s2_physical(seq)
             elif state.scenario in SCENARIOS:
                 self._send_json(
                     501,
@@ -110,6 +117,34 @@ def make_handler(state, recorder):
         def _write_sse(self, text):
             self.wfile.write(text.encode("utf-8"))
             self.wfile.flush()
+
+        def _write_content_chunk(self, content):
+            payload = json.dumps(
+                {"choices": [{"delta": {"content": content}}]},
+                ensure_ascii=False,
+            )
+            self._write_sse("data: " + payload + "\n\n")
+
+        def _finish_sse(self):
+            self._write_sse(
+                'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+            )
+            self._write_sse("data: [DONE]\n\n")
+            self.close_connection = True
+
+        def _serve_scenario_content(self, content):
+            self._start_sse()
+            self._write_content_chunk(content)
+            self._finish_sse()
+
+        def _serve_unexpected(self, actor, seq):
+            self._start_sse()
+            payload = json.dumps(
+                {"error": {"message": actor + "_unexpected_request_" + str(seq)}},
+                ensure_ascii=False,
+            )
+            self._write_sse("event: error\ndata: " + payload + "\n\n")
+            self.close_connection = True
 
         def _serve_s1_sse(self, seq):
             if seq == 1:
@@ -165,6 +200,44 @@ def make_handler(state, recorder):
             )
             self._write_sse("event: error\ndata: " + payload + "\n\n")
             self.close_connection = True
+
+        def _serve_s2_confirm(self, seq):
+            if seq != 1:
+                self._serve_unexpected("s2_confirm", seq)
+                return
+            self._start_sse()
+            self._write_content_chunk("confirm at=10,20\n")
+            # 同流继续消费：确认面板等待 800ms 后由模型 cancelConfirmation 取消。
+            time.sleep(0.8)
+            self._write_content_chunk("cancelConfirmation\n")
+            self._finish_sse()
+
+        def _serve_s2_hold(self, seq):
+            contents = {
+                1: "hold key=shift\nhold button=left\nwait 50ms\n",
+                2: "release\ndone s2_hold 通过\n",
+                3: "hold key=shift\nhold button=left\nwait 3000ms\n",
+                4: "hold key=shift\nhold button=left\nconfirm at=10,20\n",
+                5: "hold key=shift\nhold button=left\nwait 3000ms\n",
+                6: "done s2_hold 切换完成\n",
+                7: "hold key=shift\nhold button=left\nwait 3000ms\n",
+            }
+            content = contents.get(seq)
+            if content is None:
+                self._serve_unexpected("s2_hold", seq)
+                return
+            self._serve_scenario_content(content)
+
+        def _serve_s2_physical(self, seq):
+            if seq == 1:
+                self._serve_scenario_content(
+                    "hold key=shift\nwait 3000ms\nkey a\ndone s2_physical 通过\n",
+                )
+                return
+            if seq == 2:
+                self._serve_scenario_content("done s2_physical 通过\n")
+                return
+            self._serve_unexpected("s2_physical", seq)
 
     return Handler
 

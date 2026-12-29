@@ -582,6 +582,8 @@ public protocol ConfirmationProviding: AnyObject {
     func confirm(action: Action, reason: String, timeoutSeconds: TimeInterval) -> ConfirmationResult
     /// 带自定义标题的确认（用于「Guardian 安全复核」面板）；默认回退到 confirm。
     func confirm(action: Action, title: String, reason: String, timeoutSeconds: TimeInterval) -> ConfirmationResult
+    /// 携带 commandID / streamSeq 的确认请求；协议扩展默认转发到旧签名，兼容现有提供方。
+    func confirm(request: ConfirmationRequest) -> ConfirmationResult
     /// 取消当前等待中的确认面板；返回是否确实取消了 pending 确认。默认不支持（安全失败）。
     func cancelPendingConfirmation(reason: String) -> Bool
 }
@@ -589,6 +591,14 @@ public protocol ConfirmationProviding: AnyObject {
 public extension ConfirmationProviding {
     func confirm(action: Action, title: String, reason: String, timeoutSeconds: TimeInterval) -> ConfirmationResult {
         confirm(action: action, reason: reason, timeoutSeconds: timeoutSeconds)
+    }
+    func confirm(request: ConfirmationRequest) -> ConfirmationResult {
+        confirm(
+            action: request.action,
+            title: request.title,
+            reason: request.reason,
+            timeoutSeconds: request.timeoutSeconds
+        )
     }
     func cancelPendingConfirmation(reason: String) -> Bool {
         false
@@ -607,6 +617,11 @@ public enum ExecutionOutcome: Equatable, Sendable {
 public struct ExecutionRecord: Sendable {
     public let action: Action
     public let outcome: ExecutionOutcome
+
+    public init(action: Action, outcome: ExecutionOutcome) {
+        self.action = action
+        self.outcome = outcome
+    }
 }
 
 public struct ResolvedKey: Equatable, Sendable {
@@ -1139,7 +1154,7 @@ public enum EventDeliveryPolicy {
         }
         // 目标已确认是前台应用时，键盘/文本走全局 HID 事件。
         // Chromium/Chrome、Safari 等浏览器会丢弃 CGEventPostToPid 键盘事件；全局 HID 在目标真正
-        // 前台聚焦后投递最可靠，且事件带 SyntheticEventMarker，不会被物理输入监听误判为暂停。
+        // 前台聚焦后投递最可靠，且事件带 SyntheticEventMarker，不会被物理输入监听误判为人工接管。
         if targetIsForeground {
             return EventDeliveryDecision(target: .global, note: "global(hid-foreground:\(pid))")
         }
@@ -1422,6 +1437,10 @@ public struct InputExecutorEnvironment {
     /// 激活后确认前台 PID 的轮询次数与间隔。
     public var focusConfirmationPollAttempts: Int
     public var focusConfirmationPollIntervalMicroseconds: UInt32
+    /// 当前帧所属显示器世代/显示器 ID（s3 帧新鲜度校验用；s2 仅建接口，默认 nil）。
+    public var captureIdentityProvider: (() -> CaptureIdentity?)?
+    /// 是否强制要求执行上下文携带帧令牌（生产 s3 打开；s2 默认关闭）。
+    public var requiresFreshFrameToken: Bool
 
     public init(
         safetyContextProvider: @escaping () -> SafetyContext = { SafetyContext.live() },
@@ -1442,7 +1461,9 @@ public struct InputExecutorEnvironment {
         applicationActivator: @escaping (Int32) -> Bool = { ApplicationFocus.activate(pid: $0) },
         externalTargetObserver: @escaping (Int32) -> Void = { _ in },
         focusConfirmationPollAttempts: Int = 8,
-        focusConfirmationPollIntervalMicroseconds: UInt32 = 25_000
+        focusConfirmationPollIntervalMicroseconds: UInt32 = 25_000,
+        captureIdentityProvider: (() -> CaptureIdentity?)? = nil,
+        requiresFreshFrameToken: Bool = false
     ) {
         self.safetyContextProvider = safetyContextProvider
         self.postEventAccessProvider = postEventAccessProvider
@@ -1463,6 +1484,8 @@ public struct InputExecutorEnvironment {
         self.externalTargetObserver = externalTargetObserver
         self.focusConfirmationPollAttempts = max(0, focusConfirmationPollAttempts)
         self.focusConfirmationPollIntervalMicroseconds = focusConfirmationPollIntervalMicroseconds
+        self.captureIdentityProvider = captureIdentityProvider
+        self.requiresFreshFrameToken = requiresFreshFrameToken
     }
 }
 
@@ -1589,7 +1612,7 @@ public enum SystemInspector {
         if let selected = ScreenCaptureService.resolveDisplay() {
             parts.append("selectedDisplay=\(ScreenshotContext.summary(selected))")
         }
-        parts.append("confirmTimeout=60s")
+        parts.append("confirmTimeout=\(ConfirmationRequest.defaultTimeoutNumberText)s")
         if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             parts.append("query=\(query)")
         }
@@ -1599,6 +1622,8 @@ public enum SystemInspector {
 
 /// 最小动作执行器：CGEventPost 注入鼠标/键盘；--dry-run 只检查与打印，不注入。
 public final class InputExecutor {
+    public static let defaultConfirmationTimeout: TimeInterval = ConfirmationRequest.defaultTimeoutSeconds
+
     public var dryRun: Bool
     public var safetyGate: SafetyGate
     public var mapper: CoordinateMapper
@@ -1617,9 +1642,8 @@ public final class InputExecutor {
     public var annotationHandler: AnnotationActionHandling
     /// AX 服务（默认使用系统 AXBackend；离线自测可注入 fake backend）。
     public var accessibilityService: AccessibilityService
-    private var heldKeys: [(keyCode: CGKeyCode, flags: CGEventFlags, target: EventDeliveryTarget)] = []
-    private var heldKeyNames: [CGKeyCode: String] = [:]
-    private var heldMouseButtons: [String] = []
+    private let heldRegistry = HeldInputRegistry()
+    private let eventLock = NSRecursiveLock()
     private var confirmationRepeatGuard = ConfirmationRepeatGuard()
     private var lastClickedTargetPID: Int32?
     private var lastExternalTargetPID: Int32?
@@ -1629,18 +1653,104 @@ public final class InputExecutor {
         confirmationRepeatGuard.reset()
     }
 
+    /// 任务结束/取消时重置任务级安全状态（安全复核累积文本/修饰键 + 确认拒绝记忆）；键鼠释放由 releaseAllHeldInputs 负责。
+    public func resetTaskState() {
+        confirmationRepeatGuard.reset()
+        safetyReviewer.reset()
+    }
+
+    /// 当前保持/瞬态按下的键鼠快照（供自测与 e2e 观察）。
+    public func heldInputSnapshot() -> HeldInputSnapshot {
+        heldRegistry.snapshot()
+    }
+
+    /// 确认放行后重新采集安全上下文：重跑 SafetyGate，并对坐标类动作再做一次有效显示器边界检查。
+    private func recheckSafetyAfterApproval(action: Action, mapped: Action, index: Int, total: Int) -> String? {
+        let fresh = environment.safetyContextProvider()
+        let pointer = environment.pointerLocationProvider()
+        if case .block(let reason) = safetyGate.evaluate(
+            action: mapped,
+            index: index,
+            total: total,
+            context: fresh,
+            pointerLocation: pointer
+        ) {
+            return reason
+        }
+        func checkPoint(_ x: Double, _ y: Double) -> String? {
+            if case .block(let reason) = safetyGate.checkDisplayPoint(CGPoint(x: x, y: y), context: fresh) {
+                return reason
+            }
+            return nil
+        }
+        switch mapped {
+        case .click(let x, let y), .doubleClick(let x, let y), .rightClick(let x, let y),
+             .middleClick(let x, let y), .clickCount(let x, let y, _, _, _),
+             .confirmAction(let x, let y, _), .move(let x, let y):
+            return checkPoint(x, y)
+        case .drag(let fromX, let fromY, let toX, let toY):
+            return checkPoint(fromX, fromY) ?? checkPoint(toX, toY)
+        case .dragWithButton(let fromX, let fromY, let toX, let toY, _):
+            return checkPoint(fromX, fromY) ?? checkPoint(toX, toY)
+        case .dragPath(let points, _):
+            for point in points {
+                if let reason = checkPoint(Double(point.x), Double(point.y)) { return reason }
+            }
+            return nil
+        case .clickAtCursor:
+            return checkPoint(Double(pointer.x), Double(pointer.y))
+        case .dragFromCursor(let toX, let toY, let dx, let dy, _):
+            if let toX, let toY { return checkPoint(toX, toY) }
+            if let dx, let dy {
+                return checkPoint(Double(pointer.x) + dx, Double(pointer.y) + dy)
+            }
+            return nil
+        case .moveRelative(let dx, let dy):
+            return checkPoint(Double(pointer.x) + dx, Double(pointer.y) + dy)
+        default:
+            return nil
+        }
+    }
+
+    /// 任意线程可调、幂等：释放模型 hold 的键鼠与执行中瞬态 down，并清空登记表。
+    @discardableResult
+    public func releaseAllHeldInputs() -> ReleaseReport {
+        eventLock.lock()
+        defer { eventLock.unlock() }
+        let batch = heldRegistry.takeAllForRelease()
+        for record in batch.heldKeys + batch.transientKeys {
+            postKeyUp(
+                keyCode: record.keyCode,
+                flags: record.flags,
+                delivery: decisionForHeldTarget(record.target)
+            )
+        }
+        let point = environment.pointerLocationProvider()
+        for button in batch.heldMouseButtons + batch.transientMouseButtons {
+            let (_, upType, cgButton) = mouseTypes(for: button)
+            deliverMouse(type: upType, at: point, clickState: 1, button: cgButton)
+        }
+        return ReleaseReport(
+            heldKeys: batch.heldKeys.count,
+            heldMouseButtons: batch.heldMouseButtons.count,
+            transientKeys: batch.transientKeys.count,
+            transientMouseButtons: batch.transientMouseButtons.count
+        )
+    }
+
     /// 返回当前真实保持的修饰键/鼠标键 + 系统事件状态中的修饰键（去重、保持顺序）。
     public func heldModifierSnapshot(includeSystemFlags: Bool = true) -> [String] {
         var result: [String] = []
         func append(_ value: String) {
             if !value.isEmpty, !result.contains(value) { result.append(value) }
         }
-        for held in heldKeys {
-            if let raw = heldKeyNames[held.keyCode], let name = HeldModifierSnapshot.normalizeModifierName(raw) {
+        let snapshot = heldRegistry.snapshot()
+        for raw in snapshot.keys {
+            if let name = HeldModifierSnapshot.normalizeModifierName(raw) {
                 append(name)
             }
         }
-        for button in heldMouseButtons { append("mouse:\(button)") }
+        for button in snapshot.mouseButtons { append("mouse:\(button)") }
         if includeSystemFlags {
             for name in HeldModifierSnapshot.currentSystemModifiers() { append(name) }
         }
@@ -1671,7 +1781,7 @@ public final class InputExecutor {
         safetyGate: SafetyGate = SafetyGate(),
         mapper: CoordinateMapper,
         confirmationProvider: ConfirmationProviding? = nil,
-        confirmationTimeout: TimeInterval = 60,
+        confirmationTimeout: TimeInterval = InputExecutor.defaultConfirmationTimeout,
         config: InputExecutionConfig = InputExecutionConfig(),
         keyboardLayout: KeyboardLayoutMapper = KeyboardLayoutMapper.shared,
         environment: InputExecutorEnvironment = InputExecutorEnvironment(),
@@ -1689,7 +1799,7 @@ public final class InputExecutor {
         self.safetyGate = safetyGate
         self.mapper = mapper
         self.confirmationProvider = confirmationProvider
-        self.confirmationTimeout = confirmationTimeout
+        self.confirmationTimeout = ConfirmationRequest.normalizedTimeout(confirmationTimeout)
         self.config = config
         self.safetyReviewer = safetyReviewer ?? ActionSafetyReviewer(
             config: SafetyReviewConfig(
@@ -1700,7 +1810,7 @@ public final class InputExecutor {
         self.keyboardLayout = keyboardLayout
         self.environment = environment
         // 使用进程私有事件源 + 自定义标记；不要用 .hidSystemState，否则本 App 注入的点击/按键
-        // 会被物理输入监听误判为真实用户输入并自动暂停任务。
+        // 会被物理输入监听误判为真实用户输入并误触发接管。
         self.eventSource = CGEventSource(stateID: .privateState)
     }
 
@@ -1720,6 +1830,18 @@ public final class InputExecutor {
     }
 
     public func execute(_ action: Action, index: Int, total: Int) -> ExecutionRecord {
+        execute(action, index: index, total: total, context: nil)
+    }
+
+    /// 队列消费者入口：由 QueuedAction 构造 ActionExecutionContext 后进入统一执行路径。
+    public func executeQueued(_ queued: QueuedAction, index: Int, total: Int) -> ExecutionRecord {
+        execute(queued.action, index: index, total: total, context: ActionExecutionContext(queuedAction: queued))
+    }
+
+    public func execute(_ action: Action, index: Int, total: Int, context executionContext: ActionExecutionContext?) -> ExecutionRecord {
+        if environment.requiresFreshFrameToken, executionContext?.frameToken == nil {
+            return ExecutionRecord(action: action, outcome: .failed("截图已过期：缺少帧令牌，请重新观察"))
+        }
         let context = environment.safetyContextProvider()
         let mapped = mapper.mapAction(action)
         let pointer = environment.pointerLocationProvider()
@@ -1774,14 +1896,25 @@ public final class InputExecutor {
             }
             let reason = "规则 [\(finding.ruleID)]：\(finding.reason)。允许一次仅执行本次动作；超时自动拒绝。"
             environment.auditLog("[safety] Guardian 安全复核等待用户决定: rule=\(finding.ruleID)")
+            let timeout = ConfirmationRequest.normalizedTimeout(confirmationTimeout)
             let confirmation = provider.confirm(
-                action: action,
-                title: confirmationTitle,
-                reason: reason,
-                timeoutSeconds: confirmationTimeout
+                request: ConfirmationRequest(
+                    commandID: executionContext?.commandID ?? "r0-c0",
+                    streamSeq: executionContext?.streamSeq ?? 0,
+                    action: action,
+                    title: confirmationTitle,
+                    reason: reason,
+                    timeoutSeconds: timeout
+                )
             )
             switch confirmation {
             case .allowOnce:
+                if let recheck = recheckSafetyAfterApproval(action: action, mapped: mapped, index: index, total: total) {
+                    let message = "放行后安全复核未通过：\(recheck)"
+                    emitSafetyLifecycle(.finished, kind: .guardianApproval, checkID: reviewCheckID, action: action, outcome: .blocked, explanation: message)
+                    environment.auditLog("[safety] \(message)")
+                    return ExecutionRecord(action: action, outcome: .blocked(message))
+                }
                 confirmationRepeatGuard.recordAllowed(action: action, title: confirmationTitle)
                 emitSafetyLifecycle(.finished, kind: .guardianApproval, checkID: reviewCheckID, action: action, outcome: .allowed, explanation: "allowed once")
                 environment.auditLog("[safety] Guardian 安全复核已允许一次: rule=\(finding.ruleID)")
@@ -1825,11 +1958,16 @@ public final class InputExecutor {
                 return ExecutionRecord(action: action, outcome: .blocked(message))
             }
             environment.auditLog("[confirm] 等待用户确认: \(summary)")
+            let timeout = ConfirmationRequest.normalizedTimeout(confirmationTimeout)
             let confirmation = provider.confirm(
-                action: action,
-                title: confirmTitle,
-                reason: "模型请求在屏幕(\(fmt(x)), \(fmt(y)))执行确认点击。允许一次仅执行本次点击；取消或超时将不点击。",
-                timeoutSeconds: confirmationTimeout
+                request: ConfirmationRequest(
+                    commandID: executionContext?.commandID ?? "r0-c0",
+                    streamSeq: executionContext?.streamSeq ?? 0,
+                    action: action,
+                    title: confirmTitle,
+                    reason: "模型请求在屏幕(\(fmt(x)), \(fmt(y)))执行确认点击。允许一次仅执行本次点击；取消或超时将不点击。",
+                    timeoutSeconds: timeout
+                )
             )
             switch confirmation {
             case .cancel(let cancelReason):
@@ -1840,6 +1978,12 @@ public final class InputExecutor {
                 return ExecutionRecord(action: action, outcome: .blocked(message))
             case .allowOnce:
                 confirmationRepeatGuard.recordAllowed(action: action, title: confirmTitle)
+                if let recheck = recheckSafetyAfterApproval(action: action, mapped: mapped, index: index, total: total) {
+                    let message = "放行后安全复核未通过：\(recheck)"
+                    emitSafetyLifecycle(.finished, kind: .interactiveConfirmation, checkID: confirmCheckID, action: action, outcome: .blocked, explanation: message)
+                    environment.auditLog("[confirm] \(message)")
+                    return ExecutionRecord(action: action, outcome: .blocked(message))
+                }
                 guard environment.postEventAccessProvider() else {
                     let message = "confirm 已确认但缺少辅助功能/输入监控权限，未点击"
                     emitSafetyLifecycle(.finished, kind: .interactiveConfirmation, checkID: confirmCheckID, action: action, outcome: .unavailable, explanation: message)
@@ -1853,6 +1997,12 @@ public final class InputExecutor {
                 if environment.cancelProvider() {
                     let message = "confirm 已取消：任务已停止（未点击）"
                     emitSafetyLifecycle(.finished, kind: .interactiveConfirmation, checkID: confirmCheckID, action: action, outcome: .cancelled, explanation: message)
+                    environment.auditLog("[confirm] \(message)")
+                    return ExecutionRecord(action: action, outcome: .blocked(message))
+                }
+                if let recheck = recheckSafetyAfterApproval(action: action, mapped: mapped, index: index, total: total) {
+                    let message = "放行后安全复核未通过：\(recheck)"
+                    emitSafetyLifecycle(.finished, kind: .interactiveConfirmation, checkID: confirmCheckID, action: action, outcome: .blocked, explanation: message)
                     environment.auditLog("[confirm] \(message)")
                     return ExecutionRecord(action: action, outcome: .blocked(message))
                 }
@@ -2117,7 +2267,9 @@ public final class InputExecutor {
         case .type(let text):
             let prepared = keyboardDelivery(for: action)
             guard let delivery = prepared.delivery else { return prepared.failure! }
-            typeText(text, delivery: delivery)
+            guard typeText(text, delivery: delivery) else {
+                return ExecutionRecord(action: action, outcome: .blocked("任务已取消（type 已中断，已补发按键 up）"))
+            }
             return ExecutionRecord(action: action, outcome: .executed("type \(text.count) 字符 delivery=\(delivery.note)"))
         case .key(let name):
             guard let resolved = KeyMap.resolve(name, layout: keyboardLayout) else {
@@ -2125,7 +2277,9 @@ public final class InputExecutor {
             }
             let prepared = keyboardDelivery(for: action)
             guard let delivery = prepared.delivery else { return prepared.failure! }
-            postKey(keyCode: resolved.keyCode, flags: resolved.flags, delivery: delivery)
+            guard postKey(keyCode: resolved.keyCode, flags: resolved.flags, delivery: delivery, name: name) else {
+                return ExecutionRecord(action: action, outcome: .blocked("任务已取消（key 未执行）"))
+            }
             return ExecutionRecord(action: action, outcome: .executed("key \(name) [code=\(resolved.keyCode) flags=\(resolved.flags.rawValue)] delivery=\(delivery.note)"))
         case .hold(let name):
             guard let resolved = KeyMap.resolve(name, layout: keyboardLayout) else {
@@ -2133,39 +2287,41 @@ public final class InputExecutor {
             }
             let prepared = keyboardDelivery(for: action)
             guard let delivery = prepared.delivery else { return prepared.failure! }
+            eventLock.lock()
+            heldRegistry.registerHeldKey(HeldKeyRecord(
+                keyCode: resolved.keyCode,
+                flags: resolved.flags,
+                target: delivery.target,
+                name: name
+            ))
             postKeyDown(keyCode: resolved.keyCode, flags: resolved.flags, delivery: delivery)
-            if !heldKeys.contains(where: { $0.keyCode == resolved.keyCode }) {
-                heldKeys.append((resolved.keyCode, resolved.flags, delivery.target))
-            }
-            heldKeyNames[resolved.keyCode] = name
+            eventLock.unlock()
             return ExecutionRecord(action: action, outcome: .executed("hold \(name) delivery=\(delivery.note)"))
         case .release(let name):
+            eventLock.lock()
+            defer { eventLock.unlock() }
             if let name {
                 guard let resolved = KeyMap.resolve(name, layout: keyboardLayout) else {
                     return ExecutionRecord(action: action, outcome: .failed("未知按键名: \(name)"))
                 }
-                let stored = heldKeys.first(where: { $0.keyCode == resolved.keyCode })?.target
+                let stored = heldRegistry.heldKey(keyCode: resolved.keyCode)?.target
                 let delivery = stored.map(decisionForHeldTarget) ?? deliveryDecision()
                 postKeyUp(keyCode: resolved.keyCode, flags: resolved.flags, delivery: delivery)
-                heldKeys.removeAll { $0.keyCode == resolved.keyCode }
-                heldKeyNames.removeValue(forKey: resolved.keyCode)
+                _ = heldRegistry.removeHeldKey(keyCode: resolved.keyCode)
                 return ExecutionRecord(action: action, outcome: .executed("release \(name) delivery=\(delivery.note)"))
             }
-            let released = heldKeys
+            let released = heldRegistry.takeAllHeldKeys()
             for held in released {
                 let delivery = decisionForHeldTarget(held.target)
                 postKeyUp(keyCode: held.keyCode, flags: held.flags, delivery: delivery)
             }
-            heldKeys.removeAll()
-            heldKeyNames.removeAll()
             // 官方 v1 `release` 无参数清除全部保持状态：本地同时释放保持的鼠标键。
             let point = environment.pointerLocationProvider()
-            let releasedMouseButtons = heldMouseButtons
+            let releasedMouseButtons = heldRegistry.takeAllHeldMouseButtons()
             for button in releasedMouseButtons {
                 let (_, upType, cgButton) = mouseTypes(for: button)
                 postMouse(type: upType, at: point, clickState: 1, button: cgButton)
             }
-            heldMouseButtons.removeAll()
             let mouseNote = releasedMouseButtons.isEmpty ? "" : ", mouse \(releasedMouseButtons.count)"
             return ExecutionRecord(action: action, outcome: .executed("release all (\(released.count)\(mouseNote))"))
         case .middleClick(let x, let y):
@@ -2243,8 +2399,21 @@ public final class InputExecutor {
             guard let first = points.first, let last = points.last else {
                 return ExecutionRecord(action: action, outcome: .failed("drag_path 路径为空"))
             }
+            if environment.cancelProvider() {
+                return ExecutionRecord(action: action, outcome: .blocked("任务已取消（drag_path 开始前已中断）"))
+            }
             postMouse(type: .mouseMoved, at: first, clickState: 0)
             sleepMicroseconds(20_000)
+            if environment.cancelProvider() {
+                return ExecutionRecord(action: action, outcome: .blocked("任务已取消（drag_path 开始前已中断）"))
+            }
+            var mouseReleased = false
+            func releaseMouse(at point: CGPoint) {
+                guard !mouseReleased else { return }
+                mouseReleased = true
+                postMouse(type: .leftMouseUp, at: point, clickState: 1)
+            }
+            defer { releaseMouse(at: last) }
             postMouse(type: .leftMouseDown, at: first, clickState: 1)
             let totalMs = max(50, min(30_000, durationMs))
             let segments = max(1, points.count - 1)
@@ -2255,29 +2424,39 @@ public final class InputExecutor {
                 for step in 1...8 {
                     let t = CGFloat(step) / 8.0
                     let p = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+                    if environment.cancelProvider() {
+                        releaseMouse(at: p)
+                        return ExecutionRecord(action: action, outcome: .blocked("任务已取消（drag_path 已中断，已补发 mouse up）"))
+                    }
                     postMouse(type: .leftMouseDragged, at: p, clickState: 1)
                     sleepMicroseconds(perSegmentUs)
                 }
             }
-            postMouse(type: .leftMouseUp, at: last, clickState: 1)
+            if environment.cancelProvider() {
+                releaseMouse(at: last)
+                return ExecutionRecord(action: action, outcome: .blocked("任务已取消（drag_path 已中断，已补发 mouse up）"))
+            }
+            releaseMouse(at: last)
             return ExecutionRecord(action: action, outcome: .executed("drag_path 屏幕(\(fmt(last.x)), \(fmt(last.y)))"))
         case .holdMouse(let button):
             let point = environment.pointerLocationProvider()
             let (downType, _, cgButton) = mouseTypes(for: button)
+            eventLock.lock()
             postMouse(type: downType, at: point, clickState: 1, button: cgButton)
-            if !heldMouseButtons.contains(button) { heldMouseButtons.append(button) }
+            heldRegistry.promoteTransientMouseToHeld(button)
+            eventLock.unlock()
             return ExecutionRecord(action: action, outcome: .executed("mouse_button_hold \(button)"))
         case .releaseMouse(let button):
+            eventLock.lock()
+            defer { eventLock.unlock() }
             let point = environment.pointerLocationProvider()
-            let buttons = button.map { [$0] } ?? heldMouseButtons
+            let buttons = button.map { [$0] } ?? heldRegistry.takeAllHeldMouseButtons()
             for b in buttons {
                 let (_, upType, cgButton) = mouseTypes(for: b)
                 postMouse(type: upType, at: point, clickState: 1, button: cgButton)
             }
             if let button {
-                heldMouseButtons.removeAll { $0 == button }
-            } else {
-                heldMouseButtons.removeAll()
+                _ = heldRegistry.removeHeldMouse(button)
             }
             return ExecutionRecord(action: action, outcome: .executed("mouse_button_release \(button ?? "all")"))
         case .clipboardRead:
@@ -2318,7 +2497,9 @@ public final class InputExecutor {
             if normalized == "next_control" {
                 let prepared = keyboardDelivery(for: action)
                 guard let delivery = prepared.delivery else { return prepared.failure! }
-                postKey(keyCode: 48, flags: [], delivery: delivery)
+                guard postKey(keyCode: 48, flags: [], delivery: delivery, name: "tab") else {
+                    return ExecutionRecord(action: action, outcome: .blocked("任务已取消（focus 未执行）"))
+                }
                 return ExecutionRecord(action: action, outcome: .executed("focus next_control (Tab) delivery=\(delivery.note)"))
             }
             let outcome = FocusService.perform(target: target, appHint: app)
@@ -2881,9 +3062,32 @@ public final class InputExecutor {
         }
     }
 
-    private func postMouse(type: CGEventType, at point: CGPoint, clickState: Int64, button: CGMouseButton = .left) {
+    private func isMouseDownEvent(_ type: CGEventType) -> Bool {
+        type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
+    }
+
+    private func isMouseUpEvent(_ type: CGEventType) -> Bool {
+        type == .leftMouseUp || type == .rightMouseUp || type == .otherMouseUp
+    }
+
+    private func mouseButtonName(for type: CGEventType, fallback: CGMouseButton) -> String {
+        switch type {
+        case .rightMouseDown, .rightMouseUp: return "right"
+        case .otherMouseDown, .otherMouseUp: return "middle"
+        case .leftMouseDown, .leftMouseUp: return "left"
+        default:
+            switch fallback {
+            case .right: return "right"
+            case .center: return "middle"
+            default: return "left"
+            }
+        }
+    }
+
+    @discardableResult
+    private func deliverMouse(type: CGEventType, at point: CGPoint, clickState: Int64, button: CGMouseButton = .left) -> Bool {
         guard let event = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: point, mouseButton: button) else {
-            return
+            return false
         }
         SyntheticEventMarker.tag(event)
         if clickState > 0 {
@@ -2891,12 +3095,50 @@ public final class InputExecutor {
         }
         // 鼠标类始终走全局事件；坐标已由 CoordinateMapper 按上一轮多屏映射到全局屏幕点。
         environment.deliverer.deliver(event, to: .global)
+        return true
     }
 
-    private func postKey(keyCode: CGKeyCode, flags: CGEventFlags, delivery: EventDeliveryDecision) {
+    private func postMouse(type: CGEventType, at point: CGPoint, clickState: Int64, button: CGMouseButton = .left) {
+        let down = isMouseDownEvent(type)
+        let up = isMouseUpEvent(type)
+        guard down || up else {
+            _ = deliverMouse(type: type, at: point, clickState: clickState, button: button)
+            return
+        }
+        let name = mouseButtonName(for: type, fallback: button)
+        eventLock.lock()
+        defer { eventLock.unlock() }
+        guard let event = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: point, mouseButton: button) else {
+            return
+        }
+        SyntheticEventMarker.tag(event)
+        if clickState > 0 {
+            event.setIntegerValueField(.mouseEventClickState, value: clickState)
+        }
+        // down 发出前登记瞬态按下，up 发出后注销，保证任意线程释放都能补发 up。
+        if down { heldRegistry.registerTransientMouse(name) }
+        environment.deliverer.deliver(event, to: .global)
+        if up { heldRegistry.unregisterTransientMouse(name) }
+    }
+
+    @discardableResult
+    private func postKey(keyCode: CGKeyCode, flags: CGEventFlags, delivery: EventDeliveryDecision, name: String = "key") -> Bool {
+        if environment.cancelProvider() { return false }
+        eventLock.lock()
+        heldRegistry.registerTransientKey(HeldKeyRecord(
+            keyCode: keyCode,
+            flags: flags,
+            target: delivery.target,
+            name: name
+        ))
         postKeyDown(keyCode: keyCode, flags: flags, delivery: delivery)
+        eventLock.unlock()
         sleepMicroseconds(15_000)
+        eventLock.lock()
         postKeyUp(keyCode: keyCode, flags: flags, delivery: delivery)
+        heldRegistry.unregisterTransientKey(keyCode: keyCode, target: delivery.target)
+        eventLock.unlock()
+        return true
     }
 
     private func postKeyDown(keyCode: CGKeyCode, flags: CGEventFlags, delivery: EventDeliveryDecision) {
@@ -2913,7 +3155,18 @@ public final class InputExecutor {
             return
         }
         SyntheticEventMarker.tag(up)
-        up.flags = flags
+        // 修饰键抬起要清掉自身修饰位，否则 CGEventSource.flagsState 会残留按住状态。
+        let releaseMask: CGEventFlags
+        switch keyCode {
+        case 54, 55: releaseMask = .maskCommand
+        case 56, 60: releaseMask = .maskShift
+        case 57: releaseMask = .maskAlphaShift
+        case 58, 61: releaseMask = .maskAlternate
+        case 59, 62: releaseMask = .maskControl
+        case 63: releaseMask = .maskSecondaryFn
+        default: releaseMask = []
+        }
+        up.flags = CGEventFlags(rawValue: flags.rawValue & ~releaseMask.rawValue)
         environment.deliverer.deliver(up, to: delivery.target)
     }
 
@@ -2977,10 +3230,11 @@ public final class InputExecutor {
         unicode: String?,
         delivery: EventDeliveryDecision,
         delayUs: UInt32
-    ) {
+    ) -> Bool {
+        if environment.cancelProvider() { return false }
         guard let down = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: true),
               let up = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: false) else {
-            return
+            return true
         }
         SyntheticEventMarker.tag(down)
         SyntheticEventMarker.tag(up)
@@ -2995,28 +3249,45 @@ public final class InputExecutor {
                 }
             }
         }
+        eventLock.lock()
+        heldRegistry.registerTransientKey(HeldKeyRecord(
+            keyCode: keyCode,
+            flags: flags,
+            target: delivery.target,
+            name: "text"
+        ))
         environment.deliverer.deliver(down, to: delivery.target)
+        eventLock.unlock()
         sleepMicroseconds(delayUs)
+        eventLock.lock()
         environment.deliverer.deliver(up, to: delivery.target)
+        heldRegistry.unregisterTransientKey(keyCode: keyCode, target: delivery.target)
+        eventLock.unlock()
+        return true
     }
 
-    private func typeText(_ text: String, delivery: EventDeliveryDecision) {
+    @discardableResult
+    private func typeText(_ text: String, delivery: EventDeliveryDecision) -> Bool {
         let units = textInputUnits(for: text)
-        guard !units.isEmpty else { return }
+        guard !units.isEmpty else { return true }
         let delayUs = UInt32(max(0.0, min(100.0, config.textEventDelayMs)) * 1000.0)
         for (index, unit) in units.enumerated() {
+            if environment.cancelProvider() { return false }
+            let completed: Bool
             switch unit {
             case .key(let keyCode):
-                postTextKeyPair(keyCode: keyCode, flags: [], unicode: nil, delivery: delivery, delayUs: delayUs)
+                completed = postTextKeyPair(keyCode: keyCode, flags: [], unicode: nil, delivery: delivery, delayUs: delayUs)
             case .mapped(let keyCode, let flags, let string):
-                postTextKeyPair(keyCode: keyCode, flags: flags, unicode: string, delivery: delivery, delayUs: delayUs)
+                completed = postTextKeyPair(keyCode: keyCode, flags: flags, unicode: string, delivery: delivery, delayUs: delayUs)
             case .unicode(let string):
-                postTextKeyPair(keyCode: 0, flags: [], unicode: string, delivery: delivery, delayUs: delayUs)
+                completed = postTextKeyPair(keyCode: 0, flags: [], unicode: string, delivery: delivery, delayUs: delayUs)
             }
+            guard completed else { return false }
             if index < units.count - 1 {
                 sleepMicroseconds(delayUs)
             }
         }
+        return true
     }
 
     private func postScroll(dx: Double, dy: Double) {

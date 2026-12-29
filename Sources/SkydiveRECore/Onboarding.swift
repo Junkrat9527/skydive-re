@@ -47,7 +47,7 @@ public enum OnboardingStep: String, CaseIterable, Codable, Sendable {
                 "屏幕录制：抓取屏幕帧；未授权时无法截图与开始任务",
                 "辅助功能：用于公开 Accessibility API 查询/操作控件，以及键鼠事件注入",
                 "麦克风：仅语音输入需要；未授权时可继续用文字输入",
-                "输入监控：用于后台接收 Ctrl + Shift 说话热键与物理输入避让",
+                "输入监控：用于后台接收 Ctrl + Shift 说话热键与物理输入接管（打断当前轮并释放键鼠）",
                 "完全磁盘访问权限（可选）：仅读取桌面/文稿/下载等受保护目录时需要，需在系统设置手动开启"
             ]
         case .voice:

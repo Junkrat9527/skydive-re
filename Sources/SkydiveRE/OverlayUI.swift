@@ -281,6 +281,235 @@ final class ReasoningPillControl: NSControl {
 /// 阶段九 Composer 面板（Esc 由 GlassPanel.onEscape 统一处理）。
 final class ConfirmPanel: GlassPanel {}
 
+/// 单轮线程安全状态：SSE 消费线程与串行动作队列消费者并发读写，轮末 barrier 后由任务循环统一合并。
+final class RoundExecutionState: @unchecked Sendable {
+    struct Snapshot {
+        let abortReason: String?
+        let stopReason: String?
+        let taskStatus: String?
+        let finalMessage: String?
+        let waitingForUserReason: String?
+        let executedCount: Int
+        let executedActions: [Action]
+        let actionResults: [String]
+        let safeActionSummaries: [String]
+        let safeOutcomeSummaries: [String]
+        let historyLines: [String]
+        let visibleAnswer: String
+        let deferredProgressMessage: String?
+        let continuationNotes: [String]
+        let actionDurationMs: Double
+    }
+
+    private let lock = NSLock()
+    private var abortReasonValue: String?
+    private var stopReasonValue: String?
+    private var taskStatusValue: String?
+    private var finalMessageValue: String?
+    private var waitingForUserReasonValue: String?
+    private var executedCountValue = 0
+    private var executedActionsValue: [Action] = []
+    private var actionResultsValue: [String] = []
+    private var safeActionSummariesValue: [String] = []
+    private var safeOutcomeSummariesValue: [String] = []
+    private var historyLinesValue: [String] = []
+    private var visibleAnswerValue = ""
+    private var deferredProgressValue: String?
+    private var continuationNotesValue: [String] = []
+    private var actionDurationMsValue: Double = 0
+    /// 连续失败计数跨轮保留（任务级），与改造前的 StreamActionFailureRecovery 语义一致。
+    private let recoveryBox: LockedBox<StreamActionFailureRecovery>
+
+    init(recoveryBox: LockedBox<StreamActionFailureRecovery> = LockedBox(StreamActionFailureRecovery())) {
+        self.recoveryBox = recoveryBox
+    }
+
+    var abortReason: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return abortReasonValue
+    }
+
+    /// 是否应立即丢弃尚未执行的排队动作；可恢复解析错误/截断/预览/解析错误不阻断错误前已入队的完整动作。
+    var isExecutionBlocked: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let reason = abortReasonValue else { return false }
+        switch reason {
+        case "recoverableParseError", "truncated", "parseError", "unexecutedPreview":
+            return false
+        default:
+            return true
+        }
+    }
+
+    var executedCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return executedCountValue
+    }
+
+    var executedActions: [Action] {
+        lock.lock()
+        defer { lock.unlock() }
+        return executedActionsValue
+    }
+
+    /// 只记录中止原因（不改变本轮收尾状态/消息，不触发释放）：用于 deferredDone/actionLimit/truncated/recoverableParseError。
+    func setAbortReasonOnly(_ reason: String) {
+        lock.lock()
+        if abortReasonValue == nil { abortReasonValue = reason }
+        lock.unlock()
+    }
+
+    func abort(reason: String, stopReason: String, status: String, message: String? = nil, clearFinalMessage: Bool = false) {
+        lock.lock()
+        if abortReasonValue == nil {
+            abortReasonValue = reason
+            stopReasonValue = stopReason
+            taskStatusValue = status
+            if clearFinalMessage {
+                finalMessageValue = ""
+            } else if let message {
+                finalMessageValue = message
+            }
+        }
+        lock.unlock()
+    }
+
+    func setFinalMessage(_ message: String) {
+        lock.lock()
+        finalMessageValue = message
+        lock.unlock()
+    }
+
+    func setVisibleAnswer(_ answer: String) {
+        lock.lock()
+        visibleAnswerValue = answer
+        lock.unlock()
+    }
+
+    func markDeferredDone(progress: String, line: String, safeOutcome: String) {
+        lock.lock()
+        deferredProgressValue = progress
+        actionResultsValue.append(line)
+        safeOutcomeSummariesValue.append(safeOutcome)
+        historyLinesValue.append(line)
+        if abortReasonValue == nil { abortReasonValue = "deferredDone" }
+        lock.unlock()
+    }
+
+    func markWaitForUser(reason: String, displayMessage: String, line: String, safeOutcome: String) {
+        lock.lock()
+        waitingForUserReasonValue = reason
+        visibleAnswerValue = displayMessage
+        actionResultsValue.append(line)
+        safeOutcomeSummariesValue.append(safeOutcome)
+        historyLinesValue.append(line)
+        if abortReasonValue == nil { abortReasonValue = "waitForUser" }
+        if stopReasonValue == nil { stopReasonValue = "等待用户处理" }
+        if taskStatusValue == nil { taskStatusValue = TaskCheckpoint.statusPaused }
+        finalMessageValue = displayMessage
+        lock.unlock()
+    }
+
+    func markTruncated(line: String, safeOutcome: String) {
+        lock.lock()
+        actionResultsValue.append(line)
+        safeOutcomeSummariesValue.append(safeOutcome)
+        historyLinesValue.append(line)
+        if abortReasonValue == nil { abortReasonValue = "truncated" }
+        lock.unlock()
+    }
+
+    func markActionLimit(line: String, safeOutcome: String) {
+        lock.lock()
+        actionResultsValue.append(line)
+        safeOutcomeSummariesValue.append(safeOutcome)
+        historyLinesValue.append(line)
+        if abortReasonValue == nil { abortReasonValue = "actionLimit" }
+        lock.unlock()
+    }
+
+    func recordExecuted(entry: RoundExecutionEntry, line: String, safeAction: String, safeOutcome: String) {
+        lock.lock()
+        executedCountValue += 1
+        executedActionsValue.append(entry.queuedAction.action)
+        if case .done(let message) = entry.record.outcome {
+            visibleAnswerValue = message
+        }
+        actionDurationMsValue += max(0, entry.finishedAt.timeIntervalSince(entry.startedAt) * 1000.0)
+        if !safeActionSummariesValue.contains(safeAction) {
+            safeActionSummariesValue.append(safeAction)
+        }
+        safeOutcomeSummariesValue.append(safeOutcome)
+        actionResultsValue.append(line)
+        historyLinesValue.append(line)
+        lock.unlock()
+    }
+
+    /// SSE 侧事件（取消确认/仅模型命令/解析错误反馈）追加记录。
+    func appendEventLine(_ line: String, safeAction: String? = nil, safeOutcome: String? = nil, appendHistory: Bool = true) {
+        lock.lock()
+        actionResultsValue.append(line)
+        if let safeAction { safeActionSummariesValue.append(safeAction) }
+        if let safeOutcome { safeOutcomeSummariesValue.append(safeOutcome) }
+        if appendHistory { historyLinesValue.append(line) }
+        lock.unlock()
+    }
+
+    func recordRecoverableFeedback(_ feedback: String, safeOutcome: String) {
+        lock.lock()
+        actionResultsValue.append(feedback)
+        safeOutcomeSummariesValue.append(safeOutcome)
+        historyLinesValue.append(feedback)
+        if !continuationNotesValue.contains(feedback) {
+            continuationNotesValue.append(feedback)
+        }
+        lock.unlock()
+    }
+
+    func recordFailure(_ outcome: ExecutionOutcome, action: Action, step: Int) -> StreamActionFailureRecovery.Decision {
+        lock.lock()
+        defer { lock.unlock() }
+        var recovery = recoveryBox.get()
+        let decision = recovery.record(outcome, action: action, step: step)
+        recoveryBox.set(recovery)
+        return decision
+    }
+
+    func recordParseError(_ message: String, step: Int) -> StreamActionFailureRecovery.Decision {
+        lock.lock()
+        defer { lock.unlock() }
+        var recovery = recoveryBox.get()
+        let decision = recovery.recordParseError(message: message, step: step)
+        recoveryBox.set(recovery)
+        return decision
+    }
+
+    func snapshot() -> Snapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return Snapshot(
+            abortReason: abortReasonValue,
+            stopReason: stopReasonValue,
+            taskStatus: taskStatusValue,
+            finalMessage: finalMessageValue,
+            waitingForUserReason: waitingForUserReasonValue,
+            executedCount: executedCountValue,
+            executedActions: executedActionsValue,
+            actionResults: actionResultsValue,
+            safeActionSummaries: safeActionSummariesValue,
+            safeOutcomeSummaries: safeOutcomeSummariesValue,
+            historyLines: historyLinesValue,
+            visibleAnswer: visibleAnswerValue,
+            deferredProgressMessage: deferredProgressValue,
+            continuationNotes: continuationNotesValue,
+            actionDurationMs: actionDurationMsValue
+        )
+    }
+}
+
 /// 悬浮 Composer 控制器：borderless 圆角玻璃、蓝青花瓣标记、状态胶囊、语音波形、确认气泡、菜单栏。
 final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDelegate, NSTextViewDelegate, ConfirmationProviding, TaskQueueActionHandling {
     let settingsStore: SettingsStore
@@ -361,7 +590,10 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     var lastTaskFinalMessage = ""
     var lastFormatRetryObservation: String?
     var e2eDriver: E2EScenarioDriver?
-    weak var activeInputExecutorForE2E: InputExecutor?
+    /// 任务级执行器强持有（修 s1 P2-3）：任务结束/释放后快照仍读真实执行器状态。
+    var activeInputExecutorForE2E: InputExecutor?
+    /// 当前/最近任务级执行作用域（队列、确认门、打断控制、账本）。
+    var activeTaskScope: TaskExecutionScope?
     var hotKey: GlobalHotKey?
     var stopHotKey: GlobalHotKey?
     var controlShiftHotKey: ControlShiftHotKey?
@@ -429,6 +661,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     var confirmTimer: Timer?
     var confirmEscapeMonitor: Any?
     var confirmCompletion: ((ConfirmationResult) -> Void)?
+    var confirmTimeoutText = "确认超时"
     var touchIDInFlight = false
 
     lazy var auxiliaries: AuxiliaryWindowManager = {
@@ -504,6 +737,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         updateVoiceIdleLabel()
         loadRecoveryCheckpoint()
         setupPhysicalInputMonitor()
+        // 默认启动物理输入监听；无 Input Monitoring 权限时仅写审计、不弹 TCC。
+        _ = physicalInputMonitor.start()
         bootstrapLocalServices()
         if OnboardingState.shouldAutoShow(settings) {
             // 延后到主循环空闲时展示，避免阻塞启动/热键注册；完成标记保证只自动弹一次。
@@ -563,6 +798,9 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
 
     func applicationWillTerminate(_ notification: Notification) {
         cancelWaitingUserAutoResume()
+        // 退出前释放所有按住的键鼠与等待中的确认。
+        activeTaskScope?.finishTask()
+        activeInputExecutorForE2E?.releaseAllHeldInputs()
         // 退出前同步落盘草稿（debounce 中的最后一次输入不丢；运行中 steering 不污染草稿）。
         draftSaveWorkItem?.cancel()
         draftSaveWorkItem = nil
@@ -1581,15 +1819,10 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
 
     /// 格式纠错只追加 role=user, kind=format_retry 观察并恢复原断点；原文绝不执行，也不当作 done。
     private func performUnexecutedPreviewRetry() {
-        guard !running, let preview = roundUnexecutedPreview ?? lastUnexecutedPreview else { return }
-        let checkpoint: TaskCheckpoint?
-        if let current = recoveryCheckpoint, current.isRecoverable {
-            checkpoint = current
-        } else {
-            checkpoint = checkpointStore.load()
-        }
-        guard var cp = checkpoint else {
-            workspace.appendAudit(kind: "format-retry", message: "无法格式纠错重试：没有可恢复断点")
+        guard !running, let preview = roundUnexecutedPreview else { return }
+        // 修 s1 P2-4：只使用与当前预览同一轮对齐的可恢复断点，不再回退全库最新断点或旧任务预览。
+        guard var cp = recoveryCheckpoint, cp.isRecoverable, cp.step == preview.step else {
+            workspace.appendAudit(kind: "format-retry", message: "无法格式纠错重试：没有与当前预览同一轮对齐的可恢复断点")
             setStatus("Ready", color: .systemOrange, hint: "未执行原文预览已保留；当前任务没有可恢复断点，无法重试")
             return
         }
@@ -1643,17 +1876,50 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     /// 端到端结束时释放可能保持的键鼠（当前由运行中的执行器持有）。
     func releaseAllHeldInputsForE2E() {
         UIHelpers.runOnMain { [weak self] in
-            guard let self, let executor = self.activeInputExecutorForE2E, !executor.dryRun else { return }
-            _ = executor.execute(.release(key: nil), index: 0, total: 1)
+            guard let self else { return }
+            if let scope = self.activeTaskScope {
+                _ = scope.releaseAllHeldInputs()
+            } else {
+                _ = self.activeInputExecutorForE2E?.releaseAllHeldInputs()
+            }
         }
     }
 
-    func heldInputSnapshotForE2E() -> (heldKeys: [String], heldMouseButtons: [String]) {
-        guard let executor = activeInputExecutorForE2E else { return ([], []) }
-        let snapshot = executor.heldModifierSnapshot(includeSystemFlags: false)
-        let keys = snapshot.filter { !$0.hasPrefix("mouse:") }
-        let mouse = snapshot.filter { $0.hasPrefix("mouse:") }.map { String($0.dropFirst("mouse:".count)) }
-        return (keys, mouse)
+    func heldInputSnapshotForE2E() -> (heldKeys: [String], heldMouseButtons: [String], transientKeys: [String], transientMouseButtons: [String]) {
+        guard let executor = activeInputExecutorForE2E else { return ([], [], [], []) }
+        let snapshot = executor.heldInputSnapshot()
+        return (snapshot.keys, snapshot.mouseButtons, snapshot.transientKeys, snapshot.transientMouseButtons)
+    }
+
+    /// 端到端验收钩子：停止当前任务（覆盖 stop 释放路径）。
+    func stopTaskForE2E() {
+        UIHelpers.runOnMain { [weak self] in
+            self?.stopCurrentTask(source: .button)
+        }
+    }
+
+    /// 端到端验收钩子：模拟 Esc 取消确认面板并释放按住的键鼠。
+    func cancelConfirmationForE2E() {
+        UIHelpers.runOnMain { [weak self] in
+            guard let self else { return }
+            _ = self.activeTaskScope?.confirmationBroker.cancelAll(reason: "Esc 取消")
+            self.finishConfirmation(.cancel("Esc 取消"))
+            _ = self.activeTaskScope?.releaseAllHeldInputs()
+        }
+    }
+
+    /// 端到端验收钩子：通过真实队列切换任务（覆盖切换释放路径）。
+    func switchTaskForE2E(prompt: String) {
+        UIHelpers.runOnMain { [weak self] in
+            guard let self, let queued = self.enqueuePrompt(prompt, dryRun: true) else { return }
+            _ = self.activateTask(id: queued.id.uuidString)
+        }
+    }
+
+    /// 端到端验收钩子：仅 `SKYDIVE_E2E_SCENARIO` 驱动调用，绕过权限注入物理输入。
+    @discardableResult
+    func injectPhysicalInputForE2E(_ kind: String = "键盘") -> Bool {
+        physicalInputMonitor.injectForE2E(kind)
     }
 
     @objc private func capsuleBackgroundClicked() {
@@ -2028,22 +2294,9 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     }
 
     private func setupPhysicalInputMonitor() {
-        physicalInputMonitor.onPhysicalInput = { [weak self] kind in
+        physicalInputMonitor.onPhysicalInputEvent = { [weak self] detection in
             UIHelpers.runOnMain {
-                guard let self else { return }
-                let shouldPause = PhysicalInputPauseDecision.shouldPause(
-                    running: self.running,
-                    pauseOnPhysicalInput: self.settings.pauseOnPhysicalInput,
-                    voiceActive: self.isVoiceSessionActive,
-                    alreadyPaused: self.pauseController.isPaused,
-                    graceUntil: self.physicalInputGraceUntil,
-                    now: Date()
-                )
-                guard shouldPause else { return }
-                self.pauseTask()
-                self.physicalInputAutoPaused = true
-                self.setStatus("Paused", color: .systemOrange, hint: "被用户输入阻止或打断。")
-                self.workspace.appendAudit(kind: "input", message: "物理\(kind)输入（旧版兼容自动暂停）")
+                self?.handlePhysicalInputTakeover(kind: detection.kind, at: detection.timestamp)
             }
         }
         physicalInputMonitor.onStateChange = { [weak self] message in
@@ -2051,6 +2304,32 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 self?.workspace.appendAudit(kind: "input", message: message)
             }
         }
+    }
+
+    /// 物理输入默认接管：打断本轮、丢弃剩余动作、取消确认、释放键鼠、取消当前流；不整任务暂停、不弹窗。
+    private func handlePhysicalInputTakeover(kind: String, at date: Date) {
+        guard let scope = activeTaskScope else { return }
+        let shouldTakeOver = PhysicalInputTakeoverPolicy.shouldTakeOver(
+            running: running,
+            pauseOnPhysicalInput: settings.pauseOnPhysicalInput,
+            voiceActive: isVoiceSessionActive,
+            alreadyPausedOrInterrupted: pauseController.isPaused || scope.runControl.isInterrupted,
+            graceUntil: physicalInputGraceUntil,
+            now: date
+        )
+        guard shouldTakeOver else { return }
+        let monotonic = ProcessInfo.processInfo.systemUptime
+        let interruption = RoundInterruption.physicalInput(at: date, monotonic: monotonic)
+        guard scope.runControl.interruptRound(interruption) else { return }
+        // 固定顺序：打断锁存 → 丢弃待执行动作 → 取消确认 → 释放键鼠 → 当前流随 interrupt 标志取消。
+        _ = scope.actionQueue.discardPending()
+        _ = scope.confirmationBroker.cancelQueued(upTo: .max, reason: "物理输入接管")
+        _ = scope.releaseAllHeldInputs()
+        finishConfirmation(.cancel("物理输入接管"))
+        workspace.appendAudit(
+            kind: "input",
+            message: "物理\(kind)输入接管：已打断当前轮、丢弃剩余动作、取消确认并释放按住键鼠，等待新帧后继续（不整任务暂停）"
+        )
     }
 
     // MARK: - 本地队列 / SQLite / 遥测（本地等价，不接官方云服务）
@@ -2419,6 +2698,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             line = "切换任务：先暂停当前任务并保留断点，随后启动「\(activated.title)」"
             workspace.appendAudit(kind: "queue", message: line)
             localStore?.saveAudit(kind: "queue", message: line)
+            releaseTaskInputsForSwitch(reason: "切换任务")
             // 停止当前任务循环；收尾主线程再启动目标任务，保证不会两个任务同时抢键鼠。
             requestTaskStop(source: .queueSwitch)
         } else {
@@ -2455,9 +2735,20 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             : "关闭队列任务「\(target.title)」：状态 -> \(dismissed.status.rawValue)"
         workspace.appendAudit(kind: "queue", message: line)
         localStore?.saveAudit(kind: "queue", message: line)
-        if isCurrentRun { requestTaskStop(source: .queueDismiss) }
+        if isCurrentRun {
+            releaseTaskInputsForSwitch(reason: "关闭当前任务")
+            requestTaskStop(source: .queueDismiss)
+        }
         refreshQueueUI()
         return TaskQueueActionResult(ok: true, message: line, task: dismissed)
+    }
+
+    /// 任务切换/关闭前释放可能按住的键鼠并取消确认。
+    private func releaseTaskInputsForSwitch(reason: String) {
+        activeTaskScope?.confirmationBroker.cancelAll(reason: reason)
+        activeTaskScope?.actionQueue.discardPending()
+        _ = activeTaskScope?.releaseAllHeldInputs()
+        finishConfirmation(.cancel(reason))
     }
 
     private func loadRecoveryCheckpoint() {
@@ -3060,7 +3351,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         }
         if running {
             // 运行中语音不再停掉任务：final 后走 steering 队列注入当前任务。
-            // 若刚才被物理输入监听（热键触发）自动暂停，这里立刻恢复，避免语音被 pauseOnPhysicalInput 干扰。
+            // 旧版自动暂停状态清理（新默认物理输入接管不再设置该标记），避免残留状态干扰语音。
             if pauseController.isPaused && physicalInputAutoPaused {
                 resumeTask()
                 physicalInputAutoPaused = false
@@ -3112,6 +3403,9 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 self.appendStopAudit("停止请求 source=\(source.rawValue)")
             }
             self.pauseController.requestStop()
+            self.activeTaskScope?.confirmationBroker.cancelAll(reason: "用户停止")
+            self.activeTaskScope?.actionQueue.discardPending()
+            _ = self.activeTaskScope?.releaseAllHeldInputs()
             self.finishConfirmation(.cancel("用户停止"))
             if self.running {
                 self.setStatus("Stopping…", color: .systemOrange, hint: "正在停止…")
@@ -3347,8 +3641,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             checkpoint: checkpoint,
             explicitID: queueTaskID
         )
-        let quietPeriodsEnabled = snapshot.clickQuietPeriodMs > 0 || snapshot.pointerQuietPeriodMs > 0 || snapshot.keyboardQuietPeriodMs > 0
-        if snapshot.pauseOnPhysicalInput || quietPeriodsEnabled { _ = physicalInputMonitor.start() }
+        _ = physicalInputMonitor.start()
         let recordingDir = recorder.start(settings: snapshot)
         if resumed != nil {
             workspace.appendAudit(kind: "task", message: "恢复任务从第\(startStep)步继续 dryRun=\(effectiveDryRun) totalSteps=\(TaskStepBudget.limitText(maxSteps)) history=\(checkpoint.history.count): \(prompt)")
@@ -3381,8 +3674,123 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         let initialCheckpoint = checkpoint
         let queueItemID = runQueueID
         let historySessionID = runtimeHistorySessionID
+        // 任务级执行作用域：执行器/安全复核器/确认门/动作队列/打断控制/账本跨轮保留，任务结束统一收尾。
+        let taskSafetyGate = SafetyGate()
+        let taskSafetyModelReviewer: SafetyModelReviewing? = snapshot.autoSafetyReviewEnabled
+            ? ModelSafetyReviewAdapter(config: config)
+            : nil
+        let taskSafetyReviewer = ActionSafetyReviewer(
+            config: SafetyReviewConfig(
+                enabled: snapshot.autoSafetyReviewEnabled,
+                strictness: snapshot.safetyReviewStrictness
+            ),
+            modelReviewer: taskSafetyModelReviewer
+        )
+        let taskStreamSuspension = StreamActivitySuspension()
+        let taskConfirmationBroker = ConfirmationBroker(suspension: taskStreamSuspension)
+        let taskActionQueue = TaskActionQueue()
+        let taskRunControl = TaskRunControl()
+        let taskLedger = RoundExecutionLedger()
+        let taskSafetyCoordinator = SynchronizedSafetyCoordinator()
+        let taskCurrentRoundState = LockedBox<RoundExecutionState?>(nil)
+        let taskFailureRecovery = LockedBox(StreamActionFailureRecovery())
+        let taskProgressWaitRounds = LockedBox(0)
+        let taskMonitor = self.physicalInputMonitor
+        let initialPlaceholderMapper = CoordinateMapper(
+            imageWidth: 1,
+            imageHeight: 1,
+            screenBounds: CGRect(x: 0, y: 0, width: 1, height: 1)
+        )
+        let taskExecutor = InputExecutor(
+            dryRun: effectiveDryRun,
+            safetyGate: taskSafetyGate,
+            mapper: initialPlaceholderMapper,
+            confirmationProvider: taskConfirmationBroker,
+            confirmationTimeout: snapshot.confirmationTimeoutSeconds,
+            config: InputExecutionConfig(settings: snapshot),
+            environment: InputExecutorEnvironment(
+                lastPhysicalInputProvider: { taskMonitor.lastPhysicalInputTimestamp() },
+                cancelProvider: {
+                    token != self.runToken
+                        || self.stopController.shouldStop
+                        || taskRunControl.isInterrupted
+                        || (taskCurrentRoundState.get()?.isExecutionBlocked ?? false)
+                },
+                auditLog: { [weak self] line in
+                    self?.workspace.appendAudit(kind: "safety", message: line)
+                },
+                safetyLifecycleObserver: { event in
+                    switch event.phase {
+                    case .started:
+                        if event.kind == .interactiveConfirmation {
+                            taskSafetyCoordinator.requestConfirmation(commandID: event.checkID)
+                        }
+                        let started = taskSafetyCoordinator.begin(checkID: event.checkID)
+                        if case .safetyStarted(let payload) = started {
+                            self.workspace.appendAudit(
+                                kind: "safety",
+                                message: "safetyStarted checkID=\(payload.checkID) kind=\(event.kind.rawValue) action=\(event.actionSummary)"
+                            )
+                        }
+                    case .finished:
+                        let outcome = event.outcome ?? .blocked
+                        let finished: OfficialAppEvent
+                        if event.kind == .interactiveConfirmation {
+                            finished = taskSafetyCoordinator.resolveConfirmation(
+                                commandID: event.checkID,
+                                outcome: outcome,
+                                explanation: event.explanation
+                            )
+                            if outcome == .allowed {
+                                taskSafetyCoordinator.recordConfirmed(event.actionSummary)
+                            }
+                        } else {
+                            finished = taskSafetyCoordinator.finish(
+                                checkID: event.checkID,
+                                outcome: outcome,
+                                explanation: event.explanation
+                            )
+                        }
+                        if case .safetyFinished(let payload) = finished {
+                            self.workspace.appendAudit(
+                                kind: "safety",
+                                message: "safetyFinished checkID=\(payload.checkID) outcome=\(payload.outcome.rawValue) explanation=\(payload.explanation ?? "-")"
+                            )
+                        }
+                    }
+                },
+                lastExternalTargetPIDProvider: { [weak self] in self?.externalTargetTracker.lastPID() },
+                targetPIDAtPointProvider: { point in
+                    WindowTargetResolver.ownerPID(at: point, excluding: Int32(getpid()))
+                },
+                externalTargetObserver: { [weak self] pid in
+                    self?.externalTargetTracker.record(pid)
+                }
+            ),
+            safetyReviewer: taskSafetyReviewer,
+            notesHandler: WorkspaceNotesActionHandler(workspace: self.workspace, taskID: runRecordID),
+            taskQueueHandler: self
+        )
+        taskConfirmationBroker.setPresenter({ [weak self] request, completion in
+            self?.presentBrokerConfirmation(request: request, completion: completion)
+        }, dismisser: { [weak self] in
+            self?.dismissConfirmationPanel()
+        })
+        let taskScope = TaskExecutionScope(
+            safetyGate: taskSafetyGate,
+            safetyReviewer: taskSafetyReviewer,
+            confirmationBroker: taskConfirmationBroker,
+            streamSuspension: taskStreamSuspension,
+            actionQueue: taskActionQueue,
+            runControl: taskRunControl,
+            ledger: taskLedger,
+            executor: taskExecutor
+        )
+        self.activeTaskScope = taskScope
+        self.activeInputExecutorForE2E = taskExecutor
         runTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
+            defer { taskScope.finishTask() }
             var history = SessionHistory()
             for entry in initialCheckpoint.history {
                 history.append(entry)
@@ -3402,12 +3810,10 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             var stepsDone = max(0, initialCheckpoint.step)
             var pendingFrame: AcquiredFrame?
             var consecutiveUnchangedRounds = 0
-            var consecutiveProgressWaitRounds = 0
             var roundTaskPrompt = prompt
             var lastFrameFingerprint: FrameFingerprint?
             var previousRoundActions: [Action] = []
             var minSequenceForNextFrame: UInt64?
-            var actionFailureRecovery = StreamActionFailureRecovery()
             var taskStatus = "completed"
             var streamFramesUsed = 0
             var fallbackFramesUsed = 0
@@ -3449,8 +3855,11 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             }
             var axContextErrorLogged = false
             var axContextSkippedLogged = false
-            // 安全协调器/最近确认记录跨轮保留，供逐帧上下文与安全事件审计使用。
-            var officialSafetyCoordinator = OfficialSafetyCoordinator()
+            // 物理输入打断后的下一轮帧上下文提示（单调时钟）与等新帧基准。
+            var pendingUserInputMonotonic: Double?
+            var physicalInterruptWallTime: Date?
+            var physicalInterruptMinSequence: UInt64?
+            var lastAcquiredSequence: UInt64 = 0
             do {
                 if startStep <= maxSteps {
                 for step in startStep...maxSteps {
@@ -3460,14 +3869,67 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         taskStatus = "stopped"
                         break
                     }
+                    // 物理输入接管后的下一轮：记录打断时钟并先等新帧；不整任务暂停、不弹窗。
+                    if let interruption = taskRunControl.currentInterruption {
+                        taskRunControl.clearInterruption()
+                        if let wall = interruption.physicalInputWallTime, let monotonic = interruption.physicalInputMonotonic {
+                            pendingUserInputMonotonic = monotonic
+                            physicalInterruptWallTime = wall
+                            physicalInterruptMinSequence = lastAcquiredSequence
+                            self.workspace.appendAudit(
+                                kind: "input",
+                                message: "第\(step)轮开始前处理物理输入接管：等待打断之后的新帧（monotonic=\(String(format: "%.3f", monotonic))）"
+                            )
+                        }
+                    }
+                    // 修 s1 P2-5：每轮开始清空上一轮的未执行预览/可见回答，避免跨轮残留。
+                    finalUnexecutedPreview = nil
+                    finalVisibleAnswer = nil
                     self.setStatus("Ready", color: UITheme.accentBlue, spinning: true, hint: TaskStepBudget.progressText(step: step, maxSteps: maxSteps))
-                    let reusedFrame = pendingFrame != nil
                     let roundPrepStart = Date()
                     let frameAcquireStart = Date()
-                    let acquired: AcquiredFrame
-                    if let pending = pendingFrame {
+                    var acquired: AcquiredFrame
+                    var reusedFrame = false
+                    if let interruptWall = physicalInterruptWallTime {
+                        // 物理输入接管后先等打断墙钟之后的新帧；超时按既有单帧回退（s3 前不改 FrameSampler 签名）。
+                        physicalInterruptWallTime = nil
+                        let minSequence = physicalInterruptMinSequence
+                        physicalInterruptMinSequence = nil
+                        let waitDeadline = Date().addingTimeInterval(1.0)
+                        var fresh: AcquiredFrame?
+                        var fallbackAttempt: AcquiredFrame?
+                        while Date() < waitDeadline {
+                            if token != self.runToken || self.stopController.shouldStop { break }
+                            do {
+                                let candidate = try await frameSampler.acquireInitialFrame(maxAge: 0.25, timeout: 0.15, minSequence: minSequence)
+                                fallbackAttempt = candidate
+                                if candidate.image.capturedAt >= interruptWall {
+                                    fresh = candidate
+                                    break
+                                }
+                            } catch {
+                                break
+                            }
+                        }
+                        if let fresh {
+                            acquired = fresh
+                            self.workspace.appendAudit(kind: "capture", message: "物理输入接管后已获取打断之后的新帧 seq=\(fresh.sequence) source=\(fresh.source.rawValue) captured_after_interrupt=true")
+                        } else if let fallback = fallbackAttempt ?? pendingFrame {
+                            acquired = fallback
+                            pendingFrame = nil
+                            self.workspace.appendAudit(kind: "capture", message: "物理输入接管后等待新帧超时，按既有单帧回退继续 seq=\(fallback.sequence)")
+                        } else {
+                            let acquisition = TaskLoopPolicy.frameAcquisitionPlan(for: previousRoundActions, config: captureConfig)
+                            acquired = try await frameSampler.acquireInitialFrame(
+                                maxAge: acquisition.maxAge,
+                                timeout: acquisition.timeout,
+                                minSequence: minSequence
+                            )
+                        }
+                    } else if let pending = pendingFrame {
                         acquired = pending
                         pendingFrame = nil
+                        reusedFrame = true
                     } else {
                         let acquisition = TaskLoopPolicy.frameAcquisitionPlan(for: previousRoundActions, config: captureConfig)
                         acquired = try await frameSampler.acquireInitialFrame(
@@ -3477,6 +3939,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         )
                     }
                     minSequenceForNextFrame = nil
+                    lastAcquiredSequence = max(lastAcquiredSequence, acquired.sequence)
                     let roundFrameCaptureMs = reusedFrame ? nil : LocalTelemetrySample.ms(since: frameAcquireStart)
                     let frame = acquired.image
                     lastFrameFingerprint = frame.fingerprint
@@ -3550,84 +4013,18 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         imageHeight: Double(frame.pixelHeight),
                         screenBounds: frame.displayBounds
                     )
-                    let monitor = self.physicalInputMonitor
-                    let safetyModelReviewer: SafetyModelReviewing? = snapshot.autoSafetyReviewEnabled
-                        ? ModelSafetyReviewAdapter(config: config)
-                        : nil
-                    let safetyReviewer = ActionSafetyReviewer(
-                        config: SafetyReviewConfig(
-                            enabled: snapshot.autoSafetyReviewEnabled,
-                            strictness: snapshot.safetyReviewStrictness
-                        ),
-                        modelReviewer: safetyModelReviewer
+                    // 任务级执行器跨轮保留 held 键鼠/复核状态/拒绝记忆；每轮只更新坐标映射器与轮次上下文。
+                    taskScope.executor.mapper = mapper
+                    taskScope.confirmationBroker.beginRound()
+                    taskScope.streamSuspension.reset()
+                    taskScope.ledger.reset()
+                    taskScope.actionQueue.resetRoundCounter(step)
+                    let roundFrameToken = FrameToken(
+                        sequence: acquired.sequence,
+                        capturedAt: frame.capturedAt,
+                        processedAt: Date(),
+                        source: acquired.source
                     )
-                    let safetyGate = SafetyGate()
-                    let executor = InputExecutor(
-                        dryRun: effectiveDryRun,
-                        safetyGate: safetyGate,
-                        mapper: mapper,
-                        confirmationProvider: self,
-                        confirmationTimeout: snapshot.confirmationTimeoutSeconds,
-                        config: InputExecutionConfig(settings: snapshot),
-                        environment: InputExecutorEnvironment(
-                            lastPhysicalInputProvider: { monitor.lastPhysicalInputTimestamp() },
-                            cancelProvider: { token != self.runToken || self.stopController.shouldStop },
-                            auditLog: { [weak self] line in
-                                self?.workspace.appendAudit(kind: "safety", message: line)
-                            },
-                            safetyLifecycleObserver: { event in
-                                switch event.phase {
-                                case .started:
-                                    if event.kind == .interactiveConfirmation {
-                                        officialSafetyCoordinator.requestConfirmation(commandID: event.checkID)
-                                    }
-                                    let started = officialSafetyCoordinator.begin(checkID: event.checkID)
-                                    if case .safetyStarted(let payload) = started {
-                                        self.workspace.appendAudit(
-                                            kind: "safety",
-                                            message: "safetyStarted checkID=\(payload.checkID) kind=\(event.kind.rawValue) action=\(event.actionSummary)"
-                                        )
-                                    }
-                                case .finished:
-                                    let outcome = event.outcome ?? .blocked
-                                    let finished: OfficialAppEvent
-                                    if event.kind == .interactiveConfirmation {
-                                        finished = officialSafetyCoordinator.resolveConfirmation(
-                                            commandID: event.checkID,
-                                            outcome: outcome,
-                                            explanation: event.explanation
-                                        )
-                                        if outcome == .allowed {
-                                            officialSafetyCoordinator.recordConfirmed(event.actionSummary)
-                                        }
-                                    } else {
-                                        finished = officialSafetyCoordinator.finish(
-                                            checkID: event.checkID,
-                                            outcome: outcome,
-                                            explanation: event.explanation
-                                        )
-                                    }
-                                    if case .safetyFinished(let payload) = finished {
-                                        self.workspace.appendAudit(
-                                            kind: "safety",
-                                            message: "safetyFinished checkID=\(payload.checkID) outcome=\(payload.outcome.rawValue) explanation=\(payload.explanation ?? "-")"
-                                        )
-                                    }
-                                }
-                            },
-                            lastExternalTargetPIDProvider: { [weak self] in self?.externalTargetTracker.lastPID() },
-                            targetPIDAtPointProvider: { point in
-                                WindowTargetResolver.ownerPID(at: point, excluding: Int32(getpid()))
-                            },
-                            externalTargetObserver: { [weak self] pid in
-                                self?.externalTargetTracker.record(pid)
-                            }
-                        ),
-                        safetyReviewer: safetyReviewer,
-                        notesHandler: WorkspaceNotesActionHandler(workspace: self.workspace, taskID: runRecordID),
-                        taskQueueHandler: self
-                    )
-                    self.activeInputExecutorForE2E = executor
                     var stopRound = false
                     var roundReason: String?
                     let axBaseline = Date().timeIntervalSince1970
@@ -3644,8 +4041,6 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     var roundSafeOutcomeSummaries: [String] = []
                     var roundVisibleAnswer = ""
                     var roundDeferredProgressMessage: String?
-                    var streamAbortReason: String?
-                    var streamParseError: String?
                     var reasoningCharacters = 0
                     var modelElapsedSeconds = 0.0
                     var modelFinishReason: String?
@@ -3653,6 +4048,10 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     var roundActionDurationMs = 0.0
                     var roundModelRoundTripMs: Double?
                     var roundContinuationNote: String?
+                    var roundStreamSeq: UInt64 = 0
+                    var roundConsumerStopped = false
+                    let roundState = RoundExecutionState(recoveryBox: taskFailureRecovery)
+                    taskCurrentRoundState.set(roundState)
 
                     func applyPreviewUpdate(_ update: OfficialCommandUpdate) {
                         if let change = officialPreviewTracker.apply(update) {
@@ -3680,14 +4079,6 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         }
                     }
 
-                    func recordStreamAbort(_ reason: String, stopReason: String, status: String, message: String? = nil) {
-                        streamAbortReason = reason
-                        stopRound = true
-                        roundReason = stopReason
-                        taskStatus = status
-                        if let message { finalMessage = message }
-                    }
-
                     func appendContinuationNote(_ note: String) {
                         let cleaned = note.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !cleaned.isEmpty else { return }
@@ -3698,160 +4089,146 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         }
                     }
 
-                    func recordRecoverableFailureFeedback(_ feedback: String, action: Action? = nil) {
-                        roundActionResults.append(feedback)
-                        let safeNote = action.map { "动作 \($0.name) 失败，已反馈纠错" } ?? "命令解析失败，已反馈纠错"
-                        roundSafeOutcomeSummaries.append(safeNote)
-                        history.append(feedback)
-                        appendContinuationNote(feedback)
-                        self.workspace.appendAudit(kind: "execution", message: feedback)
-                    }
-
-                    func executeStreamedAction(_ action: Action, rawLine: String) -> Bool {
-                        // 超时/用户停止已经发出：忽略缓冲队列里剩余的模型动作，避免继续执行。
-                        if streamAbortReason != nil { return true }
+                    /// 动作队列消费者（专用串行队列 io.github.cleanroom.skydive-re.action-queue 线程）：
+                    /// 按 FIFO 执行本轮入队的动作/完成信号；结果只写入 RoundExecutionState/账本与审计，任务循环在轮末 barrier 后统一合并。
+                    func handleQueuedAction(_ queued: QueuedAction, index queueIndex: Int, total queueTotal: Int) {
+                        let action = queued.action
+                        // 已中止/已打断：跳过尚未执行的排队动作（正在执行的动作不受影响）。
+                        if roundState.isExecutionBlocked || taskScope.runControl.isInterrupted { return }
                         if token != self.runToken {
-                            recordStreamAbort("userStop", stopReason: "已取消", status: TaskCheckpoint.statusStopped)
-                            return true
+                            roundState.abort(reason: "userStop", stopReason: "已取消", status: TaskCheckpoint.statusStopped)
+                            _ = taskScope.releaseAllHeldInputs()
+                            return
                         }
-                        if !self.pauseController.waitIfPaused(shouldStop: { self.stopController.shouldStop }) {
-                            recordStreamAbort("userStop", stopReason: self.stopController.shouldStop ? "用户停止" : "因安全原因已停止", status: TaskCheckpoint.statusStopped)
-                            return true
+                        if !self.pauseController.waitIfPaused(shouldStop: { self.stopController.shouldStop || token != self.runToken }) {
+                            roundState.abort(
+                                reason: "userStop",
+                                stopReason: self.stopController.shouldStop ? "用户停止" : "因安全原因已停止",
+                                status: TaskCheckpoint.statusStopped
+                            )
+                            _ = taskScope.releaseAllHeldInputs()
+                            return
                         }
+                        if taskScope.runControl.isInterrupted { return }
                         if case .done(let message) = action {
-                            let previousProgressRounds = TaskLoopPolicy.isProgressMessage(message, task: roundTaskPrompt)
-                                ? consecutiveProgressWaitRounds : 0
+                            let priorActions = roundState.executedActions
+                            let progressRounds = TaskLoopPolicy.isProgressMessage(message, task: roundTaskPrompt)
+                                ? taskProgressWaitRounds.get() : 0
                             let decision = TaskLoopPolicy.doneDecision(
-                                priorActions: executedActions,
+                                priorActions: priorActions,
                                 message: message,
                                 task: roundTaskPrompt,
-                                consecutiveProgressRounds: previousProgressRounds
+                                consecutiveProgressRounds: progressRounds
                             )
                             switch decision {
                             case .deferUntilVerified(let progress):
                                 let progressText = (progress ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                                roundDeferredProgressMessage = progressText
                                 let isProgress = TaskLoopPolicy.isProgressMessage(message, task: roundTaskPrompt)
-                                if isProgress {
-                                    consecutiveProgressWaitRounds += 1
-                                } else {
-                                    consecutiveProgressWaitRounds = 0
-                                }
-                                let prefix = TaskLoopPolicy.hasInterfaceAction(executedActions) ? "界面动作后输出 done" : "输出加载/等待进度 done"
+                                taskProgressWaitRounds.set(isProgress ? taskProgressWaitRounds.get() + 1 : 0)
+                                let prefix = TaskLoopPolicy.hasInterfaceAction(priorActions) ? "界面动作后输出 done" : "输出加载/等待进度 done"
                                 let line = "第\(step)轮\(prefix)「\(progressText.isEmpty ? "(无文本)" : progressText)」：仅作为进度提示，不结束任务；继续下一轮抓新截图确认"
-                                roundActionResults.append(line)
-                                roundSafeOutcomeSummaries.append(isProgress
+                                let safeOutcome = isProgress
                                     ? "加载/等待进度 done 仅作为进度提示（未完成，继续观察）"
-                                    : "界面动作后的 done 仅作为进度提示（未确认完成）")
-                                history.append(line)
+                                    : "界面动作后的 done 仅作为进度提示（未确认完成）"
+                                roundState.markDeferredDone(progress: progressText, line: line, safeOutcome: safeOutcome)
                                 self.workspace.appendAudit(kind: "model", message: line)
-                                // done 只作为进度提示：本轮不再执行 done，直接结束流式消费，下一轮抓新截图确认。
-                                streamAbortReason = "deferredDone"
-                                return true
+                                taskScope.actionQueue.discardPending()
+                                return
                             case .waitForUser(let reason):
                                 let waitMessage = TaskLoopPolicy.waitForUserDisplayMessage(for: reason)
-                                roundVisibleAnswer = waitMessage
-                                finalMessage = waitMessage
-                                cp.waitingForUserReason = reason
-                                cp.status = TaskCheckpoint.statusPaused
-                                cp.wasPaused = true
                                 let line = "第\(step)轮模型请求用户处理「\(reason)」：暂停并保存断点，不标记完成；等待用户登录/确认后继续原任务「\(prompt)」"
-                                roundActionResults.append(line)
-                                roundSafeOutcomeSummaries.append("需要用户处理（任务未完成，已暂停并保存原任务断点）")
-                                history.append(line)
+                                roundState.markWaitForUser(
+                                    reason: reason,
+                                    displayMessage: waitMessage,
+                                    line: line,
+                                    safeOutcome: "需要用户处理（任务未完成，已暂停并保存原任务断点）"
+                                )
                                 self.workspace.appendAudit(kind: "model", message: line)
-                                recordStreamAbort("waitForUser", stopReason: "等待用户处理", status: TaskCheckpoint.statusPaused, message: waitMessage)
-                                return true
+                                taskScope.actionQueue.discardPending()
+                                _ = taskScope.releaseAllHeldInputs()
+                                return
                             case .complete:
                                 break
                             }
                         }
-                        let index = executedActionCount
-                        if safetyGate.wouldExceedActionLimit(action, index: index) {
+                        let actionIndex = roundState.executedCount
+                        if taskScope.safetyGate.wouldExceedActionLimit(action, index: actionIndex) {
                             // 安全软截断：达到单轮动作上限后不再执行本轮剩余命令，也不把任务判成阻断/失败；
                             // 已执行动作保留，程序结束本轮抓新截图，下一轮由模型基于实际画面继续。
-                            let line = "第\(step)轮动作过多（超过极端防失控软上限 \(safetyGate.maxActionsPerStep)）：剩余动作留到下一轮继续，不影响任务"
-                            roundActionResults.append(line)
-                            roundSafeOutcomeSummaries.append("本轮动作较多，剩余动作留到下一轮继续")
-                            history.append(line)
+                            let line = "第\(step)轮动作过多（超过极端防失控软上限 \(taskScope.safetyGate.maxActionsPerStep)）：剩余动作留到下一轮继续，不影响任务"
+                            roundState.markActionLimit(line: line, safeOutcome: "本轮动作较多，剩余动作留到下一轮继续")
                             self.workspace.appendAudit(kind: "execution", message: line)
-                            streamAbortReason = "actionLimit"
-                            return true
+                            taskScope.actionQueue.discardPending()
+                            return
                         }
-                        executedActionCount += 1
-                        self.setStatus("Execution", color: UITheme.accentBlue, spinning: true, hint: "\(index + 1) · \(action.summary)")
+                        self.setStatus("Execution", color: UITheme.accentBlue, spinning: true, hint: "\(actionIndex + 1) · \(action.summary)")
                         let actionStart = Date()
-                        let outcome = executor.execute(action, index: index, total: max(executedActionCount, 1))
-                        roundActionDurationMs += LocalTelemetrySample.ms(since: actionStart) ?? 0
-                        executedActions.append(action)
+                        let record = taskScope.executor.executeQueued(queued, index: actionIndex, total: max(actionIndex + 1, 1))
+                        let finishedAt = Date()
+                        let entry = RoundExecutionEntry(
+                            queuedAction: queued,
+                            index: actionIndex,
+                            total: max(actionIndex + 1, 1),
+                            record: record,
+                            startedAt: actionStart,
+                            finishedAt: finishedAt
+                        )
+                        taskScope.ledger.append(entry)
                         let safeAction = ConversationRoundSummary.safeActionSummary(action)
-                        let safeOutcome = ConversationRoundSummary.safeOutcomeSummary(for: action, outcome: outcome.outcome)
-                        if !roundSafeActionSummaries.contains(safeAction) {
-                            roundSafeActionSummaries.append(safeAction)
-                        }
-                        roundSafeOutcomeSummaries.append(safeOutcome)
-                        switch outcome.outcome {
-                        case .done(let message):
-                            roundVisibleAnswer = message
-                        default:
-                            break
-                        }
-                        let line = "第\(step)轮 \(action.summary) -> \(outcomeText(outcome.outcome))"
-                        roundActionResults.append(line)
-                        history.append(line)
-                        // 动作级增量保存：当前轮尚未完成，已完成步数保持 step-1，恢复时重试当前轮。
-                        if step > 1 { cp.step = max(cp.step, step - 1) }
-                        cp.nextStep = cp.step + 1
-                        cp.history = Array(history.entries.suffix(40))
-                        cp.lastActionSummary = action.summary
-                        self.syncPendingSteering(into: &cp)
-                        cp.linkedNoteIDs = self.workspace.taskNoteIDs(taskID: runRecordID)
-                        let pausedNow = self.pauseController.isPaused
-                        cp.status = pausedNow ? TaskCheckpoint.statusPaused : TaskCheckpoint.statusRunning
-                        cp.wasPaused = pausedNow
-                        cp.conversation = conversation.entries
-                        cp.updatedAt = Date()
-                        self.checkpointStore.save(cp)
-                        self.updateQueueProgress(queueItemID, steps: cp.step, checkpointID: cp.id)
+                        let safeOutcome = ConversationRoundSummary.safeOutcomeSummary(for: action, outcome: record.outcome)
+                        let line = "第\(step)轮 \(action.summary) -> \(outcomeText(record.outcome))"
+                        roundState.recordExecuted(entry: entry, line: line, safeAction: safeAction, safeOutcome: safeOutcome)
                         self.workspace.appendAudit(kind: "action", message: line)
-                        _ = rawLine
-                        switch outcome.outcome {
+                        _ = queued.rawLine
+                        switch record.outcome {
                         case .done(let message):
-                            finalMessage = message
-                            recordStreamAbort("done", stopReason: "模型完成", status: TaskCheckpoint.statusCompleted)
-                            return true
+                            roundState.setFinalMessage(message)
+                            roundState.abort(reason: "done", stopReason: "模型完成", status: TaskCheckpoint.statusCompleted)
+                            taskScope.actionQueue.discardPending()
+                            _ = taskScope.releaseAllHeldInputs()
                         case .stopped(let reason):
                             // 安全/强制 stop、hangup 不得显示为“任务完成”，保留可恢复断点语义。
-                            finalMessage = ""
                             self.workspace.appendAudit(kind: "safety", message: "模型安全停止（\(action.summary)）：\(reason)")
-                            recordStreamAbort("modelStop", stopReason: "模型安全停止", status: TaskCheckpoint.statusStopped)
-                            return true
+                            roundState.abort(reason: "modelStop", stopReason: "模型安全停止", status: TaskCheckpoint.statusStopped, clearFinalMessage: true)
+                            taskScope.actionQueue.discardPending()
+                            _ = taskScope.releaseAllHeldInputs()
                         case .blocked(let reason):
-                            recordStreamAbort("blocked", stopReason: "安全阻断", status: TaskCheckpoint.statusBlocked, message: "被安全策略阻断：\(reason)")
-                            return true
+                            if taskScope.runControl.isInterrupted {
+                                taskScope.actionQueue.discardPending()
+                                _ = taskScope.releaseAllHeldInputs()
+                                return
+                            }
+                            roundState.abort(reason: "blocked", stopReason: "安全阻断", status: TaskCheckpoint.statusBlocked, message: "被安全策略阻断：\(reason)")
+                            taskScope.actionQueue.discardPending()
+                            _ = taskScope.releaseAllHeldInputs()
                         case .failed(let reason):
-                            switch actionFailureRecovery.record(outcome.outcome, action: action, step: step) {
+                            switch roundState.recordFailure(record.outcome, action: action, step: step) {
                             case .recoverable(let feedback, _):
-                                recordRecoverableFailureFeedback(feedback, action: action)
-                                return false
+                                roundState.recordRecoverableFeedback(feedback, safeOutcome: "动作 \(action.name) 失败，已反馈纠错")
+                                self.workspace.appendAudit(kind: "execution", message: feedback)
                             case .exhausted(let feedback, _):
-                                recordRecoverableFailureFeedback(feedback, action: action)
-                                recordStreamAbort("failed", stopReason: "动作失败", status: TaskCheckpoint.statusFailed, message: "动作失败：\(reason)")
-                                return true
+                                roundState.recordRecoverableFeedback(feedback, safeOutcome: "动作 \(action.name) 失败，已反馈纠错")
+                                self.workspace.appendAudit(kind: "execution", message: feedback)
+                                roundState.abort(reason: "failed", stopReason: "动作失败", status: TaskCheckpoint.statusFailed, message: "动作失败：\(reason)")
+                                taskScope.actionQueue.discardPending()
+                                _ = taskScope.releaseAllHeldInputs()
                             case .blocked(let blockReason):
-                                recordStreamAbort("blocked", stopReason: "安全阻断", status: TaskCheckpoint.statusBlocked, message: "被安全策略阻断：\(blockReason)")
-                                return true
+                                roundState.abort(reason: "blocked", stopReason: "安全阻断", status: TaskCheckpoint.statusBlocked, message: "被安全策略阻断：\(blockReason)")
+                                taskScope.actionQueue.discardPending()
+                                _ = taskScope.releaseAllHeldInputs()
                             case .stopped(let stopReason):
-                                finalMessage = ""
-                                recordStreamAbort("modelStop", stopReason: "模型安全停止", status: TaskCheckpoint.statusStopped, message: stopReason)
-                                return true
+                                roundState.abort(reason: "modelStop", stopReason: "模型安全停止", status: TaskCheckpoint.statusStopped, message: stopReason, clearFinalMessage: true)
+                                taskScope.actionQueue.discardPending()
+                                _ = taskScope.releaseAllHeldInputs()
                             case .succeeded:
-                                return false
+                                break
                             }
                         default:
-                            _ = actionFailureRecovery.record(outcome.outcome, action: action, step: step)
-                            return false
+                            _ = roundState.recordFailure(record.outcome, action: action, step: step)
                         }
+                    }
+                    taskScope.actionQueue.setHandler { queued, index, total in
+                        handleQueuedAction(queued, index: index, total: total)
                     }
 
                     func handleStreamEvents(_ events: [OfficialAdapterEvent]) {
@@ -3883,22 +4260,30 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                                         "raw_line_count": String(preview.rawLineCount)
                                     ]
                                 )
-                                if streamAbortReason == nil {
-                                    recordStreamAbort(
-                                        "unexecutedPreview",
-                                        stopReason: "等待格式纠错",
-                                        status: TaskCheckpoint.statusPaused
-                                    )
-                                }
+                                // 预览不立即中止：已入队的 done/动作仍可执行，本轮末尾统一转暂停保留断点（ADR-5 / P2-6）。
+                                roundConsumerStopped = true
                                 continue
                             }
-                            if stopRound || streamAbortReason != nil { break }
+                            if roundConsumerStopped || roundState.abortReason != nil || taskScope.runControl.isInterrupted { break }
                             switch event {
                             case .action(let action, _, let rawLine):
-                                _ = executeStreamedAction(action, rawLine: rawLine)
+                                roundStreamSeq += 1
+                                let queued = QueuedAction(
+                                    round: step,
+                                    streamSeq: roundStreamSeq,
+                                    action: action,
+                                    rawLine: rawLine,
+                                    frameToken: roundFrameToken
+                                )
+                                taskScope.actionQueue.enqueue(queued)
                             case .cancelConfirmation(let command, let rawLine):
-                                let didCancelPending = self.cancelPendingConfirmation(reason: "模型请求 cancelConfirmation")
-                                let cancelledEvent = officialSafetyCoordinator.cancelConfirmation()
+                                roundStreamSeq += 1
+                                let cancelledCount = taskScope.confirmationBroker.cancelQueued(
+                                    upTo: roundStreamSeq,
+                                    reason: "模型请求 cancelConfirmation"
+                                )
+                                let didCancelPending = cancelledCount > 0
+                                let cancelledEvent = taskSafetyCoordinator.cancelConfirmation()
                                 var note = "cancelConfirmation："
                                 if case .safetyFinished(let payload) = cancelledEvent {
                                     note += "安全协调器取消 checkID=\(payload.checkID) outcome=\(payload.outcome.rawValue)"
@@ -3907,42 +4292,59 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                                 }
                                 note += didCancelPending ? "；已取消等待中的确认面板" : "；当前没有等待中的确认面板"
                                 let line = "\(note) · \(command.kind.rawValue) \(rawLine.prefix(80))"
-                                roundActionResults.append(line)
-                                roundSafeActionSummaries.append("取消等待中的确认")
-                                roundSafeOutcomeSummaries.append(didCancelPending ? "已取消确认面板" : "没有等待中的确认")
-                                history.append(line)
+                                roundState.appendEventLine(
+                                    line,
+                                    safeAction: "取消等待中的确认",
+                                    safeOutcome: didCancelPending ? "已取消确认面板" : "没有等待中的确认"
+                                )
                                 self.workspace.appendAudit(kind: "safety", message: line)
+                                _ = taskScope.releaseAllHeldInputs()
                             case .reply(let answer, let rawLine):
                                 if !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                     finalVisibleAnswer = answer.trimmingCharacters(in: .whitespacesAndNewlines)
                                 }
+                                roundStreamSeq += 1
                                 let action = Action.done(message: answer.isEmpty ? nil : answer)
-                                _ = executeStreamedAction(action, rawLine: rawLine)
+                                let queued = QueuedAction(
+                                    round: step,
+                                    streamSeq: roundStreamSeq,
+                                    action: action,
+                                    rawLine: rawLine,
+                                    frameToken: roundFrameToken
+                                )
+                                taskScope.actionQueue.enqueue(queued)
                             case .modelOnly(let command, let rawLine, let reason):
                                 let line = "官方风格命令仅保留模型（未执行）：\(command.kind.rawValue) \(rawLine.prefix(120)) -> \(reason)"
-                                roundActionResults.append(line)
-                                roundSafeActionSummaries.append("仅解析未执行命令 \(command.kind.rawValue)")
-                                roundSafeOutcomeSummaries.append("未执行")
-                                history.append(line)
+                                roundState.appendEventLine(line, safeAction: "仅解析未执行命令 \(command.kind.rawValue)", safeOutcome: "未执行")
                                 self.workspace.appendAudit(kind: "model", message: line)
                             case .parseError(let message):
-                                streamParseError = message
                                 if let proseHint = TaskFailurePresentation.proseWithoutDonePauseMessage(for: message) {
                                     // 模型只给了纯文字没有显式 done：不把原文放入气泡，也不让任务停在“响应中”；暂停并给出明确重试提示。
-                                    recordStreamAbort("parseError", stopReason: "模型未按 done 协议回复", status: TaskCheckpoint.statusPaused, message: proseHint)
+                                    roundState.abort(reason: "parseError", stopReason: "模型未按 done 协议回复", status: TaskCheckpoint.statusPaused, message: proseHint)
+                                    roundConsumerStopped = true
+                                    _ = taskScope.releaseAllHeldInputs()
                                 } else {
-                                    switch actionFailureRecovery.recordParseError(message: message, step: step) {
+                                    switch roundState.recordParseError(message, step: step) {
                                     case .recoverable(let feedback, _):
-                                        recordRecoverableFailureFeedback(feedback)
-                                        // 解析错误会终止本回复剩余行，但不终止任务；结束本轮并让下一轮携带纠错反馈继续。
-                                        streamAbortReason = "recoverableParseError"
+                                        roundState.recordRecoverableFeedback(feedback, safeOutcome: "命令解析失败，已反馈纠错")
+                                        self.workspace.appendAudit(kind: "execution", message: feedback)
+                                        // 解析错误会终止本回复剩余行，但不终止任务；已入队的完整动作仍执行，下一轮携带纠错反馈继续。
+                                        roundState.setAbortReasonOnly("recoverableParseError")
+                                        roundConsumerStopped = true
                                     case .exhausted(let feedback, _):
-                                        recordRecoverableFailureFeedback(feedback)
-                                        recordStreamAbort("parseError", stopReason: "模型输出解析失败", status: TaskCheckpoint.statusFailed, message: "模型输出解析失败：\(message)")
+                                        roundState.recordRecoverableFeedback(feedback, safeOutcome: "命令解析失败，已反馈纠错")
+                                        self.workspace.appendAudit(kind: "execution", message: feedback)
+                                        roundState.abort(reason: "parseError", stopReason: "模型输出解析失败", status: TaskCheckpoint.statusFailed, message: "模型输出解析失败：\(message)")
+                                        roundConsumerStopped = true
+                                        _ = taskScope.releaseAllHeldInputs()
                                     case .blocked(let reason):
-                                        recordStreamAbort("blocked", stopReason: "安全阻断", status: TaskCheckpoint.statusBlocked, message: "被安全策略阻断：\(reason)")
+                                        roundState.abort(reason: "blocked", stopReason: "安全阻断", status: TaskCheckpoint.statusBlocked, message: "被安全策略阻断：\(reason)")
+                                        roundConsumerStopped = true
+                                        _ = taskScope.releaseAllHeldInputs()
                                     case .stopped(let reason):
-                                        recordStreamAbort("modelStop", stopReason: "模型安全停止", status: TaskCheckpoint.statusStopped, message: reason)
+                                        roundState.abort(reason: "modelStop", stopReason: "模型安全停止", status: TaskCheckpoint.statusStopped, message: reason, clearFinalMessage: true)
+                                        roundConsumerStopped = true
+                                        _ = taskScope.releaseAllHeldInputs()
                                     case .succeeded:
                                         break
                                     }
@@ -3960,28 +4362,27 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     func finalizeAdapter(truncated: Bool = false, forceCancel: Bool = false) {
                         guard !adapterFinalized else { return }
                         adapterFinalized = true
+                        let executedSoFar = roundState.executedCount
+                        let abortNow = roundState.abortReason
+                        let preserveTail = abortNow == nil
+                            || abortNow == "done"
+                            || abortNow == "deferredDone"
+                            || abortNow == "waitForUser"
+                            || abortNow == "unexecutedPreview"
                         let tail: [OfficialAdapterEvent]
-                        if forceCancel {
-                            // 错误/取消/超时路径：丢弃尚未成行的半截命令与未消费事件，避免超时后仍执行尾部动作。
-                            tail = officialAdapter.cancel()
-                        } else if truncated {
-                            if executedActionCount > 0 {
+                        if truncated {
+                            if executedSoFar > 0 {
                                 // 已经执行的批量动作保留；达到 max_tokens/过滤上限时只丢弃不完整尾部并继续下一轮新截图，不把整个任务判失败。
-                                let line = "第\(step)轮模型输出达到长度/过滤上限被截断：已执行 \(executedActionCount) 个动作，停止执行不完整尾部并抓取新截图继续"
-                                roundActionResults.append(line)
-                                roundSafeOutcomeSummaries.append("模型输出被截断，已执行动作保留，下一轮抓新截图继续")
-                                history.append(line)
+                                let line = "第\(step)轮模型输出达到长度/过滤上限被截断：已执行 \(executedSoFar) 个动作，停止执行不完整尾部并抓取新截图继续"
+                                roundState.markTruncated(line: line, safeOutcome: "模型输出被截断，已执行动作保留，下一轮抓新截图继续")
                                 self.workspace.appendAudit(kind: "model", message: line)
-                                streamAbortReason = "truncated"
                             }
                             tail = officialAdapter.finish(truncated: true)
-                        } else if streamAbortReason == nil
-                                    || streamAbortReason == "done"
-                                    || streamAbortReason == "deferredDone"
-                                    || streamAbortReason == "waitForUser" {
-                            // 显式 done 之后的尾随文字仍由 finish() 产出一次未执行预览，不能走 cancel 丢掉。
+                        } else if preserveTail {
+                            // 显式 done 之后的尾随文字仍由 finish() 产出一次未执行预览，不能走 cancel 丢掉（P2-6 / ADR-5）。
                             tail = officialAdapter.finish(truncated: false)
                         } else {
+                            // 错误/取消/超时路径：丢弃尚未成行的半截命令与未消费事件，避免超时后仍执行尾部动作。
                             tail = officialAdapter.cancel()
                         }
                         handleStreamEvents(tail)
@@ -3996,14 +4397,16 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         uptime: ProcessInfo.processInfo.systemUptime,
                         frameCapturedAt: frame.capturedAt,
                         roundTripTimeMs: nil,
-                        heldModifiers: executor.heldModifierSnapshot(),
-                        confirmedCommands: officialSafetyCoordinator.recentConfirmedCommands,
+                        heldModifiers: taskScope.executor.heldModifierSnapshot(),
+                        confirmedCommands: taskSafetyCoordinator.recentConfirmedCommands,
+                        userInputMonotonic: pendingUserInputMonotonic,
                         customInstructions: snapshot.customInstructions,
                         localTelemetry: self.telemetryRecorder.latest()
                     )
+                    pendingUserInputMonotonic = nil
                     self.workspace.appendAudit(
                         kind: "model",
-                        message: "第\(step)轮逐帧上下文：date=\(frameContext.date) time=\(frameContext.time) monotonic=\(frameContext.monotonicTime.map { String(format: "%.3f", $0) } ?? "absent") frame=\(frameContext.frameTime.map { String(format: "%.3f", $0) } ?? "absent") rtt=\(frameContext.roundTripTimeMs.map { String(format: "%.3fms", $0) } ?? "absent") local_telemetry=\(frameContext.localTelemetry?.summaryLine ?? "absent") held=[\(frameContext.heldModifiers.joined(separator: ","))] confirmed=\(frameContext.confirmedCommands.count)"
+                        message: "第\(step)轮逐帧上下文：date=\(frameContext.date) time=\(frameContext.time) monotonic=\(frameContext.monotonicTime.map { String(format: "%.3f", $0) } ?? "absent") frame=\(frameContext.frameTime.map { String(format: "%.3f", $0) } ?? "absent") rtt=\(frameContext.roundTripTimeMs.map { String(format: "%.3fms", $0) } ?? "absent") local_telemetry=\(frameContext.localTelemetry?.summaryLine ?? "absent") held=[\(frameContext.heldModifiers.joined(separator: ","))] confirmed=\(frameContext.confirmedCommands.count) user_input=\(frameContext.userInputMonotonic.map { String(format: "%.3f", $0) } ?? "absent")"
                     )
                     let prepMs = LocalTelemetrySample.ms(since: roundPrepStart) ?? 0
                     self.workspace.appendAudit(
@@ -4012,6 +4415,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     )
                     let modelRoundTripStart = Date()
                     var activeModel = config.model
+                    var streamThrown: Error?
                     do {
                         let streamReply = try await client.stream(
                             task: effectivePrompt,
@@ -4043,12 +4447,15 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                                         step: step
                                     ))
                                 }
-                                if stopRound || streamAbortReason != nil { return }
+                                if roundConsumerStopped || taskScope.runControl.isInterrupted { return }
+                                let abortNow = roundState.abortReason
+                                // done/deferredDone 后仍继续消费：让适配器把尾随文字缓存到 postDoneBuffer，finish() 才能产出未执行预览（P2-6 / ADR-5）。
+                                if abortNow != nil && abortNow != "done" && abortNow != "deferredDone" { return }
                                 let events = officialAdapter.consume(delta)
                                 handleStreamEvents(events)
                             },
                             shouldCancel: {
-                                token != self.runToken || self.stopController.shouldStop || streamAbortReason != nil
+                                token != self.runToken || self.stopController.shouldStop || roundState.abortReason != nil || taskScope.runControl.isInterrupted
                             },
                             onEvent: { [weak self] event in
                                 guard let self else { return }
@@ -4062,7 +4469,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                                 if let rawStatus = update.rawStatus, let hint = update.hint {
                                     self.setStatus(rawStatus, color: UITheme.accentBlue, spinning: true, hint: hint)
                                 }
-                            }
+                            },
+                            timeoutSuspension: taskScope.streamSuspension
                         )
                         roundModelRoundTripMs = LocalTelemetrySample.ms(since: modelRoundTripStart)
                         modelReplyContent = streamReply.content
@@ -4074,14 +4482,52 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         let firstContentText = streamReply.timeToFirstContent.map { String(format: "%.2f", $0) + "s" } ?? "-"
                         self.workspace.appendAudit(
                             kind: "model",
-                            message: "第\(step)轮流式结束：耗时 \(String(format: "%.2f", streamReply.elapsed))s finish=\(streamReply.finishReason ?? "-") reasoning_chars=\(streamReply.reasoningCharacters) content_chars=\(streamReply.content.count) actions=\(executedActionCount) 首包=\(firstResponseText) 首字=\(firstOutputText) 首内容=\(firstContentText)"
+                            message: "第\(step)轮流式结束：耗时 \(String(format: "%.2f", streamReply.elapsed))s finish=\(streamReply.finishReason ?? "-") reasoning_chars=\(streamReply.reasoningCharacters) content_chars=\(streamReply.content.count) actions=\(roundState.executedCount) 首包=\(firstResponseText) 首字=\(firstOutputText) 首内容=\(firstContentText)"
                         )
                         let finish = streamReply.finishReason?.lowercased()
-                        let truncated = streamAbortReason == nil && (finish == "length" || finish == "content_filter")
+                        let truncated = roundState.abortReason == nil && (finish == "length" || finish == "content_filter")
                         finalizeAdapter(truncated: truncated)
                     } catch {
                         finalizeAdapter(forceCancel: true)
-                        if let abort = streamAbortReason, abort != "userStop" {
+                        streamThrown = error
+                    }
+                    // 轮末 barrier：等本轮已入队动作全部执行完，再由任务循环统一合并结果（不阻塞主线程/SSE 消费线程）。
+                    await taskScope.actionQueue.waitForBarrier()
+                    let snap = roundState.snapshot()
+                    _ = taskScope.ledger.drain()
+                    // 合并动作结果到本轮变量（后续历史/断点/conversation/遥测统一读取）。
+                    executedActionCount = snap.executedCount
+                    executedActions = snap.executedActions
+                    roundActionResults = snap.actionResults
+                    roundSafeActionSummaries = snap.safeActionSummaries
+                    roundSafeOutcomeSummaries = snap.safeOutcomeSummaries
+                    for line in snap.historyLines { history.append(line) }
+                    roundVisibleAnswer = snap.visibleAnswer
+                    roundDeferredProgressMessage = snap.deferredProgressMessage
+                    roundActionDurationMs = snap.actionDurationMs
+                    roundContinuationNote = nil
+                    for note in snap.continuationNotes { appendContinuationNote(note) }
+                    if let stopReason = snap.stopReason {
+                        roundReason = stopReason
+                        stopRound = true
+                    }
+                    if let status = snap.taskStatus { taskStatus = status }
+                    if let message = snap.finalMessage { finalMessage = message }
+                    if let waiting = snap.waitingForUserReason {
+                        cp.waitingForUserReason = waiting
+                        cp.status = TaskCheckpoint.statusPaused
+                        cp.wasPaused = true
+                    }
+                    if let error = streamThrown {
+                        let physicalInterrupted = taskScope.runControl.currentInterruption?.isPhysicalInput == true
+                            && token == self.runToken
+                            && !self.stopController.shouldStop
+                        if physicalInterrupted && (snap.abortReason == nil || snap.abortReason == "userStop") {
+                            // 物理输入接管打断本轮：不抛错、不整任务暂停；由轮末转入下一轮等新帧。
+                            roundModelRoundTripMs = LocalTelemetrySample.ms(since: modelRoundTripStart)
+                            modelElapsedSeconds = Date().timeIntervalSince(modelRoundTripStart)
+                            self.workspace.appendAudit(kind: "input", message: "第\(step)轮流式请求因物理输入接管提前中止；已执行动作不重放，待新帧后继续下一轮")
+                        } else if let abort = snap.abortReason, abort != "userStop" {
                             // done/blocked/failed/parseError/actionLimit/truncated/deferredDone 是我们主动中止剩余流，属于本轮正常收尾。
                             roundModelRoundTripMs = LocalTelemetrySample.ms(since: modelRoundTripStart)
                             modelElapsedSeconds = Date().timeIntervalSince(modelRoundTripStart)
@@ -4095,13 +4541,16 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                             roundSafeOutcomeSummaries.append("模型流式响应超时，已执行动作保留，下一轮抓新截图继续")
                             history.append(line)
                             self.workspace.appendAudit(kind: "model", message: line)
-                            streamAbortReason = "streamTimeout"
                             appendContinuationNote("上一轮模型流式响应超过时长上限被中止（已执行 \(executedActionCount) 个动作），未执行的剩余命令已丢弃。下一轮请先核对最新截图，只输出当前截图能确定的少量必要动作（通常 1~3 条），需要观察变化时及时停止输出、等待下一轮新截图，不要一次输出几十上百条重复动作或长串等待。")
-                        } else if token != self.runToken || self.stopController.shouldStop || streamAbortReason == "userStop" {
+                        } else if token != self.runToken || self.stopController.shouldStop || snap.abortReason == "userStop" {
                             stopRound = true
                             roundReason = "用户停止"
                             taskStatus = TaskCheckpoint.statusStopped
                             self.workspace.appendAudit(kind: "model", message: "第\(step)轮流式请求已取消；已执行动作不重放")
+                        } else if physicalInterrupted {
+                            roundModelRoundTripMs = LocalTelemetrySample.ms(since: modelRoundTripStart)
+                            modelElapsedSeconds = Date().timeIntervalSince(modelRoundTripStart)
+                            self.workspace.appendAudit(kind: "input", message: "第\(step)轮流式请求因物理输入接管提前中止；已执行动作不重放，待新帧后继续下一轮")
                         } else if let modelError = error as? ModelError, case .cancelled = modelError {
                             throw modelError
                         } else {
@@ -4221,7 +4670,14 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     cp.updatedAt = Date()
                     self.checkpointStore.save(cp)
                     self.updateQueueProgress(queueItemID, steps: cp.step, checkpointID: cp.id)
+                    // P2-6 / ADR-5：出现未执行原文预览（含 done 后尾随文字）时暂停并保留可恢复断点，保证「格式纠错重试」可用。
+                    if finalUnexecutedPreview != nil {
+                        stopRound = true
+                        roundReason = "等待格式纠错"
+                        taskStatus = TaskCheckpoint.statusPaused
+                    }
                     if stopRound {
+                        _ = taskScope.releaseAllHeldInputs()
                         endReason = roundReason ?? "对话已结束"
                         switch endReason {
                         case "模型完成": taskStatus = "completed"
@@ -4232,6 +4688,14 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         default: taskStatus = "stopped"
                         }
                         break
+                    }
+                    // 物理输入接管打断本轮：不整任务暂停；跳过画面等待，下一轮开头先等打断后的新帧并携带 User input 提示。
+                    if taskScope.runControl.currentInterruption?.isPhysicalInput == true {
+                        pendingFrame = nil
+                        minSequenceForNextFrame = nil
+                        self.workspace.appendAudit(kind: "input", message: "第\(step)轮因物理输入接管结束，跳过画面等待直接进入下一轮（先等打断后的新帧）")
+                        self.setStatus("Execution", color: UITheme.accentBlue, spinning: true, hint: "物理输入接管，等待新帧后继续…")
+                        continue
                     }
                     if step >= maxSteps {
                         endReason = "达到最大轮数"
@@ -4259,7 +4723,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         timeout: waitPlan.timeout,
                         settle: waitPlan.settle,
                         interruptCheck: {
-                            self.steeringQueue.hasPending || self.stopController.shouldStop || token != self.runToken
+                            self.steeringQueue.hasPending || self.stopController.shouldStop || token != self.runToken || taskScope.runControl.isInterrupted
                         }
                     )
                     if case .interrupted = outcome {
@@ -4296,10 +4760,14 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 }
                 }
             } catch let error as CaptureError {
+                taskScope.actionQueue.discardPending()
+                _ = taskScope.releaseAllHeldInputs()
                 finalMessage = error.localizedDescription
                 endReason = "抓屏失败"
                 taskStatus = TaskCheckpoint.statusFailed
             } catch {
+                taskScope.actionQueue.discardPending()
+                _ = taskScope.releaseAllHeldInputs()
                 if self.stopController.shouldStop || token != self.runToken {
                     finalMessage = ""
                     endReason = "用户停止"
@@ -4393,7 +4861,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             )
             try? self.localStore?.bindHistorySession(sessionID: historySessionID, taskID: runRecordID, checkpointID: finalCheckpointID, status: taskStatus)
             self.persistReplyAttachmentIfNeeded(finalMessage: finalMessage, taskID: runRecordID)
-            self.physicalInputMonitor.stop()
+            // 物理输入监听默认常驻（应用退出时 stop），任务结束不再关闭，保证下一次任务起始即可接管。
             self.workspace.appendAudit(kind: "task", message: "结束（\(endReason)）：\(finalMessage.isEmpty ? prompt : finalMessage)")
             // TTS：只播报关键回复；后续任务将接续时先不播上一轮结果。
             if followUpPrompt == nil, let event = SpeechEventClassifier.classify(taskStatus: taskStatus, finalMessage: finalMessage), token == self.runToken {
@@ -4663,7 +5131,14 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         return glass
     }
 
-    private func presentConfirmation(action: Action, title: String, reason: String, timeout: TimeInterval, completion: @escaping (ConfirmationResult) -> Void) {
+    private func presentConfirmation(
+        action: Action,
+        title: String,
+        reason: String,
+        timeout: TimeInterval,
+        timeoutText: String = "确认超时",
+        completion: @escaping (ConfirmationResult) -> Void
+    ) {
         // 防重复弹窗：同一时刻只保留一个确认气泡；已有确认等待时不再覆盖完成回调，也不叠弹第二个。
         if confirmCompletion != nil {
             completion(.cancel("已有确认等待中，未重复弹窗"))
@@ -4673,6 +5148,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         speechOutput.setApprovalActive(true)
         let panel = setupConfirmationPanelIfNeeded()
         confirmCompletion = completion
+        confirmTimeoutText = timeoutText
         confirmTitleLabel?.stringValue = title
         confirmActionLabel?.stringValue = action.summary
         confirmReasonLabel?.stringValue = reason
@@ -4732,7 +5208,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         guard let deadline = confirmDeadline, confirmCompletion != nil else { return }
         let remaining = deadline.timeIntervalSinceNow
         if remaining <= 0 {
-            finishConfirmation(.cancel("确认超时"))
+            finishConfirmation(.cancel(confirmTimeoutText))
             return
         }
         let total = max(0.1, settings.confirmationTimeoutSeconds)
@@ -4783,5 +5259,34 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         }
         confirmPanel?.orderOut(nil)
         completion(result)
+    }
+
+    /// ConfirmationBroker 取消/超时后仅收起面板，不重复触发 completion（结果已由 broker 结算）。
+    private func dismissConfirmationPanel() {
+        guard confirmCompletion != nil else {
+            confirmPanel?.orderOut(nil)
+            return
+        }
+        speechOutput.setApprovalActive(false)
+        confirmCompletion = nil
+        confirmTimer?.invalidate()
+        confirmTimer = nil
+        confirmDeadline = nil
+        if let monitor = confirmEscapeMonitor {
+            NSEvent.removeMonitor(monitor)
+            confirmEscapeMonitor = nil
+        }
+        confirmPanel?.orderOut(nil)
+    }
+
+    private func presentBrokerConfirmation(request: ConfirmationRequest, completion: @escaping (ConfirmationResult) -> Void) {
+        presentConfirmation(
+            action: request.action,
+            title: request.title,
+            reason: request.reason,
+            timeout: request.timeoutSeconds,
+            timeoutText: "确认超时（\(request.timeoutNumberText)s）",
+            completion: completion
+        )
     }
 }

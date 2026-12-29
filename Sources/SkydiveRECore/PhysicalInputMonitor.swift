@@ -3,7 +3,7 @@ import CoreGraphics
 import ApplicationServices
 import AppKit
 
-/// 物理输入自动暂停策略（纯逻辑，可离线自测；新默认关闭，仅兼容旧配置/测试）。
+/// 物理输入去抖策略（纯逻辑，可离线自测）：同一时间窗口内的连发事件只触发一次接管。
 public struct PhysicalInputPausePolicy: Equatable, Sendable {
     public var debounceSeconds: Double
     public private(set) var lastTriggeredAt: Date?
@@ -26,20 +26,32 @@ public struct PhysicalInputPausePolicy: Equatable, Sendable {
     }
 }
 
-/// 物理输入是否应当触发自动暂停（纯逻辑，覆盖暂停态/恢复宽限期/语音/开关守卫）。
-public enum PhysicalInputPauseDecision {
-    public static func shouldPause(
+/// 物理输入是否应当接管当前轮（打断本轮、释放、等待新帧；纯逻辑，覆盖全部守卫）。
+public enum PhysicalInputTakeoverPolicy {
+    public static func shouldTakeOver(
         running: Bool,
         pauseOnPhysicalInput: Bool,
         voiceActive: Bool,
-        alreadyPaused: Bool,
+        alreadyPausedOrInterrupted: Bool,
         graceUntil: Date?,
         now: Date
     ) -> Bool {
-        guard running, pauseOnPhysicalInput, !voiceActive, !alreadyPaused else { return false }
+        guard running, pauseOnPhysicalInput, !voiceActive, !alreadyPausedOrInterrupted else { return false }
         // 点「继续/恢复/启动」本身也是物理点击：事件回调可能晚于 resumeTask/startTask 到达，宽限期内忽略。
         if let graceUntil, graceUntil > now { return false }
         return true
+    }
+}
+
+public struct PhysicalInputDetection: Equatable, Sendable {
+    public let kind: String
+    public let timestamp: Date
+    public let isSynthetic: Bool
+
+    public init(kind: String, timestamp: Date, isSynthetic: Bool) {
+        self.kind = kind
+        self.timestamp = timestamp
+        self.isSynthetic = isSynthetic
     }
 }
 
@@ -56,8 +68,8 @@ public enum PhysicalInputPermission {
 
     public static var guidance: String {
         isListeningAuthorized
-            ? "Input Monitoring 已授权（旧版物理输入暂停兼容，默认不再自动暂停任务）。"
-            : "未授权 Input Monitoring：仅旧版物理输入暂停兼容功能需要；新默认不再因物理输入自动暂停。"
+            ? "Input Monitoring 已授权：物理键鼠输入默认接管并打断当前轮（释放按键、等新帧）；可在 settings.json 关闭 pauseOnPhysicalInput。"
+            : "未授权 Input Monitoring：物理键鼠接管不可用（可手动暂停/停止）；授权系统监听权限后生效。"
     }
 }
 
@@ -75,7 +87,7 @@ public enum InputEventOrigin: Equatable, Sendable {
 
 /// 本 App 合成事件的识别标记。
 /// CGEventPost 注入到 HID 事件流后，事件源的 `eventSourceUnixProcessID` 可能被系统改写成 0，
-/// 仅靠 PID / privateState 判断会把自己的点击、打字误判成物理输入并自动暂停任务。
+/// 仅靠 PID / privateState 判断会把自己的点击、打字误判成物理输入并误触发接管。
 /// 因此所有注入事件统一打上 `eventSourceUserData` 魔数，并优先使用 `.privateState` 事件源。
 public enum SyntheticEventMarker {
     /// 'SKDR'，32 位内，写入 CGEvent 的 eventSourceUserData。
@@ -214,12 +226,17 @@ public struct PhysicalInputTracker: Equatable, Sendable {
     public mutating func reset() {
         lastPhysicalInputAt = nil
     }
+
+    public mutating func recordSynthetic(at now: TimeInterval) {
+        lastPhysicalInputAt = now
+    }
 }
 
 /// 全局物理输入监听（CGEventTap listenOnly）。需要 Input Monitoring 权限；
 /// 仅监听、不拦截、不修改事件；忽略本进程通过 CGEventPost 注入的合成事件。
 public final class PhysicalInputMonitor: @unchecked Sendable {
     public var onPhysicalInput: ((String) -> Void)?
+    public var onPhysicalInputEvent: ((PhysicalInputDetection) -> Void)?
     public var onStateChange: ((String) -> Void)?
 
     private let queue = DispatchQueue(label: "io.github.cleanroom.skydive-re.physical-input")
@@ -245,6 +262,22 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
     /// 最后一次真实物理输入的时间（Unix epoch 秒）；未监听到或监听刚启动时返回 nil。
     public func lastPhysicalInputTimestamp() -> TimeInterval? {
         queue.sync { tracker.lastPhysicalInputAt }
+    }
+
+    /// 仅测试注入：绕过权限与事件来源分类，记录合成检测并主线程投递回调。
+    /// 正常启动的 App 只在 SKYDIVE_E2E_SCENARIO 存在时由驱动调用。
+    @discardableResult
+    public func injectForE2E(_ kind: String = "键盘", at date: Date = Date()) -> Bool {
+        let detection = PhysicalInputDetection(kind: kind, timestamp: date, isSynthetic: true)
+        queue.sync {
+            tracker.recordSynthetic(at: date.timeIntervalSince1970)
+            _ = policy.shouldPause(at: date)
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.onPhysicalInputEvent?(detection)
+            self?.onPhysicalInput?(kind)
+        }
+        return true
     }
 
     @discardableResult
@@ -394,7 +427,9 @@ public final class PhysicalInputMonitor: @unchecked Sendable {
         let should = queue.sync { policy.shouldPause(at: date) }
         guard should else { return false }
         if deliverCallback {
+            let detection = PhysicalInputDetection(kind: kind, timestamp: date, isSynthetic: false)
             DispatchQueue.main.async { [weak self] in
+                self?.onPhysicalInputEvent?(detection)
                 self?.onPhysicalInput?(kind)
             }
         }

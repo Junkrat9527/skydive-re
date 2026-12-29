@@ -233,7 +233,7 @@ public final class ModelSafetyReviewAdapter: SafetyModelReviewing {
     }
 }
 
-/// 本地规则前置安全复核器。状态仅在单轮执行内累积（逐字 type 的累积文本、按住修饰键）。
+/// 本地规则前置安全复核器。状态在任务内跨轮累积（逐字 type/clipboard_write 的累积文本、按住修饰键），任务结束/取消时 reset。
 public final class ActionSafetyReviewer {
     public var config: SafetyReviewConfig
     public var modelReviewer: SafetyModelReviewing?
@@ -269,6 +269,10 @@ public final class ActionSafetyReviewer {
             textCandidates.append(accumulatedTypedText)
         case .axSetValue(_, let value):
             appendTypedText(value)
+            textCandidates.append(accumulatedTypedText)
+        case .clipboardWrite(let text):
+            // 写入剪贴板的文本与 type 同一套文本安全规则；clipboard_read 仍不入规则。
+            appendTypedText(text)
             textCandidates.append(accumulatedTypedText)
         case .key(let rawName):
             let normalized = normalizeKeyName(rawName)
@@ -306,8 +310,8 @@ public final class ActionSafetyReviewer {
             accumulatedTypedText = ""
             return .allow
         default:
-            // clipboard_write / clipboard_read / inspect / wait / done / 截图 / 批注 / 剪贴板等不做文本规则复核，
-            // 避免把普通复制、搜索和只读操作误杀。
+            // clipboard_read / inspect / wait / done / 截图 / 批注等不做文本规则复核，
+            // 避免把只读或纯展示操作误杀。
             return .allow
         }
 

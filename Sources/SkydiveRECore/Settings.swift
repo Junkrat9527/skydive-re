@@ -270,6 +270,8 @@ public struct SkydiveRESettings: Codable, Equatable, Sendable {
     public var modelSpeed: ModelSpeed
     /// 推理档位（旧 JSON 缺省为 default，不发送额外字段）。
     public var reasoningEffort: ReasoningEffort
+    /// 行为策略版本（隐藏字段，仅用于一次性迁移）：缺省旧 JSON 解码为 0，当前版本 2。
+    public var behaviorPolicyVersion: Int
     public var confirmationTimeoutSeconds: Double
     public var dryRunByDefault: Bool
     public var autoSendVoice: Bool
@@ -398,7 +400,7 @@ public struct SkydiveRESettings: Codable, Equatable, Sendable {
         asrChannels: Int = StreamingASRConfig.defaultChannels,
         modelSpeed: ModelSpeed = .unlimited,
         reasoningEffort: ReasoningEffort = .default,
-        confirmationTimeoutSeconds: Double = 60,
+        confirmationTimeoutSeconds: Double = ConfirmationRequest.defaultTimeoutSeconds,
         dryRunByDefault: Bool = false,
         autoSendVoice: Bool = true,
         hasCompletedOnboarding: Bool = false,
@@ -424,7 +426,7 @@ public struct SkydiveRESettings: Codable, Equatable, Sendable {
         stopShortcutModifiers: UInt32 = KeyCombo.defaultStop.modifiers,
         keepFocusInSkydive: Bool = true,
         typeToSkydiveWhileRunning: Bool = true,
-        pauseOnPhysicalInput: Bool = false,
+        pauseOnPhysicalInput: Bool = true,
         recordFPS: Int = 15,
         recordQuality: Double = 0.75,
         recordingResolution: RecordingResolution = .p720,
@@ -463,7 +465,8 @@ public struct SkydiveRESettings: Codable, Equatable, Sendable {
         speechMaxChars: Int = SpeechTextSanitizer.defaultMaxChars,
         onboardingCompletedVersion: Int = 0,
         annotationAutoFadeSeconds: Double = 0,
-        annotationAutoClearSeconds: Double = 0
+        annotationAutoClearSeconds: Double = 0,
+        behaviorPolicyVersion: Int = 2
     ) {
         self.customInstructions = customInstructions
         self.modelBaseURL = modelBaseURL
@@ -488,6 +491,7 @@ public struct SkydiveRESettings: Codable, Equatable, Sendable {
         self.asrChannels = asrChannels
         self.modelSpeed = modelSpeed
         self.reasoningEffort = reasoningEffort
+        self.behaviorPolicyVersion = behaviorPolicyVersion
         self.confirmationTimeoutSeconds = confirmationTimeoutSeconds
         self.dryRunByDefault = dryRunByDefault
         self.autoSendVoice = autoSendVoice
@@ -617,6 +621,8 @@ public struct SkydiveRESettings: Codable, Equatable, Sendable {
         asrChannels = try c.decodeIfPresent(Int.self, forKey: .asrChannels) ?? d.asrChannels
         modelSpeed = try c.decodeIfPresent(ModelSpeed.self, forKey: .modelSpeed) ?? d.modelSpeed
         reasoningEffort = (try? c.decodeIfPresent(ReasoningEffort.self, forKey: .reasoningEffort)) ?? d.reasoningEffort
+        // 缺失版本必须显式解码为 0（不能采用新实例默认 2），否则旧配置无法触发一次性迁移。
+        behaviorPolicyVersion = try c.decodeIfPresent(Int.self, forKey: .behaviorPolicyVersion) ?? 0
         confirmationTimeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .confirmationTimeoutSeconds) ?? d.confirmationTimeoutSeconds
         dryRunByDefault = try c.decodeIfPresent(Bool.self, forKey: .dryRunByDefault) ?? d.dryRunByDefault
         autoSendVoice = try c.decodeIfPresent(Bool.self, forKey: .autoSendVoice) ?? d.autoSendVoice
@@ -743,7 +749,16 @@ public struct SkydiveRESettings: Codable, Equatable, Sendable {
         if !modelTimeoutSeconds.isFinite { modelTimeoutSeconds = AppConfig.defaultTimeoutSeconds }
         modelTimeoutSeconds = max(ModelConfigDraft.timeoutRange.lowerBound, min(ModelConfigDraft.timeoutRange.upperBound, modelTimeoutSeconds))
         modelMaxRetries = max(ModelConfigDraft.maxRetriesRange.lowerBound, min(ModelConfigDraft.maxRetriesRange.upperBound, modelMaxRetries))
+        if !confirmationTimeoutSeconds.isFinite {
+            confirmationTimeoutSeconds = ConfirmationRequest.defaultTimeoutSeconds
+        }
         confirmationTimeoutSeconds = max(1, min(120, confirmationTimeoutSeconds))
+        if behaviorPolicyVersion < 2 {
+            // v0/v1 旧策略一次性迁移到新默认：物理输入默认接管 + 确认默认 15s；v2 之后尊重用户显式值。
+            pauseOnPhysicalInput = true
+            confirmationTimeoutSeconds = ConfirmationRequest.defaultTimeoutSeconds
+            behaviorPolicyVersion = 2
+        }
         composerTopOffset = max(0, min(200, composerTopOffset))
         clickQuietPeriodMs = max(SkydiveRESettings.quietPeriodMsRange.lowerBound, min(SkydiveRESettings.quietPeriodMsRange.upperBound, clickQuietPeriodMs))
         pointerQuietPeriodMs = max(SkydiveRESettings.quietPeriodMsRange.lowerBound, min(SkydiveRESettings.quietPeriodMsRange.upperBound, pointerQuietPeriodMs))
@@ -772,10 +787,8 @@ public struct SkydiveRESettings: Codable, Equatable, Sendable {
         // 设置页已极简化为只配置模型：隐藏的行为项统一使用通用默认值，避免旧严格配置继续生效；
         // Composer 的推理档位是显式用户选择，重启后保留，不在这里重置；仅调整行为项，绝不改动 model/ASR 配置与 API Key。
         modelSpeed = .unlimited
-        pauseOnPhysicalInput = false
         autoSafetyReviewEnabled = true
         safetyReviewStrictness = .standard
-        confirmationTimeoutSeconds = 60
         clickQuietPeriodMs = 0
         pointerQuietPeriodMs = 0
         keyboardQuietPeriodMs = 0
@@ -824,6 +837,12 @@ public final class SettingsStore {
     public let path: String
     private let queue = DispatchQueue(label: "io.github.cleanroom.skydive-re.settings")
     private var cached: SkydiveRESettings
+    private var lastAuditStorage: String?
+
+    /// 最近一次迁移/保存审计信息（成功时通常为 nil；回写失败时保留说明供诊断/测试读取）。
+    public var lastAuditMessage: String? {
+        queue.sync { lastAuditStorage }
+    }
 
     public init(path: String? = nil) {
         let env = ProcessInfo.processInfo.environment
@@ -841,7 +860,25 @@ public final class SettingsStore {
             )
         }
         self.path = resolved
-        self.cached = SettingsStore.read(from: resolved)
+        let rawData = try? Data(contentsOf: URL(fileURLWithPath: resolved))
+        let rawVersion: Int = {
+            guard let rawData,
+                  let object = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+                  let number = object["behaviorPolicyVersion"] as? NSNumber else {
+                return 0
+            }
+            return number.intValue
+        }()
+        let decoded = SettingsStore.read(from: resolved)
+        self.cached = decoded
+        if rawData != nil, rawVersion < 2 {
+            // 旧配置首次加载：迁移后的值只在内存中还不够，必须原子回写并带 v2 标记，避免以后重复迁移。
+            if persist(decoded) {
+                lastAuditStorage = "settings behaviorPolicyVersion migrated \(rawVersion) -> 2 (pauseOnPhysicalInput=true, confirmationTimeoutSeconds=15)"
+            } else {
+                lastAuditStorage = "settings behaviorPolicyVersion migration persist failed (kept in-memory values; will retry next launch)"
+            }
+        }
     }
 
     public static func read(from path: String) -> SkydiveRESettings {
@@ -885,18 +922,32 @@ public final class SettingsStore {
         return defaults
     }
 
-    private func persist(_ settings: SkydiveRESettings) {
+    @discardableResult
+    private func persist(_ settings: SkydiveRESettings) -> Bool {
         let url = URL(fileURLWithPath: path)
+        let dir = url.deletingLastPathComponent()
+        let tempURL = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
         do {
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(settings)
-            try data.write(to: url, options: .atomic)
-            // 设置文件可能包含模型 API Key：收紧为仅当前用户可读写（0600）。
+            // 先写同目录临时文件并设 0600，再原子替换目标，避免短暂出现宽松权限。
+            try data.write(to: tempURL, options: [])
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempURL.path)
+            if FileManager.default.fileExists(atPath: url.path) {
+                _ = try FileManager.default.replaceItemAt(url, withItemAt: tempURL)
+            } else {
+                try FileManager.default.moveItem(at: tempURL, to: url)
+            }
+            // 设置文件可能包含模型 API Key：最终文件始终收紧为仅当前用户可读写（0600）。
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            return true
         } catch {
-            // 设置保存失败不应让 UI 崩溃；保留内存值。
+            // 设置保存失败不应让 UI 崩溃；保留内存值并记录审计，下次启动可重试。
+            try? FileManager.default.removeItem(at: tempURL)
+            lastAuditStorage = "settings persist failed: \(error.localizedDescription)"
+            return false
         }
     }
 }

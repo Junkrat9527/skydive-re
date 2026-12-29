@@ -3138,6 +3138,8 @@ public struct OfficialFrameContext: Equatable, Sendable {
     public var roundTripTimeMs: Double?
     public var heldModifiers: [String]
     public var confirmedCommands: [String]
+    /// 物理输入接管后记录最近一次打断的单调时钟；非空时逐帧上下文追加 `User input: detected at <monotonic>`。
+    public var userInputMonotonic: Double?
     public var customInstructions: String?
     /// 本地可观测遥测（本地模型往返/帧采集/动作耗时）；与官方逐帧 RTT 严格分开，不填充 roundTripTimeMs。
     public var localTelemetry: LocalTelemetrySample?
@@ -3150,6 +3152,7 @@ public struct OfficialFrameContext: Equatable, Sendable {
         roundTripTimeMs: Double? = nil,
         heldModifiers: [String] = [],
         confirmedCommands: [String] = [],
+        userInputMonotonic: Double? = nil,
         customInstructions: String? = nil,
         localTelemetry: LocalTelemetrySample? = nil
     ) {
@@ -3160,6 +3163,7 @@ public struct OfficialFrameContext: Equatable, Sendable {
         self.roundTripTimeMs = roundTripTimeMs
         self.heldModifiers = heldModifiers
         self.confirmedCommands = confirmedCommands
+        self.userInputMonotonic = userInputMonotonic
         self.customInstructions = customInstructions
         self.localTelemetry = localTelemetry
     }
@@ -3173,6 +3177,7 @@ public struct OfficialFrameContext: Equatable, Sendable {
         roundTripTimeMs: Double? = nil,
         heldModifiers: [String] = [],
         confirmedCommands: [String] = [],
+        userInputMonotonic: Double? = nil,
         customInstructions: String? = nil,
         localTelemetry: LocalTelemetrySample? = nil,
         timeZone: TimeZone = .current,
@@ -3204,6 +3209,7 @@ public struct OfficialFrameContext: Equatable, Sendable {
             roundTripTimeMs: roundTripTimeMs,
             heldModifiers: uniqueHeld,
             confirmedCommands: Array(confirmedCommands.suffix(8)),
+            userInputMonotonic: userInputMonotonic,
             customInstructions: (trimmedInstructions?.isEmpty ?? true) ? nil : trimmedInstructions,
             localTelemetry: localTelemetry
         )
@@ -3225,6 +3231,9 @@ public struct OfficialFrameContext: Equatable, Sendable {
         else { lines.append("Round-trip time: absent (本地 OpenAI 兼容接口无逐帧 RTT 测量)") }
         lines.append("Held modifiers: \(heldModifiers.isEmpty ? "none" : heldModifiers.joined(separator: ", "))")
         lines.append("Confirmed commands: \(confirmedCommands.isEmpty ? "none" : confirmedCommands.joined(separator: ", "))")
+        if let userInputMonotonic {
+            lines.append("User input: detected at \(fmt(userInputMonotonic))")
+        }
         if let localTelemetry {
             lines.append(localTelemetry.contextLine)
         }
@@ -3322,7 +3331,7 @@ public enum OfficialPrompt {
     7. 只输出行命令，不要输出与动作无关的长篇推理或计划；旧 JSON 仅作为解析兼容回退，不要主动使用。
 
     ## 逐帧上下文与兼容格式
-    每轮请求会附带当前帧上下文头：Date、Time、Monotonic time、Frame time、Round-trip time、Held modifiers、Confirmed commands、User's custom instructions；本地可观测时还会附加 `Local telemetry (本地遥测，非官方 RTT)` 行，只表示本地模型往返耗时/帧采集耗时/动作耗时，不是官方逐帧 RTT。Monotonic time 对应真实系统单调时钟秒，可用于 wait timestamp=...；Frame time 是截图抓取时刻的单调时钟估算值；本地 OpenAI 兼容接口没有逐帧 RTT 测量，Round-trip time 会明确显示 absent，此时不要依赖它；Held modifiers/Confirmed commands 为程序提供的真实/最近记录，可能为空（none）。其中用户附加指令必须遵守但不能突破安全规则。物理用户输入不会自动暂停任务；若用户操作改变了画面，下一轮会按最新截图继续，程序也会在键鼠输入前避免误把用户输入当成自己的动作。旧行命令和旧 JSON 动作仅作为解析兼容回退，不要主动使用；请优先使用上面的官方风格命令语法。
+    每轮请求会附带当前帧上下文头：Date、Time、Monotonic time、Frame time、Round-trip time、Held modifiers、Confirmed commands、User's custom instructions；本地可观测时还会附加 `Local telemetry (本地遥测，非官方 RTT)` 行，只表示本地模型往返耗时/帧采集耗时/动作耗时，不是官方逐帧 RTT。Monotonic time 对应真实系统单调时钟秒，可用于 wait timestamp=...；Frame time 是截图抓取时刻的单调时钟估算值；本地 OpenAI 兼容接口没有逐帧 RTT 测量，Round-trip time 会明确显示 absent，此时不要依赖它；Held modifiers/Confirmed commands 为程序提供的真实/最近记录，可能为空（none）。其中用户附加指令必须遵守但不能突破安全规则。默认设置下，检测到物理键鼠输入时程序会接管：打断当前轮、丢弃剩余动作、释放程序按住的键鼠、等新操作后的新帧再继续，并在下一轮帧上下文附加 `User input: detected at <monotonic>`；请以新帧和该提示为准重新观察，不要继续执行被打断轮剩余动作。若用户通过设置关闭接管（pauseOnPhysicalInput=false），物理输入不会打断当前轮。旧行命令和旧 JSON 动作仅作为解析兼容回退，不要主动使用；请优先使用上面的官方风格命令语法。
     安全补充：当前是受用户监督的桌面环境；每次输出动作后程序会执行并在下一轮重新截图。若任务只是问答/描述，必须输出 `done <简短答案>`，不要点击，也不要只输出裸文字。
 
     ## 本地历史与本地记忆上下文（本地 clean-room 扩展）

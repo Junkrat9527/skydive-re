@@ -218,6 +218,242 @@ if [[ "$DONE_PASS" != "true" ]]; then
   exit 1
 fi
 
+if ! python3 - "$SCENARIO" "$LOG" "$RECORD" <<'PY'
+import json
+import sys
+
+scenario, log_path, record_path = sys.argv[1:4]
+
+entries = []
+with open(log_path, encoding="utf-8") as handle:
+    for line in handle:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entries.append(json.loads(line))
+        except json.JSONDecodeError as error:
+            print("invalid log json: " + str(error), file=sys.stderr)
+            sys.exit(1)
+
+assertions = {}
+snapshots = {}
+for entry in entries:
+    event = entry.get("event")
+    data = entry.get("data") or {}
+    if event == "assertion":
+        assertions[data.get("id")] = data.get("pass") is True
+    elif event == "state_snapshot":
+        phase = data.get("phase")
+        if phase:
+            snapshots.setdefault(phase, []).append(data)
+
+records = []
+with open(record_path, encoding="utf-8") as handle:
+    for line in handle:
+        line = line.strip()
+        if line:
+            records.append(json.loads(line))
+
+
+def require_assertions(ids):
+    missing = [ident for ident in ids if ident not in assertions]
+    failed = [ident for ident in ids if assertions.get(ident) is False]
+    if missing or failed:
+        print(
+            f"{scenario}: assertion missing={missing} failed={failed}",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
+def snapshot_data(phase):
+    values = snapshots.get(phase) or []
+    if not values:
+        print(f"{scenario}: missing state_snapshot phase={phase}", file=sys.stderr)
+        return None
+    return values[-1]
+
+
+def four_arrays_empty(data):
+    return all(
+        data.get(key) == []
+        for key in (
+            "heldKeys",
+            "heldMouseButtons",
+            "transientKeys",
+            "transientMouseButtons",
+        )
+    )
+
+
+def system_state_clean(data):
+    try:
+        flags = int(str(data.get("systemFlagsState", "0")), 16)
+    except ValueError:
+        return False
+    return (
+        (flags & 0x20000) == 0
+        and data.get("systemShiftFlag") is not True
+        and data.get("leftShiftKeyState") is False
+        and data.get("leftButtonState") is False
+        and data.get("rightButtonState") is False
+        and data.get("centerButtonState") is False
+    )
+
+
+def held_shift_left(data):
+    return (
+        "shift" in (data.get("heldKeys") or [])
+        and "left" in (data.get("heldMouseButtons") or [])
+    )
+
+
+def check_release_snapshot(phase):
+    data = snapshot_data(phase)
+    if data is None:
+        return False
+    if not four_arrays_empty(data) or not system_state_clean(data):
+        print(
+            f"{scenario}: release snapshot not clean phase={phase} data={data}",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
+ok = True
+if scenario == "s1_sse":
+    ok = ok and require_assertions(
+        [
+            "s1_tail_event_wait",
+            "s1_stream_error_reason",
+            "s1_unexecuted_preview",
+            "s1_format_retry_done",
+        ]
+    )
+elif scenario == "s2_confirm":
+    ok = ok and require_assertions(
+        [
+            "s2_confirm_model_cancel",
+            "s2_confirm_no_click",
+            "s2_confirm_no_stream_timeout",
+        ]
+    )
+    data = snapshot_data("s2_confirm_finished")
+    if data is not None:
+        ok = (
+            ok
+            and data.get("confirmation_result") == "cancelled"
+            and data.get("confirmation_source") == "model_cancel"
+            and data.get("clicked") is False
+            and data.get("stream_timeout") is False
+            and isinstance(data.get("duration_seconds"), (int, float))
+            and data.get("duration_seconds") < 20
+        )
+        if not ok:
+            print(f"s2_confirm: invalid snapshot {data}", file=sys.stderr)
+    else:
+        ok = False
+    if len(records) != 1:
+        print(
+            f"s2_confirm: expected exactly 1 request, got {len(records)}",
+            file=sys.stderr,
+        )
+        ok = False
+elif scenario == "s2_hold":
+    ok = ok and require_assertions(
+        [
+            "s2_hold_cross_round_held",
+            "s2_hold_cross_round_release",
+            "s2_hold_stop_held",
+            "s2_hold_stop_release",
+            "s2_hold_confirm_held",
+            "s2_hold_esc_release",
+            "s2_hold_switch_held",
+            "s2_hold_switch_release",
+            "s2_hold_switch_new_task_done",
+            "s2_hold_exit_held",
+            "s2_hold_exit_release",
+        ]
+    )
+    for phase in (
+        "s2_hold_cross_round_held",
+        "s2_hold_stop_held",
+        "s2_hold_confirm_held",
+        "s2_hold_switch_held",
+        "s2_hold_exit_held",
+    ):
+        data = snapshot_data(phase)
+        if data is None or not held_shift_left(data):
+            print(f"s2_hold: held snapshot invalid phase={phase}", file=sys.stderr)
+            ok = False
+    for phase in (
+        "s2_hold_cross_round_released",
+        "s2_hold_stop_released",
+        "s2_hold_confirm_released",
+        "s2_hold_switch_released",
+        "s2_hold_switch_done",
+        "s2_hold_exit_released",
+        "before_done",
+    ):
+        ok = check_release_snapshot(phase) and ok
+    seqs = sorted(record.get("seq") for record in records)
+    if seqs != list(range(1, 8)):
+        print(f"s2_hold: expected request seqs 1..7, got {seqs}", file=sys.stderr)
+        ok = False
+elif scenario == "s2_physical":
+    ok = ok and require_assertions(
+        [
+            "s2_physical_injected",
+            "s2_physical_remaining_actions_discarded",
+            "s2_physical_takeover_and_fresh_frame",
+            "s2_physical_user_input_context",
+            "s2_physical_held_released",
+            "s2_physical_completed_without_pause",
+        ]
+    )
+    data = snapshot_data("s2_physical_finished")
+    if data is not None:
+        ok = (
+            ok
+            and data.get("hold_observed") is True
+            and data.get("key_a_executed") is False
+            and data.get("round1_done_executed") is False
+            and data.get("takeover_audit") is True
+            and data.get("capture_after_interrupt") is True
+            and data.get("user_input_context") is True
+            and data.get("last_task_status") == "completed"
+            and four_arrays_empty(data)
+            and system_state_clean(data)
+        )
+        if not ok:
+            print(f"s2_physical: invalid snapshot {data}", file=sys.stderr)
+    else:
+        ok = False
+    ok = check_release_snapshot("before_done") and ok
+    seq2 = next((record for record in records if record.get("seq") == 2), None)
+    if seq2 is None:
+        print("s2_physical: missing request seq=2", file=sys.stderr)
+        ok = False
+    else:
+        body_text = json.dumps(seq2.get("body") or {}, ensure_ascii=False)
+        if "User input: detected at" not in body_text:
+            print(
+                "s2_physical: seq=2 request body missing 'User input: detected at'",
+                file=sys.stderr,
+            )
+            ok = False
+
+sys.exit(0 if ok else 1)
+PY
+then
+  echo "e2e_run.sh: 证据断言失败，日志：$LOG，记录：$RECORD" >&2
+  print_result "FAIL"
+  exit 1
+fi
+
 if [[ -z "$APP_EXIT" || "$APP_EXIT" == "0" ]]; then
   print_result "PASS"
   exit 0

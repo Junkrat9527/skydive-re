@@ -91,6 +91,7 @@ enum SelfTest {
         await testAuditRemainingFixes()
         testAuditFixRegressions()
         await testV051Slice1ParseAndStreamBoundaries()
+        await testV051Slice2ExecutionAndTakeover()
         testSettingsLayoutAndModelEntry()
         testClientParityCommandsCanvasesRendering()
         testOfficialParityCanvasWindowsAndRendering()
@@ -117,6 +118,18 @@ enum SelfTest {
             failures.append(message)
             print("FAIL: \(message)")
         }
+    }
+
+    private static func waitUntil(
+        timeout: TimeInterval = 2.0,
+        _ predicate: @escaping () -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if predicate() { return true }
+            try? await Task.sleep(nanoseconds: 15_000_000)
+        }
+        return predicate()
     }
 
     private static func checkEqual<T: Equatable>(_ lhs: T, _ rhs: T, _ message: String) {
@@ -2880,10 +2893,10 @@ enum SelfTest {
         check(!physical.isRunning, "物理输入监听未授权时不创建事件 tap")
         check(physicalStates.count == 1 && physicalStates[0].contains("未授权"), "物理输入监听未授权输出应用内引导")
         let now = Date()
-        check(PhysicalInputPauseDecision.shouldPause(running: true, pauseOnPhysicalInput: true, voiceActive: false, alreadyPaused: false, graceUntil: nil, now: now), "物理输入暂停策略：运行中首次物理输入触发暂停")
-        check(!PhysicalInputPauseDecision.shouldPause(running: true, pauseOnPhysicalInput: true, voiceActive: false, alreadyPaused: true, graceUntil: nil, now: now), "暂停恢复后不会重复触发暂停")
-        check(!PhysicalInputPauseDecision.shouldPause(running: true, pauseOnPhysicalInput: true, voiceActive: false, alreadyPaused: false, graceUntil: now.addingTimeInterval(1), now: now), "恢复宽限期内忽略物理输入")
-        check(!PhysicalInputPauseDecision.shouldPause(running: true, pauseOnPhysicalInput: false, voiceActive: false, alreadyPaused: false, graceUntil: nil, now: now), "关闭物理输入暂停时不触发")
+        check(PhysicalInputTakeoverPolicy.shouldTakeOver(running: true, pauseOnPhysicalInput: true, voiceActive: false, alreadyPausedOrInterrupted: false, graceUntil: nil, now: now), "物理输入接管策略：运行中首次物理输入触发接管")
+        check(!PhysicalInputTakeoverPolicy.shouldTakeOver(running: true, pauseOnPhysicalInput: true, voiceActive: false, alreadyPausedOrInterrupted: true, graceUntil: nil, now: now), "暂停/本轮已打断后不会重复触发接管")
+        check(!PhysicalInputTakeoverPolicy.shouldTakeOver(running: true, pauseOnPhysicalInput: true, voiceActive: false, alreadyPausedOrInterrupted: false, graceUntil: now.addingTimeInterval(1), now: now), "恢复宽限期内忽略物理输入")
+        check(!PhysicalInputTakeoverPolicy.shouldTakeOver(running: true, pauseOnPhysicalInput: false, voiceActive: false, alreadyPausedOrInterrupted: false, graceUntil: nil, now: now), "关闭物理输入接管时不触发")
 
         // 3) 重复确认守卫：拒绝后同一动作不再弹；允许一次不永久记住；不同标题/动作互不影响。
         var repeatGuard = ConfirmationRepeatGuard()
@@ -4335,13 +4348,14 @@ enum SelfTest {
         let store = SettingsStore(path: path)
         let defaults = store.settings
         checkEqual(defaults.modelSpeed, .unlimited, "设置默认无限轮数")
-        checkEqual(defaults.pauseOnPhysicalInput, false, "设置默认物理输入不自动暂停")
+        checkEqual(defaults.pauseOnPhysicalInput, true, "设置默认物理输入接管开启")
         checkEqual(defaults.clickQuietPeriodMs, 0, "设置默认 clicks 安静期 0")
         checkEqual(defaults.pointerQuietPeriodMs, 0, "设置默认指针安静期 0")
         checkEqual(defaults.keyboardQuietPeriodMs, 0, "设置默认键盘安静期 0")
         check(defaults.autoSafetyReviewEnabled, "设置默认开启本地安全复核")
         checkEqual(defaults.safetyReviewStrictness, .standard, "设置默认标准安全复核")
-        checkEqual(defaults.confirmationTimeoutSeconds, 60, "设置默认确认超时 60s")
+        checkEqual(defaults.confirmationTimeoutSeconds, 15, "设置默认确认超时 15s")
+        checkEqual(defaults.behaviorPolicyVersion, 2, "设置默认行为策略版本 2")
         check(!defaults.dryRunByDefault, "设置默认 dry-run 关（默认 LIVE 执行）")
         check(defaults.postKeyboardToTargetProcess, "设置默认 postToPid 投递开")
         checkEqual(defaults.textEventDelayMs, 0.25, "设置默认文本事件延迟 0.25ms")
@@ -4378,10 +4392,10 @@ enum SelfTest {
         }
         checkEqual(updated.modelSpeed, .unlimited, "隐藏模型速度覆盖为无限轮数")
         checkEqual(updated.reasoningEffort, .high, "推理档位作为显式用户选择不被隐藏项归一重置")
-        checkEqual(updated.pauseOnPhysicalInput, false, "隐藏物理输入暂停覆盖为关闭")
+        checkEqual(updated.pauseOnPhysicalInput, true, "v2 更新保留物理输入接管开启")
         check(updated.autoSafetyReviewEnabled, "隐藏安全复核覆盖为开启")
         checkEqual(updated.safetyReviewStrictness, .standard, "隐藏严格度覆盖为标准")
-        checkEqual(updated.confirmationTimeoutSeconds, 60, "隐藏确认超时覆盖为 60s")
+        checkEqual(updated.confirmationTimeoutSeconds, 1, "确认超时更新钳制到 1s")
         checkEqual(updated.clickQuietPeriodMs, 0, "隐藏 clicks 安静期覆盖为 0")
         checkEqual(updated.pointerQuietPeriodMs, 0, "隐藏指针安静期覆盖为 0")
         checkEqual(updated.keyboardQuietPeriodMs, 0, "隐藏键盘安静期覆盖为 0")
@@ -4406,22 +4420,24 @@ enum SelfTest {
         checkEqual(reloaded.settings.customInstructions, "请用中文回答", "设置持久化自定义指令")
         checkEqual(reloaded.settings.modelSpeed, .unlimited, "设置持久化隐藏行为默认值")
         checkEqual(reloaded.settings.reasoningEffort, .high, "设置持久化推理档位 high")
-        checkEqual(reloaded.settings.pauseOnPhysicalInput, false, "设置持久化物理输入不暂停")
+        checkEqual(reloaded.settings.pauseOnPhysicalInput, true, "设置持久化物理输入接管开启")
+        checkEqual(reloaded.settings.confirmationTimeoutSeconds, 1, "设置持久化确认超时 1s")
         check(reloaded.settings.hasCompletedOnboarding, "设置持久化引导标记")
         let reset = reloaded.resetToDefaults()
         checkEqual(reset, SkydiveRESettings(), "重置设置回到默认")
 
-        // 缺失字段的旧 JSON 仍可解码，且旧严格/暂停配置加载后被通用默认覆盖。
+        // 缺失字段的旧 JSON 仍可解码，且旧策略一次性迁移到物理输入接管 + 15s 确认。
         let legacyPath = dir + "/legacy.json"
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         try? Data(#"{"customInstructions":"旧设置","modelSpeed":"pro","pauseOnPhysicalInput":true,"autoSafetyReviewEnabled":false,"safetyReviewStrictness":"strict","confirmationTimeoutSeconds":30,"clickQuietPeriodMs":150,"modelBaseURL":"http://127.0.0.1:3997/v1","modelName":"old-model","modelAPIKey":"old-key","asrModel":"old-asr","asrAPIKey":"old-asr-key"}"#.utf8).write(to: URL(fileURLWithPath: legacyPath))
         let legacy = SettingsStore(path: legacyPath).settings
         checkEqual(legacy.customInstructions, "旧设置", "设置兼容旧 JSON 缺字段")
         checkEqual(legacy.modelSpeed, .unlimited, "旧模型速度配置加载后被无限轮数覆盖")
-        checkEqual(legacy.pauseOnPhysicalInput, false, "旧物理输入暂停配置加载后被关闭覆盖")
+        checkEqual(legacy.pauseOnPhysicalInput, true, "旧配置迁移后默认物理输入接管开启")
         check(legacy.autoSafetyReviewEnabled, "旧关闭安全复核配置加载后被开启覆盖")
         checkEqual(legacy.safetyReviewStrictness, .standard, "旧严格度配置加载后被标准覆盖")
-        checkEqual(legacy.confirmationTimeoutSeconds, 60, "旧确认超时加载后被 60s 覆盖")
+        checkEqual(legacy.confirmationTimeoutSeconds, 15, "旧配置确认超时迁移为 15s")
+        checkEqual(legacy.behaviorPolicyVersion, 2, "旧配置加载后行为策略版本为 2")
         checkEqual(legacy.clickQuietPeriodMs, 0, "旧安静期加载后被 0 覆盖")
         checkEqual(legacy.modelBaseURL, "http://127.0.0.1:3997/v1", "旧配置模型 Base URL 不被覆盖")
         checkEqual(legacy.modelName, "old-model", "旧配置模型名不被覆盖")
@@ -5704,29 +5720,29 @@ enum SelfTest {
         // 物理输入自动暂停守卫：点「继续/恢复」时的鼠标按下即使在暂停态或恢复宽限期到达，也不能把任务再次暂停。
         let now = Date()
         let grace = now.addingTimeInterval(1.5)
-        check(!PhysicalInputPauseDecision.shouldPause(
+        check(!PhysicalInputTakeoverPolicy.shouldTakeOver(
             running: true, pauseOnPhysicalInput: true, voiceActive: false,
-            alreadyPaused: true, graceUntil: nil, now: now
-        ), "暂停态点击继续按钮不触发再次暂停")
-        check(!PhysicalInputPauseDecision.shouldPause(
+            alreadyPausedOrInterrupted: true, graceUntil: nil, now: now
+        ), "暂停态点击继续按钮不触发再次接管")
+        check(!PhysicalInputTakeoverPolicy.shouldTakeOver(
             running: true, pauseOnPhysicalInput: true, voiceActive: false,
-            alreadyPaused: false, graceUntil: grace, now: now
+            alreadyPausedOrInterrupted: false, graceUntil: grace, now: now
         ), "恢复后 1.5s 宽限期内忽略自身点击事件回调")
-        check(PhysicalInputPauseDecision.shouldPause(
+        check(PhysicalInputTakeoverPolicy.shouldTakeOver(
             running: true, pauseOnPhysicalInput: true, voiceActive: false,
-            alreadyPaused: false, graceUntil: now.addingTimeInterval(-0.1), now: now
-        ), "宽限期结束后真实物理输入仍会暂停任务")
-        check(!PhysicalInputPauseDecision.shouldPause(
+            alreadyPausedOrInterrupted: false, graceUntil: now.addingTimeInterval(-0.1), now: now
+        ), "宽限期结束后真实物理输入仍会接管本轮")
+        check(!PhysicalInputTakeoverPolicy.shouldTakeOver(
             running: true, pauseOnPhysicalInput: false, voiceActive: false,
-            alreadyPaused: false, graceUntil: nil, now: now
-        ), "关闭物理输入暂停时不触发")
-        check(!PhysicalInputPauseDecision.shouldPause(
+            alreadyPausedOrInterrupted: false, graceUntil: nil, now: now
+        ), "关闭物理输入接管时不触发")
+        check(!PhysicalInputTakeoverPolicy.shouldTakeOver(
             running: false, pauseOnPhysicalInput: true, voiceActive: false,
-            alreadyPaused: false, graceUntil: nil, now: now
+            alreadyPausedOrInterrupted: false, graceUntil: nil, now: now
         ), "未运行任务时不触发")
-        check(!PhysicalInputPauseDecision.shouldPause(
+        check(!PhysicalInputTakeoverPolicy.shouldTakeOver(
             running: true, pauseOnPhysicalInput: true, voiceActive: true,
-            alreadyPaused: false, graceUntil: nil, now: now
+            alreadyPausedOrInterrupted: false, graceUntil: nil, now: now
         ), "语音会话期间不触发")
 
         // 任务结束展示：暂停不是错误，不重复红字气泡，也留足宽度防止最后一个字被省略。
@@ -7270,7 +7286,7 @@ enum SelfTest {
         let reread = SettingsStore.read(from: settingsPath)
         checkEqual(reread.recordFPS, 30, "设置持久化 recordFPS")
         checkEqual(reread.recordQuality, 0.9, "设置持久化 recordQuality")
-        check(reread.keepFocusInSkydive && reread.typeToSkydiveWhileRunning && !reread.pauseOnPhysicalInput, "隐藏行为项保持通用默认（物理输入不暂停）")
+        check(reread.keepFocusInSkydive && reread.typeToSkydiveWhileRunning && reread.pauseOnPhysicalInput, "v2 保留物理输入接管开启")
         checkEqual(reread.launcherShortcutKeyCode, UInt32(kVK_ANSI_K), "设置持久化快捷键 keyCode")
         check(!reread.recordAfterTaskEnds && !reread.splitLongRecordings, "设置持久化录制结束/分片开关")
         try? FileManager.default.removeItem(atPath: tmpDir)
@@ -7775,7 +7791,8 @@ enum SelfTest {
         expectReviewAllow(.key("cmd+f"), "查找快捷键放行")
         expectReviewAllow(.click(x: 10, y: 10), "点击放行")
         expectReviewAllow(.move(x: 10, y: 10), "移动放行")
-        expectReviewAllow(.clipboardWrite(text: "rm -rf /"), "复制危险文本不执行，放行")
+        expectReview(.clipboardWrite(text: "rm -rf /"), rule: "destructive.rm_rf", severity: .block, "clipboardWrite 危险文本按文本规则阻断")
+        expectReviewAllow(.clipboardRead, "clipboardRead 不入文本规则")
         expectReviewAllow(.done(message: "rm -rf /"), "done 消息不误杀")
         expectReviewAllow(.wait(ms: 100), "wait 放行")
 
@@ -8126,8 +8143,9 @@ enum SelfTest {
         let store = SettingsStore(path: path)
         check(store.settings.autoSafetyReviewEnabled, "设置默认开启本地安全复核")
         checkEqual(store.settings.safetyReviewStrictness, .standard, "设置默认安全复核标准模式")
-        checkEqual(store.settings.confirmationTimeoutSeconds, 60, "设置默认确认/审批超时 60s")
-        checkEqual(store.settings.pauseOnPhysicalInput, false, "设置默认物理输入不暂停")
+        checkEqual(store.settings.confirmationTimeoutSeconds, 15, "设置默认确认/审批超时 15s")
+        checkEqual(store.settings.pauseOnPhysicalInput, true, "设置默认物理输入接管开启")
+        checkEqual(store.settings.behaviorPolicyVersion, 2, "设置默认行为策略版本 2")
         let updated = store.update { s in
             s.autoSafetyReviewEnabled = false
             s.safetyReviewStrictness = .strict
@@ -8136,12 +8154,12 @@ enum SelfTest {
         }
         check(updated.autoSafetyReviewEnabled, "隐藏的安全复核开关加载后覆盖为开启")
         checkEqual(updated.safetyReviewStrictness, .standard, "隐藏的严格度加载后覆盖为标准")
-        checkEqual(updated.confirmationTimeoutSeconds, 60, "隐藏的审批超时加载后覆盖为 60s")
-        checkEqual(updated.pauseOnPhysicalInput, false, "隐藏的物理输入暂停加载后覆盖为关闭")
+        checkEqual(updated.confirmationTimeoutSeconds, 15, "v2 保留确认超时 15s")
+        checkEqual(updated.pauseOnPhysicalInput, true, "v2 保留物理输入接管开启")
         let reloaded = SettingsStore(path: path).settings
         check(reloaded.autoSafetyReviewEnabled, "安全复核默认值持久化")
         checkEqual(reloaded.safetyReviewStrictness, .standard, "安全复核标准模式持久化")
-        checkEqual(reloaded.confirmationTimeoutSeconds, 60, "审批超时 60s 持久化")
+        checkEqual(reloaded.confirmationTimeoutSeconds, 15, "审批超时 15s 持久化")
 
         let legacyPath = dir + "/legacy.json"
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -8149,8 +8167,8 @@ enum SelfTest {
         let legacy = SettingsStore(path: legacyPath).settings
         check(legacy.autoSafetyReviewEnabled, "旧配置关闭安全复核加载后被开启覆盖")
         checkEqual(legacy.safetyReviewStrictness, .standard, "旧配置严格模式加载后被 standard 覆盖")
-        checkEqual(legacy.confirmationTimeoutSeconds, 60, "旧配置确认超时加载后被 60s 覆盖")
-        checkEqual(legacy.pauseOnPhysicalInput, false, "旧配置物理输入暂停加载后被关闭覆盖")
+        checkEqual(legacy.confirmationTimeoutSeconds, 15, "旧配置确认超时迁移为 15s")
+        checkEqual(legacy.pauseOnPhysicalInput, true, "旧配置迁移后默认物理输入接管开启")
 
         let unknownPath = dir + "/unknown.json"
         try? Data(#"{"autoSafetyReviewEnabled":false,"safetyReviewStrictness":"paranoid","customInstructions":"keep"}"#.utf8).write(to: URL(fileURLWithPath: unknownPath))
@@ -12426,7 +12444,7 @@ enum SelfTest {
         check(!cancelEvents.contains { if case .modelOnly = $0 { return true } else { return false } }, "cancelConfirmation 不是 modelOnly")
         check(cancelEvents.contains { if case .action(.click(x: 1, y: 2), _, _) = $0 { return true } else { return false } }, "cancelConfirmation 不终止后续命令")
         var cancelCoordinator = OfficialSafetyCoordinator()
-        _ = cancelCoordinator.requestConfirmation(commandID: "confirm-cancel")
+        cancelCoordinator.requestConfirmation(commandID: "confirm-cancel")
         if let cancelledEvent = cancelCoordinator.cancelConfirmation(),
            case .safetyFinished(let payload) = cancelledEvent {
             checkEqual(payload.outcome, .cancelled, "cancelConfirmation 协调器取消 outcome=cancelled")
@@ -15322,6 +15340,793 @@ enum SelfTest {
         } catch {
             check(false, "本地历史/记忆同步测试异常: \(error)")
         }
+    }
+
+    // MARK: - v0.5.1 s2 执行层重构与人工接管回归
+
+    private static func testV051Slice2ExecutionAndTakeover() async {
+        // 1) 队列/上下文/账本：SSE 入队，专用串行队列 FIFO 执行，barrier 在已排动作后回调。
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        let token = FrameToken(sequence: 7, capturedAt: t0, processedAt: t0)
+        let queued = QueuedAction(
+            round: 3,
+            streamSeq: 5,
+            action: .wait(ms: 1),
+            rawLine: "wait 1ms",
+            frameToken: token,
+            enqueuedAt: t0
+        )
+        checkEqual(queued.commandID, "r3-c5", "QueuedAction commandID 格式 r<round>-c<streamSeq>")
+        checkEqual(queued.round, 3, "QueuedAction round")
+        checkEqual(queued.streamSeq, 5, "QueuedAction streamSeq")
+        checkEqual(queued.action, .wait(ms: 1), "QueuedAction action")
+        checkEqual(queued.rawLine, "wait 1ms", "QueuedAction rawLine")
+        checkEqual(queued.frameToken, token, "QueuedAction frameToken")
+        checkEqual(queued.enqueuedAt, t0, "QueuedAction enqueuedAt")
+        let executionContext = ActionExecutionContext(queuedAction: queued)
+        checkEqual(executionContext.commandID, "r3-c5", "ActionExecutionContext commandID")
+        checkEqual(executionContext.round, 3, "ActionExecutionContext round")
+        checkEqual(executionContext.streamSeq, 5, "ActionExecutionContext streamSeq")
+        checkEqual(executionContext.frameToken, token, "ActionExecutionContext frameToken")
+        checkEqual(TaskActionQueue.label, "io.github.cleanroom.skydive-re.action-queue", "动作队列专用串行 label")
+
+        let queueLock = NSLock()
+        var queueOrder: [String] = []
+        var queueIndexes: [Int] = []
+        var queueInFlight = 0
+        var queueMaxInFlight = 0
+        var queueRanOnMain: [Bool] = []
+        let actionQueue = TaskActionQueue()
+        actionQueue.setHandler { item, index, _ in
+            queueLock.lock()
+            queueInFlight += 1
+            queueMaxInFlight = max(queueMaxInFlight, queueInFlight)
+            queueRanOnMain.append(Thread.isMainThread)
+            queueLock.unlock()
+            usleep(2_000)
+            queueLock.lock()
+            queueOrder.append(item.commandID)
+            queueIndexes.append(index)
+            queueInFlight -= 1
+            queueLock.unlock()
+        }
+        actionQueue.enqueue(QueuedAction(round: 1, streamSeq: 1, action: .wait(ms: 1), rawLine: "wait 1ms"))
+        actionQueue.enqueue(QueuedAction(round: 1, streamSeq: 2, action: .wait(ms: 1), rawLine: "wait 1ms"))
+        actionQueue.enqueue(QueuedAction(round: 1, streamSeq: 3, action: .wait(ms: 1), rawLine: "wait 1ms"))
+        check(actionQueue.waitForBarrierSync(timeout: 3), "动作队列 barrier 在已入队动作后完成")
+        queueLock.lock()
+        let observedOrder = queueOrder
+        let observedIndexes = queueIndexes
+        let observedMaxInFlight = queueMaxInFlight
+        let observedRanOnMain = queueRanOnMain
+        queueLock.unlock()
+        checkEqual(observedOrder, ["r1-c1", "r1-c2", "r1-c3"], "动作队列严格 FIFO")
+        checkEqual(observedIndexes, [0, 1, 2], "动作队列按轮内序号执行")
+        checkEqual(observedMaxInFlight, 1, "动作队列同一时刻只执行一个动作")
+        check(!observedRanOnMain.contains(true), "动作队列在非主线程执行")
+
+        // discardPending：只丢弃尚未开始的动作，不打断正在执行的动作。
+        let runningGate = DispatchSemaphore(value: 0)
+        let firstStarted = DispatchSemaphore(value: 0)
+        let discardQueue = TaskActionQueue()
+        let discardRan = LockedBox<[String]>([])
+        discardQueue.setHandler { item, _, _ in
+            if item.commandID == "r1-c1" {
+                firstStarted.signal()
+                _ = runningGate.wait(timeout: .now() + 2)
+            }
+            discardRan.set(discardRan.get() + [item.commandID])
+        }
+        discardQueue.enqueue(QueuedAction(round: 1, streamSeq: 1, action: .wait(ms: 1), rawLine: "wait 1ms"))
+        check(firstStarted.wait(timeout: .now() + 2) == .success, "discardPending 测试首动作开始执行")
+        discardQueue.enqueue(QueuedAction(round: 1, streamSeq: 2, action: .wait(ms: 1), rawLine: "wait 1ms"))
+        discardQueue.enqueue(QueuedAction(round: 1, streamSeq: 3, action: .wait(ms: 1), rawLine: "wait 1ms"))
+        checkEqual(discardQueue.discardPending(), 2, "discardPending 返回丢弃的排队动作数")
+        checkEqual(discardQueue.pendingCount, 0, "discardPending 清空待执行队列")
+        runningGate.signal()
+        check(discardQueue.waitForBarrierSync(timeout: 3), "discardPending 后 barrier 完成")
+        checkEqual(discardRan.get(), ["r1-c1"], "discardPending 不打断在途动作且丢弃剩余动作")
+
+        let barrierQueue = TaskActionQueue()
+        let barrierOrder = LockedBox<[String]>([])
+        barrierQueue.setHandler { item, _, _ in
+            barrierOrder.set(barrierOrder.get() + [item.commandID])
+        }
+        barrierQueue.enqueue(QueuedAction(round: 2, streamSeq: 1, action: .wait(ms: 1), rawLine: "wait 1ms"))
+        barrierQueue.barrier {
+            barrierOrder.set(barrierOrder.get() + ["barrier"])
+        }
+        await barrierQueue.waitForBarrier()
+        checkEqual(barrierOrder.get(), ["r2-c1", "barrier"], "barrier 在已入队动作完成后回调")
+
+        let ledger = RoundExecutionLedger()
+        let record = ExecutionRecord(action: .wait(ms: 1), outcome: .executed("wait 1ms"))
+        let ledgerEntry = RoundExecutionEntry(
+            queuedAction: queued,
+            index: 0,
+            total: 1,
+            record: record,
+            startedAt: t0,
+            finishedAt: t0.addingTimeInterval(0.1)
+        )
+        ledger.append(ledgerEntry)
+        checkEqual(ledger.count, 1, "轮次账本记录追加")
+        checkEqual(ledger.snapshot(), [ledgerEntry], "轮次账本 snapshot 保留执行顺序")
+        checkEqual(ledger.drain(), [ledgerEntry], "轮次账本 drain 返回并清空")
+        checkEqual(ledger.count, 0, "轮次账本 drain 后为空")
+        ledger.append(ledgerEntry)
+        ledger.reset()
+        checkEqual(ledger.count, 0, "轮次账本 reset 清空")
+
+        // 2) 确认门：默认/范围、协议扩展转发、FIFO、cancelQueued 屏障、超时、无通道安全失败。
+        checkEqual(ConfirmationRequest.defaultTimeoutSeconds, 15, "确认门默认超时 15s")
+        checkEqual(ConfirmationRequest.defaultTimeoutNumberText, "15", "确认门默认超时文案 15")
+        checkEqual(ConfirmationRequest.normalizedTimeout(0), 1, "确认超时下限钳制 1s")
+        checkEqual(ConfirmationRequest.normalizedTimeout(121), 120, "确认超时上限钳制 120s")
+        checkEqual(ConfirmationRequest.normalizedTimeout(60), 60, "确认超时 v2 保留 60s")
+        checkEqual(ConfirmationRequest(action: .wait(ms: 1), reason: "测试").timeoutNumberText, "15", "确认请求默认 15s 文案")
+        let legacyProvider = SelfTestFakeConfirmationProvider(result: .allowOnce)
+        let requestForLegacy = ConfirmationRequest(
+            commandID: "r9-c4",
+            streamSeq: 4,
+            action: .type("x"),
+            title: "自定义标题",
+            reason: "协议扩展测试",
+            timeoutSeconds: 30
+        )
+        checkEqual(legacyProvider.confirm(request: requestForLegacy), .allowOnce, "确认协议扩展默认转发旧签名结果")
+        checkEqual(legacyProvider.calls.count, 1, "确认协议扩展转发调用一次")
+        checkEqual(legacyProvider.calls.first?.title, "自定义标题", "确认协议扩展转发 title")
+        checkEqual(legacyProvider.calls.first?.reason, "协议扩展测试", "确认协议扩展转发 reason")
+        checkEqual(legacyProvider.calls.first?.timeout, 30, "确认协议扩展转发 timeout")
+
+        let broker = ConfirmationBroker()
+        let presented = LockedBox<[(ConfirmationRequest, (ConfirmationResult) -> Void)]>([])
+        broker.setPresenter { request, completion in
+            presented.set(presented.get() + [(request, completion)])
+        }
+        let req1 = ConfirmationRequest(commandID: "r1-c1", streamSeq: 1, action: .confirmAction(x: 10, y: 20, delayMs: 0), reason: "一", timeoutSeconds: 15)
+        let req2 = ConfirmationRequest(commandID: "r1-c2", streamSeq: 2, action: .confirmAction(x: 30, y: 40, delayMs: 0), reason: "二", timeoutSeconds: 15)
+        let req3 = ConfirmationRequest(commandID: "r1-c3", streamSeq: 3, action: .confirmAction(x: 50, y: 60, delayMs: 0), reason: "三", timeoutSeconds: 15)
+        let confirmTask1 = Task.detached { broker.confirm(request: req1) }
+        check(await waitUntil { presented.get().count == 1 }, "确认门当前确认投递到 presenter")
+        checkEqual(presented.get().first?.0.commandID, "r1-c1", "确认门 presenter 收到 commandID")
+        checkEqual(presented.get().first?.0.streamSeq, 1, "确认门 presenter 收到 streamSeq")
+        let confirmTask2 = Task.detached { broker.confirm(request: req2) }
+        check(await waitUntil { broker.pendingCount == 2 }, "确认门第二个确认 FIFO 排队")
+        let confirmTask3 = Task.detached { broker.confirm(request: req3) }
+        check(await waitUntil { broker.pendingCount == 3 }, "确认门第三个确认 FIFO 排队")
+        checkEqual(presented.get().count, 1, "同一时刻至多 1 个确认 pending")
+        // 取消屏障 2：立即取消当前 seq=1 与排队 seq=2；seq=3 继续成为当前确认。
+        checkEqual(broker.cancelQueued(upTo: 2, reason: "模型请求 cancelConfirmation"), 2, "cancelQueued 取消当前与 streamSeq<=barrier 的排队确认")
+        checkEqual(await confirmTask1.value, .cancel("模型请求 cancelConfirmation"), "cancelQueued 取消当前确认")
+        checkEqual(await confirmTask2.value, .cancel("模型请求 cancelConfirmation"), "cancelQueued 取消排队确认")
+        check(await waitUntil { presented.get().count == 2 }, "屏障后 streamSeq>barrier 的确认继续展示")
+        checkEqual(presented.get().last?.0.commandID, "r1-c3", "cancelBarrierSeq 仅取消 <= 屏障的确认")
+        let beforeBarrierConfirm = presented.get().count
+        let lateConfirm = broker.confirm(request: ConfirmationRequest(
+            commandID: "r1-c4",
+            streamSeq: 2,
+            action: .confirmAction(x: 1, y: 1, delayMs: 0),
+            reason: "屏障内晚到",
+            timeoutSeconds: 15
+        ))
+        checkEqual(lateConfirm, .cancel("模型请求 cancelConfirmation"), "屏障之后 streamSeq<=barrier 的确认立即取消")
+        checkEqual(presented.get().count, beforeBarrierConfirm, "屏障内确认不弹窗")
+        checkEqual(broker.cancelAll(reason: "停止"), 1, "cancelAll 取消剩余当前确认")
+        checkEqual(await confirmTask3.value, .cancel("停止"), "cancelAll 返回取消原因")
+        checkEqual(broker.pendingCount, 0, "cancelAll 后无 pending")
+        broker.beginRound()
+        let req4 = ConfirmationRequest(commandID: "r2-c1", streamSeq: 1, action: .confirmAction(x: 2, y: 2, delayMs: 0), reason: "新一轮", timeoutSeconds: 15)
+        let confirmTask4 = Task.detached { broker.confirm(request: req4) }
+        check(await waitUntil { presented.get().count == 3 }, "beginRound 清除取消屏障后新确认可展示")
+        presented.get().last?.1(.allowOnce)
+        checkEqual(await confirmTask4.value, .allowOnce, "确认门允许一次返回原结果")
+
+        let noChannelBroker = ConfirmationBroker()
+        let noChannel = noChannelBroker.confirm(request: ConfirmationRequest(
+            commandID: "r1-c1",
+            streamSeq: 1,
+            action: .confirmAction(x: 1, y: 1, delayMs: 0),
+            reason: "无通道",
+            timeoutSeconds: 1
+        ))
+        checkEqual(noChannel, .cancel("confirm 需要交互确认，但没有可用确认通道（安全失败，未点击）"), "确认门无 presenter 安全失败")
+
+        let timeoutBroker = ConfirmationBroker()
+        timeoutBroker.setPresenter { _, _ in }
+        let timeoutTask = Task.detached {
+            timeoutBroker.confirm(request: ConfirmationRequest(
+                commandID: "r1-c1",
+                streamSeq: 1,
+                action: .confirmAction(x: 1, y: 1, delayMs: 0),
+                reason: "超时",
+                timeoutSeconds: 1
+            ))
+        }
+        let timeoutResult = await timeoutTask.value
+        checkEqual(timeoutResult, .cancel("确认超时（1s）"), "确认门超时返回确认超时（Ns）")
+        checkEqual(timeoutBroker.pendingCount, 0, "确认超时后无 pending")
+
+        // 3) StreamActivitySuspension + ModelClient 看门狗：20s 确认挂起不计入流总时长/空闲时长，恢复后继续计时。
+        let clockLock = NSLock()
+        var fakeNow = Date(timeIntervalSince1970: 2_000)
+        let readClock: () -> Date = {
+            clockLock.lock()
+            defer { clockLock.unlock() }
+            return fakeNow
+        }
+        let advanceClock: (TimeInterval) -> Void = { seconds in
+            clockLock.lock()
+            fakeNow = fakeNow.addingTimeInterval(seconds)
+            clockLock.unlock()
+        }
+        let suspension = StreamActivitySuspension(nowProvider: readClock)
+        let attemptStart = readClock()
+        suspension.suspend()
+        advanceClock(20)
+        check(abs(suspension.suspendedTotal - 20) < 0.001, "Suspension 原子累计挂起秒数")
+        check(abs(suspension.activeElapsed(attemptStarted: attemptStart, now: readClock())) < 0.001, "activeElapsed 扣除挂起时间")
+        suspension.resume()
+        advanceClock(1.5)
+        check(abs(suspension.activeElapsed(attemptStarted: attemptStart, now: readClock()) - 1.5) < 0.001, "Suspension 恢复后继续计活动时长")
+        suspension.reset()
+        check(!suspension.isSuspended && suspension.suspendedTotal == 0, "Suspension reset 清空挂起状态")
+
+        let imageData = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        let streamClockLock = NSLock()
+        var streamNow = Date(timeIntervalSince1970: 3_000)
+        let readStreamNow: () -> Date = {
+            streamClockLock.lock()
+            defer { streamClockLock.unlock() }
+            return streamNow
+        }
+        let advanceStreamNow: (TimeInterval) -> Void = { seconds in
+            streamClockLock.lock()
+            streamNow = streamNow.addingTimeInterval(seconds)
+            streamClockLock.unlock()
+        }
+        let streamSuspension = StreamActivitySuspension(nowProvider: readStreamNow)
+        let firstDeltaSeen = LockedBox(0)
+        let streamOutcome = LockedBox<String?>(nil)
+        let (streamA, continuationA) = AsyncThrowingStream<Data, Error>.makeStream()
+        let transportA: ModelStreamTransport = { request in
+            let http = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "text/event-stream"]
+            )!
+            return (http, streamA)
+        }
+        let clientA = ModelClient(
+            config: AppConfig(apiBase: AppConfig.defaultBase, model: "test-model", apiKey: "secret-key", timeoutSeconds: 1, maxRetries: 0),
+            streamTransport: transportA
+        )
+        let streamTaskA = Task {
+            do {
+                let reply = try await clientA.stream(
+                    task: "挂起测试",
+                    imageJPEG: imageData,
+                    imageWidth: 10,
+                    imageHeight: 10,
+                    onContentDelta: { _ in firstDeltaSeen.set(firstDeltaSeen.get() + 1) },
+                    timeoutSuspension: streamSuspension,
+                    nowProvider: readStreamNow
+                )
+                streamOutcome.set("ok:\(reply.content)")
+            } catch {
+                streamOutcome.set("err:\(error)")
+            }
+        }
+        continuationA.yield(Data("data: {\"choices\":[{\"delta\":{\"content\":\"click 1,1\\n\"}}]}\n\n".utf8))
+        check(await waitUntil { firstDeltaSeen.get() >= 1 }, "流式测试首片内容已回调")
+        streamSuspension.suspend()
+        advanceStreamNow(20)
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        checkEqual(streamOutcome.get(), nil, "确认等待 20s（超过流总时长）不触发流超时")
+        streamSuspension.resume()
+        advanceStreamNow(0.5)
+        continuationA.yield(Data("data: {\"choices\":[{\"delta\":{\"content\":\"done 通过\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".utf8))
+        continuationA.finish()
+        await streamTaskA.value
+        check(streamOutcome.get()?.hasPrefix("ok:") == true, "挂起 20s 恢复后正常完成流式请求")
+        check(streamOutcome.get()?.contains("click 1,1") == true, "挂起恢复后保留前序内容")
+
+        // 恢复后继续计时：挂起结束并推进超过总时长时，流应按超时终止。
+        let slowClockLock = NSLock()
+        var slowNow = Date(timeIntervalSince1970: 4_000)
+        let readSlowNow: () -> Date = {
+            slowClockLock.lock()
+            defer { slowClockLock.unlock() }
+            return slowNow
+        }
+        let advanceSlowNow: (TimeInterval) -> Void = { seconds in
+            slowClockLock.lock()
+            slowNow = slowNow.addingTimeInterval(seconds)
+            slowClockLock.unlock()
+        }
+        let slowSuspension = StreamActivitySuspension(nowProvider: readSlowNow)
+        let slowFirstDelta = LockedBox(0)
+        let slowOutcome = LockedBox<String?>(nil)
+        let (streamB, continuationB) = AsyncThrowingStream<Data, Error>.makeStream()
+        let transportB: ModelStreamTransport = { request in
+            let http = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "text/event-stream"]
+            )!
+            return (http, streamB)
+        }
+        let clientB = ModelClient(
+            config: AppConfig(apiBase: AppConfig.defaultBase, model: "test-model", apiKey: "secret-key", timeoutSeconds: 0.3, maxRetries: 0),
+            streamTransport: transportB
+        )
+        let streamTaskB = Task {
+            do {
+                _ = try await clientB.stream(
+                    task: "恢复续计测试",
+                    imageJPEG: imageData,
+                    imageWidth: 10,
+                    imageHeight: 10,
+                    onContentDelta: { _ in slowFirstDelta.set(slowFirstDelta.get() + 1) },
+                    timeoutSuspension: slowSuspension,
+                    nowProvider: readSlowNow
+                )
+                slowOutcome.set("ok")
+            } catch let error as ModelError {
+                if case .streamTimeout = error {
+                    slowOutcome.set("timeout")
+                } else {
+                    slowOutcome.set("other:\(error)")
+                }
+            } catch {
+                slowOutcome.set("other:\(error)")
+            }
+        }
+        continuationB.yield(Data("data: {\"choices\":[{\"delta\":{\"content\":\"click 2,2\\n\"}}]}\n\n".utf8))
+        check(await waitUntil { slowFirstDelta.get() >= 1 }, "恢复续计测试首片内容已回调")
+        slowSuspension.suspend()
+        advanceSlowNow(20)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        checkEqual(slowOutcome.get(), nil, "续计测试挂起期间不超时")
+        slowSuspension.resume()
+        advanceSlowNow(2.0)
+        check(await waitUntil { slowOutcome.get() != nil }, "恢复后按假时钟继续计并触发超时")
+        checkEqual(slowOutcome.get(), "timeout", "恢复后超过流总时长触发 streamTimeout")
+        continuationB.finish()
+        await streamTaskB.value
+
+        // 4) 任务级 InputExecutor：跨轮 hold/release、释放幂等四数组归零、取消成对、放行后复核、帧令牌接口。
+        let safeContext = SafetyContext(
+            frontmostBundleID: "com.example.target",
+            frontmostName: "Target",
+            secureInput: false,
+            focusedIsSecureTextField: false,
+            screenBounds: CGRect(x: 0, y: 0, width: 1000, height: 1000),
+            pointerLocation: CGPoint(x: 100, y: 100)
+        )
+        let mapper = CoordinateMapper(
+            imageWidth: 100,
+            imageHeight: 100,
+            screenBounds: CGRect(x: 0, y: 0, width: 1000, height: 1000)
+        )
+        let baseConfig = InputExecutionConfig(
+            textEventDelayMs: 0,
+            clickQuietPeriodMs: 0,
+            pointerQuietPeriodMs: 0,
+            keyboardQuietPeriodMs: 0,
+            postKeyboardToTargetProcess: false
+        )
+        let cancelFlag = LockedBox(false)
+        let deliverer = FakeEventDeliverer()
+        let env = InputExecutorEnvironment(
+            safetyContextProvider: { safeContext },
+            postEventAccessProvider: { true },
+            targetPIDProvider: { nil },
+            processAliveProvider: { _ in false },
+            lastPhysicalInputProvider: { nil },
+            nowProvider: { 0 },
+            sleepMicroseconds: { _ in },
+            deliverer: deliverer,
+            ownPID: 4242,
+            cancelProvider: { cancelFlag.get() },
+            pointerLocationProvider: { CGPoint(x: 100, y: 100) }
+        )
+        let executor = InputExecutor(
+            dryRun: false,
+            safetyGate: SafetyGate(),
+            mapper: mapper,
+            confirmationProvider: nil,
+            confirmationTimeout: 15,
+            config: baseConfig,
+            keyboardLayout: KeyboardLayoutMapper(table: .usANSI),
+            environment: env
+        )
+        let holdRecord = executor.execute(.hold(key: "shift"), index: 0, total: 1)
+        if case .executed = holdRecord.outcome { passed += 1 } else { check(false, "跨轮 hold key 应执行成功") }
+        check(executor.heldInputSnapshot().keys.contains("shift"), "hold key 登记到 heldKeys")
+        check(executor.heldModifierSnapshot(includeSystemFlags: false).contains("shift"), "hold key 进入 heldModifiers")
+        executor.mapper = CoordinateMapper(imageWidth: 200, imageHeight: 200, screenBounds: CGRect(x: 0, y: 0, width: 1000, height: 1000))
+        let holdMouseRecord = executor.execute(.holdMouse(button: "left"), index: 1, total: 2)
+        if case .executed = holdMouseRecord.outcome { passed += 1 } else { check(false, "跨轮 holdMouse 应执行成功") }
+        check(executor.heldInputSnapshot().mouseButtons.contains("left"), "holdMouse 登记到 heldMouseButtons")
+        _ = executor.execute(.release(key: "shift"), index: 2, total: 3)
+        check(!executor.heldInputSnapshot().keys.contains("shift"), "跨轮 release key 清除 heldKeys")
+        _ = executor.execute(.releaseMouse(button: "left"), index: 3, total: 4)
+        check(executor.heldInputSnapshot().mouseButtons.isEmpty, "跨轮 releaseMouse 清除 heldMouseButtons")
+        let shiftEvents = deliverer.deliveries.filter {
+            $0.event.getIntegerValueField(.keyboardEventKeycode) == 56
+        }
+        let shiftDownCount = shiftEvents.filter { $0.event.type == .flagsChanged }.count
+        let mouseDownCount = deliverer.deliveries.filter { $0.event.type == .leftMouseDown }.count
+        let mouseUpCount = deliverer.deliveries.filter { $0.event.type == .leftMouseUp }.count
+        check(shiftEvents.count == 2 && shiftDownCount == 2, "跨轮 hold/release 修饰键 flagsChanged 成对")
+        check(shiftEvents.first?.event.flags.contains(.maskShift) == true, "跨轮 hold shift 按下带 Shift 修饰位")
+        check(shiftEvents.last?.event.flags.contains(.maskShift) == false, "跨轮 release shift 抬起清除 Shift 修饰位")
+        check(mouseDownCount == 1 && mouseUpCount == 1, "跨轮 holdMouse/releaseMouse 事件成对")
+
+        _ = executor.execute(.hold(key: "shift"), index: 0, total: 1)
+        _ = executor.execute(.holdMouse(button: "left"), index: 1, total: 2)
+        let releaseReport = executor.releaseAllHeldInputs()
+        checkEqual(releaseReport.heldKeys, 1, "releaseAllHeldInputs 返回 heldKeys 数量")
+        checkEqual(releaseReport.heldMouseButtons, 1, "releaseAllHeldInputs 返回 heldMouseButtons 数量")
+        checkEqual(releaseReport.transientKeys, 0, "releaseAllHeldInputs 返回 transientKeys 数量")
+        checkEqual(releaseReport.transientMouseButtons, 0, "releaseAllHeldInputs 返回 transientMouseButtons 数量")
+        let snapAfterRelease = executor.heldInputSnapshot()
+        check(snapAfterRelease.keys.isEmpty && snapAfterRelease.mouseButtons.isEmpty && snapAfterRelease.transientKeys.isEmpty && snapAfterRelease.transientMouseButtons.isEmpty, "releaseAllHeldInputs 后快照四数组全空")
+        check(executor.releaseAllHeldInputs().isEmpty, "releaseAllHeldInputs 幂等且二次释放为空")
+
+        // type 取消路径：down 后取消仍补发 up，不留瞬时按键。
+        cancelFlag.set(false)
+        deliverer.deliveries.removeAll()
+        deliverer.onDeliver = { _, event in
+            if event.type == .keyDown { cancelFlag.set(true) }
+        }
+        let typeRecord = executor.execute(.type("abc"), index: 0, total: 1)
+        if case .blocked(let reason) = typeRecord.outcome {
+            check(reason.contains("type 已中断"), "type 取消返回 blocked 并说明已补发 up")
+        } else { check(false, "type 取消应 blocked") }
+        let typedDowns = deliverer.deliveries.filter { $0.event.type == .keyDown }
+        let typedUps = deliverer.deliveries.filter { $0.event.type == .keyUp }
+        check(typedDowns.count >= 1 && typedDowns.count == typedUps.count, "type 取消时 down/up 成对")
+        check(executor.heldInputSnapshot().transientKeys.isEmpty, "type 取消后 transientKeys 为空")
+
+        // dragPath 取消路径：leftMouseDown 后取消仍补发 leftMouseUp。
+        cancelFlag.set(false)
+        deliverer.deliveries.removeAll()
+        deliverer.onDeliver = { _, event in
+            if event.type == .leftMouseDown { cancelFlag.set(true) }
+        }
+        let dragRecord = executor.execute(.dragPath(points: [CGPoint(x: 10, y: 10), CGPoint(x: 20, y: 20)], durationMs: 100), index: 0, total: 1)
+        if case .blocked(let reason) = dragRecord.outcome {
+            check(reason.contains("drag_path 已中断"), "dragPath 取消返回 blocked 并说明已补发 up")
+        } else { check(false, "dragPath 取消应 blocked") }
+        let dragDowns = deliverer.deliveries.filter { $0.event.type == .leftMouseDown }
+        let dragUps = deliverer.deliveries.filter { $0.event.type == .leftMouseUp }
+        checkEqual(dragDowns.count, 1, "dragPath 取消前只按下一次")
+        checkEqual(dragUps.count, 1, "dragPath 取消后补发一次 mouse up")
+        check(executor.heldInputSnapshot().transientMouseButtons.isEmpty, "dragPath 取消后 transientMouseButtons 为空")
+        deliverer.onDeliver = nil
+        cancelFlag.set(false)
+
+        // 放行后重新采集 SafetyContext：安全输入开启 → 阻断且不注入。
+        let providerAllow = SelfTestFakeConfirmationProvider(result: .allowOnce)
+        let contextCalls = LockedBox(0)
+        let freshBlockedContext = SafetyContext(
+            frontmostBundleID: "com.example.target",
+            frontmostName: "Target",
+            secureInput: true,
+            focusedIsSecureTextField: false,
+            screenBounds: CGRect(x: 0, y: 0, width: 1000, height: 1000),
+            pointerLocation: CGPoint(x: 100, y: 100)
+        )
+        let postApprovalDeliverer = FakeEventDeliverer()
+        let postApprovalEnv = InputExecutorEnvironment(
+            safetyContextProvider: {
+                let n = contextCalls.get()
+                contextCalls.set(n + 1)
+                return n == 0 ? safeContext : freshBlockedContext
+            },
+            postEventAccessProvider: { true },
+            targetPIDProvider: { nil },
+            processAliveProvider: { _ in false },
+            lastPhysicalInputProvider: { nil },
+            nowProvider: { 0 },
+            sleepMicroseconds: { _ in },
+            deliverer: postApprovalDeliverer,
+            ownPID: 4242,
+            cancelProvider: { false },
+            pointerLocationProvider: { CGPoint(x: 100, y: 100) }
+        )
+        let postApprovalExecutor = InputExecutor(
+            dryRun: false,
+            safetyGate: SafetyGate(),
+            mapper: mapper,
+            confirmationProvider: providerAllow,
+            confirmationTimeout: 15,
+            config: baseConfig,
+            keyboardLayout: KeyboardLayoutMapper(table: .usANSI),
+            environment: postApprovalEnv
+        )
+        let postApprovalRecord = postApprovalExecutor.execute(.confirmAction(x: 10, y: 20, delayMs: 0), index: 0, total: 1)
+        if case .blocked(let reason) = postApprovalRecord.outcome {
+            check(reason.contains("放行后安全复核未通过"), "放行后安全上下文变化触发复核阻断")
+            check(reason.contains("安全输入"), "放行后复核使用最新 SafetyContext 重跑 SafetyGate")
+        } else { check(false, "放行后安全输入应 blocked") }
+        check(postApprovalDeliverer.deliveries.isEmpty, "放行后复核失败不注入事件")
+
+        // 放行后坐标边界变化 → 阻断且不注入。
+        let providerAllowBounds = SelfTestFakeConfirmationProvider(result: .allowOnce)
+        let boundsCalls = LockedBox(0)
+        let tinyContext = SafetyContext(
+            frontmostBundleID: "com.example.target",
+            frontmostName: "Target",
+            secureInput: false,
+            focusedIsSecureTextField: false,
+            screenBounds: CGRect(x: 0, y: 0, width: 10, height: 10),
+            pointerLocation: CGPoint(x: 100, y: 100)
+        )
+        let boundsDeliverer = FakeEventDeliverer()
+        let boundsEnv = InputExecutorEnvironment(
+            safetyContextProvider: {
+                let n = boundsCalls.get()
+                boundsCalls.set(n + 1)
+                return n == 0 ? safeContext : tinyContext
+            },
+            postEventAccessProvider: { true },
+            targetPIDProvider: { nil },
+            processAliveProvider: { _ in false },
+            lastPhysicalInputProvider: { nil },
+            nowProvider: { 0 },
+            sleepMicroseconds: { _ in },
+            deliverer: boundsDeliverer,
+            ownPID: 4242,
+            cancelProvider: { false },
+            pointerLocationProvider: { CGPoint(x: 100, y: 100) }
+        )
+        let boundsExecutor = InputExecutor(
+            dryRun: false,
+            safetyGate: SafetyGate(),
+            mapper: mapper,
+            confirmationProvider: providerAllowBounds,
+            confirmationTimeout: 15,
+            config: baseConfig,
+            keyboardLayout: KeyboardLayoutMapper(table: .usANSI),
+            environment: boundsEnv
+        )
+        let boundsRecord = boundsExecutor.execute(.confirmAction(x: 10, y: 20, delayMs: 0), index: 0, total: 1)
+        if case .blocked(let reason) = boundsRecord.outcome {
+            check(reason.contains("放行后安全复核未通过"), "放行后坐标边界变化触发复核阻断")
+        } else { check(false, "放行后越界应 blocked") }
+        check(boundsDeliverer.deliveries.isEmpty, "放行后坐标越界不注入")
+
+        // 帧令牌接口：生产开关打开且缺令牌 → 过期失败；携带令牌可通过。
+        let tokenEnv = InputExecutorEnvironment(
+            safetyContextProvider: { safeContext },
+            postEventAccessProvider: { true },
+            targetPIDProvider: { nil },
+            processAliveProvider: { _ in false },
+            lastPhysicalInputProvider: { nil },
+            nowProvider: { 0 },
+            sleepMicroseconds: { _ in },
+            deliverer: FakeEventDeliverer(),
+            ownPID: 4242,
+            cancelProvider: { false },
+            pointerLocationProvider: { CGPoint(x: 100, y: 100) },
+            requiresFreshFrameToken: true
+        )
+        let tokenExecutor = InputExecutor(
+            dryRun: true,
+            safetyGate: SafetyGate(),
+            mapper: mapper,
+            config: baseConfig,
+            keyboardLayout: KeyboardLayoutMapper(table: .usANSI),
+            environment: tokenEnv
+        )
+        let tokenMissingRecord = tokenExecutor.execute(.wait(ms: 1), index: 0, total: 1)
+        if case .failed(let reason) = tokenMissingRecord.outcome {
+            checkEqual(reason, "截图已过期：缺少帧令牌，请重新观察", "requiresFreshFrameToken 缺帧令牌失败文案")
+        } else { check(false, "requiresFreshFrameToken 缺令牌应 failed") }
+        let tokenRecord = tokenExecutor.executeQueued(
+            QueuedAction(round: 1, streamSeq: 1, action: .wait(ms: 1), rawLine: "wait 1ms", frameToken: token),
+            index: 0,
+            total: 1
+        )
+        if case .dryRun = tokenRecord.outcome { passed += 1 } else { check(false, "携带帧令牌的 QueuedAction 应通过新鲜度前置检查") }
+
+        // 5) 确认门贯穿执行器：commandID/streamSeq、模型取消、未点击。
+        let execBroker = ConfirmationBroker()
+        let execPresented = LockedBox<[(ConfirmationRequest, (ConfirmationResult) -> Void)]>([])
+        execBroker.setPresenter { request, completion in
+            execPresented.set(execPresented.get() + [(request, completion)])
+        }
+        let brokerDeliverer = FakeEventDeliverer()
+        let brokerEnv = InputExecutorEnvironment(
+            safetyContextProvider: { safeContext },
+            postEventAccessProvider: { true },
+            targetPIDProvider: { nil },
+            processAliveProvider: { _ in false },
+            lastPhysicalInputProvider: { nil },
+            nowProvider: { 0 },
+            sleepMicroseconds: { _ in },
+            deliverer: brokerDeliverer,
+            ownPID: 4242,
+            cancelProvider: { false },
+            pointerLocationProvider: { CGPoint(x: 100, y: 100) }
+        )
+        let brokerExecutor = InputExecutor(
+            dryRun: false,
+            safetyGate: SafetyGate(),
+            mapper: mapper,
+            confirmationProvider: execBroker,
+            confirmationTimeout: 15,
+            config: baseConfig,
+            keyboardLayout: KeyboardLayoutMapper(table: .usANSI),
+            environment: brokerEnv
+        )
+        let brokerQueued = QueuedAction(round: 4, streamSeq: 2, action: .confirmAction(x: 10, y: 20, delayMs: 0), rawLine: "confirm at=10,20")
+        let brokerExecTask = Task.detached {
+            brokerExecutor.executeQueued(brokerQueued, index: 0, total: 1)
+        }
+        check(await waitUntil { execPresented.get().count == 1 }, "执行器确认门投递到 presenter")
+        let capturedRequest = execPresented.get().first?.0
+        checkEqual(capturedRequest?.commandID, "r4-c2", "确认请求携带 commandID")
+        checkEqual(capturedRequest?.streamSeq, 2, "确认请求携带 streamSeq")
+        checkEqual(capturedRequest?.title, "操作确认", "confirm 确认请求标题")
+        checkEqual(execBroker.cancelQueued(upTo: 2, reason: "模型请求 cancelConfirmation"), 1, "同流 cancelConfirmation 取消当前确认")
+        let brokerRecord = await brokerExecTask.value
+        if case .blocked(let reason) = brokerRecord.outcome {
+            check(reason.contains("模型请求 cancelConfirmation"), "模型取消原因贯穿执行结果")
+            check(reason.contains("未点击"), "模型取消后不点击")
+        } else { check(false, "模型取消确认应 blocked") }
+        check(brokerDeliverer.deliveries.isEmpty, "模型取消确认不注入鼠标点击")
+
+        // 6) ActionSafetyReviewer：跨轮 clipboard_write 累积命中文本规则，clipboard_read 不入规则，reset 清空。
+        let reviewer = ActionSafetyReviewer(config: SafetyReviewConfig(enabled: true, strictness: .standard))
+        checkEqual(reviewer.review(action: .clipboardRead), .allow, "clipboardRead 规则放行")
+        checkEqual(reviewer.review(action: .clipboardWrite(text: "rm ")), .allow, "clipboardWrite 第一段不误杀")
+        checkEqual(reviewer.review(action: .clipboardRead), .allow, "clipboardRead 不改变累积文本")
+        let crossRoundReview = reviewer.review(action: .clipboardWrite(text: "-rf /"))
+        if case .block(let finding) = crossRoundReview {
+            checkEqual(finding.ruleID, "destructive.rm_rf", "两轮 clipboardWrite 累积文本命中 rm -rf 规则")
+        } else { check(false, "跨轮 clipboardWrite 累积应命中文本规则") }
+        checkEqual(reviewer.review(action: .clipboardRead), .allow, "累积危险文本后 clipboardRead 仍不入规则")
+        check(reviewer.review(action: .hold(key: "cmd")) == .allow && reviewer.heldModifiers.contains("cmd"), "复核器跨动作保留 heldModifiers")
+        check(reviewer.review(action: .release(key: "cmd")) == .allow && reviewer.heldModifiers.isEmpty, "复核器 release 清除 heldModifiers")
+        reviewer.reset()
+        checkEqual(reviewer.review(action: .clipboardWrite(text: "-rf /")), .allow, "复核器 reset 清空累积文本")
+        reviewer.reset()
+        checkEqual(reviewer.review(action: .type("rm ")), .allow, "type 第一段放行")
+        if case .block(let finding) = reviewer.review(action: .type("-rf /")) {
+            checkEqual(finding.ruleID, "destructive.rm_rf", "跨轮 type 累积文本命中 rm -rf 规则")
+        } else { check(false, "跨轮 type 累积应命中文本规则") }
+
+        let resetExecutor = InputExecutor(
+            dryRun: true,
+            safetyGate: SafetyGate(),
+            mapper: mapper,
+            config: baseConfig,
+            keyboardLayout: KeyboardLayoutMapper(table: .usANSI),
+            environment: env
+        )
+        let firstClip = resetExecutor.execute(.clipboardWrite(text: "rm "), index: 0, total: 1)
+        if case .dryRun = firstClip.outcome { passed += 1 } else { check(false, "clipboardWrite 第一段 dry-run 放行") }
+        let secondClip = resetExecutor.execute(.clipboardWrite(text: "-rf /"), index: 1, total: 2)
+        if case .blocked(let reason) = secondClip.outcome {
+            check(reason.contains("destructive.rm_rf"), "执行器跨轮 clipboardWrite 累积命中规则")
+        } else { check(false, "执行器跨轮 clipboardWrite 应阻断") }
+        resetExecutor.resetTaskState()
+        let afterResetClip = resetExecutor.execute(.clipboardWrite(text: "-rf /"), index: 0, total: 1)
+        if case .dryRun = afterResetClip.outcome { passed += 1 } else { check(false, "任务结束 resetTaskState 清空累积文本") }
+
+        // 7) 物理输入接管策略五类守卫 + injectForE2E 回调和帧上下文输出。
+        let policyNow = Date(timeIntervalSince1970: 5_000)
+        check(PhysicalInputTakeoverPolicy.shouldTakeOver(running: true, pauseOnPhysicalInput: true, voiceActive: false, alreadyPausedOrInterrupted: false, graceUntil: nil, now: policyNow), "接管策略：运行中且开关开启触发")
+        check(!PhysicalInputTakeoverPolicy.shouldTakeOver(running: false, pauseOnPhysicalInput: true, voiceActive: false, alreadyPausedOrInterrupted: false, graceUntil: nil, now: policyNow), "接管策略：未运行不触发")
+        check(!PhysicalInputTakeoverPolicy.shouldTakeOver(running: true, pauseOnPhysicalInput: false, voiceActive: false, alreadyPausedOrInterrupted: false, graceUntil: nil, now: policyNow), "接管策略：关闭 pauseOnPhysicalInput 不触发")
+        check(!PhysicalInputTakeoverPolicy.shouldTakeOver(running: true, pauseOnPhysicalInput: true, voiceActive: true, alreadyPausedOrInterrupted: false, graceUntil: nil, now: policyNow), "接管策略：语音会话不触发")
+        check(!PhysicalInputTakeoverPolicy.shouldTakeOver(running: true, pauseOnPhysicalInput: true, voiceActive: false, alreadyPausedOrInterrupted: true, graceUntil: nil, now: policyNow), "接管策略：已暂停/本轮已打断不重复触发")
+        check(!PhysicalInputTakeoverPolicy.shouldTakeOver(running: true, pauseOnPhysicalInput: true, voiceActive: false, alreadyPausedOrInterrupted: false, graceUntil: policyNow.addingTimeInterval(1.5), now: policyNow), "接管策略：1.5s 宽限期内不触发")
+
+        let physicalMonitor = PhysicalInputMonitor()
+        let detections = LockedBox<[PhysicalInputDetection]>([])
+        let legacyKinds = LockedBox<[String]>([])
+        physicalMonitor.onPhysicalInputEvent = { detection in
+            detections.set(detections.get() + [detection])
+        }
+        physicalMonitor.onPhysicalInput = { kind in
+            legacyKinds.set(legacyKinds.get() + [kind])
+        }
+        let injectedAt = Date(timeIntervalSince1970: 6_000)
+        check(physicalMonitor.injectForE2E("键盘", at: injectedAt), "injectForE2E 返回调度成功")
+        check(await waitUntil { !detections.get().isEmpty && !legacyKinds.get().isEmpty }, "injectForE2E 主线程投递新旧回调")
+        checkEqual(detections.get().first, PhysicalInputDetection(kind: "键盘", timestamp: injectedAt, isSynthetic: true), "injectForE2E 记录 synthetic 检测")
+        checkEqual(legacyKinds.get().first, "键盘", "injectForE2E 兼容旧 onPhysicalInput 回调")
+        checkEqual(physicalMonitor.lastPhysicalInputTimestamp(), injectedAt.timeIntervalSince1970, "injectForE2E 记录物理输入时间")
+        check(PhysicalInputPermission.guidance.contains("接管"), "物理输入权限引导同步接管文案")
+
+        let frameContext = OfficialFrameContext(
+            date: "2026-12-29",
+            time: "12:00:00",
+            monotonicTime: 100.0,
+            userInputMonotonic: 123.456
+        )
+        check(frameContext.render().contains("User input: detected at 123.456"), "帧上下文输出 User input: detected at <monotonic>")
+        let noUserFrameContext = OfficialFrameContext(date: "2026-12-29", time: "12:00:00", monotonicTime: 100.0)
+        check(!noUserFrameContext.render().contains("User input:"), "无物理输入时不输出 User input 行")
+
+        // 8) TaskRunControl 首次打断锁存；C5 迁移边界与原子回写 0600。
+        let runControl = TaskRunControl()
+        let interruption = RoundInterruption.physicalInput(at: injectedAt, monotonic: 123.456)
+        check(runControl.interruptRound(interruption), "TaskRunControl 首次打断生效")
+        check(!runControl.interruptRound(.userStop), "TaskRunControl 同轮重复打断不覆盖")
+        checkEqual(runControl.currentInterruption, interruption, "TaskRunControl 保留首次打断原因")
+        check(runControl.isInterrupted, "TaskRunControl isInterrupted 反映打断")
+        runControl.clearInterruption()
+        check(!runControl.isInterrupted, "TaskRunControl clearInterruption 清零")
+
+        let legacyVariants: [(Bool, Double)] = [(true, 60), (true, 30), (false, 120), (false, 60)]
+        for (pause, timeout) in legacyVariants {
+            let json = "{\"pauseOnPhysicalInput\":\(pause),\"confirmationTimeoutSeconds\":\(timeout),\"modelName\":\"keep-model\",\"modelAPIKey\":\"keep-key\",\"asrAPIKey\":\"keep-asr\"}"
+            guard var variant = try? JSONDecoder().decode(SkydiveRESettings.self, from: Data(json.utf8)) else {
+                check(false, "旧配置 JSON 解码失败 pause=\(pause) timeout=\(timeout)")
+                continue
+            }
+            checkEqual(variant.behaviorPolicyVersion, 2, "旧 JSON 缺版本解码后即迁移为 2")
+            check(variant.pauseOnPhysicalInput && variant.confirmationTimeoutSeconds == 15, "旧 JSON 解码迁移为 true/15 pause=\(pause) timeout=\(timeout)")
+            variant.normalize()
+            check(variant.pauseOnPhysicalInput && variant.confirmationTimeoutSeconds == 15 && variant.behaviorPolicyVersion == 2, "旧 JSON 再次 normalize 仍为 true/15/v2 pause=\(pause) timeout=\(timeout)")
+            check(variant.modelName == "keep-model" && variant.modelAPIKey == "keep-key" && variant.asrAPIKey == "keep-asr", "旧 JSON 迁移不改模型/ASR/API Key")
+        }
+        let v2JSON = #"{"behaviorPolicyVersion":2,"pauseOnPhysicalInput":false,"confirmationTimeoutSeconds":60}"#
+        if var v2 = try? JSONDecoder().decode(SkydiveRESettings.self, from: Data(v2JSON.utf8)) {
+            v2.normalize()
+            check(!v2.pauseOnPhysicalInput && v2.confirmationTimeoutSeconds == 60 && v2.behaviorPolicyVersion == 2, "v2 显式 false/60 保留")
+            v2.confirmationTimeoutSeconds = 0
+            v2.normalize()
+            checkEqual(v2.confirmationTimeoutSeconds, 1, "v2 确认超时 0 钳制为 1")
+            v2.confirmationTimeoutSeconds = 121
+            v2.normalize()
+            checkEqual(v2.confirmationTimeoutSeconds, 120, "v2 确认超时 121 钳制为 120")
+        } else {
+            check(false, "v2 配置 JSON 解码失败")
+        }
+        let defaults = SkydiveRESettings()
+        check(defaults.pauseOnPhysicalInput && defaults.confirmationTimeoutSeconds == 15 && defaults.behaviorPolicyVersion == 2, "新设置实例默认 true/15/v2")
+
+        let settingsDir = NSTemporaryDirectory() + "sp-s2-settings-" + UUID().uuidString
+        let settingsPath = settingsDir + "/settings.json"
+        defer { try? FileManager.default.removeItem(atPath: settingsDir) }
+        try? FileManager.default.createDirectory(atPath: settingsDir, withIntermediateDirectories: true)
+        let legacyFile = #"{"pauseOnPhysicalInput":false,"confirmationTimeoutSeconds":120,"modelName":"migrated-model","modelAPIKey":"migrated-key"}"#
+        try? Data(legacyFile.utf8).write(to: URL(fileURLWithPath: settingsPath))
+        let migratedStore = SettingsStore(path: settingsPath)
+        check(migratedStore.settings.pauseOnPhysicalInput && migratedStore.settings.confirmationTimeoutSeconds == 15 && migratedStore.settings.behaviorPolicyVersion == 2, "SettingsStore 加载旧文件迁移内存值")
+        if let rawMigrated = try? Data(contentsOf: URL(fileURLWithPath: settingsPath)),
+           let obj = try? JSONSerialization.jsonObject(with: rawMigrated) as? [String: Any] {
+            checkEqual((obj["behaviorPolicyVersion"] as? NSNumber)?.intValue, 2, "SettingsStore 迁移后回写版本 2")
+            checkEqual(obj["pauseOnPhysicalInput"] as? Bool, true, "SettingsStore 迁移后回写 pauseOnPhysicalInput=true")
+            checkEqual((obj["confirmationTimeoutSeconds"] as? NSNumber)?.doubleValue, 15, "SettingsStore 迁移后回写 confirmationTimeoutSeconds=15")
+        } else { check(false, "SettingsStore 迁移回写解析失败") }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: settingsPath),
+           let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue {
+            checkEqual(perms, 0o600, "SettingsStore 迁移回写权限 0600")
+        } else { check(false, "SettingsStore 权限读取失败") }
+        let v2File = #"{"behaviorPolicyVersion":2,"pauseOnPhysicalInput":false,"confirmationTimeoutSeconds":60,"modelName":"keep-v2"}"#
+        try? Data(v2File.utf8).write(to: URL(fileURLWithPath: settingsPath))
+        let v2Store = SettingsStore(path: settingsPath)
+        check(!v2Store.settings.pauseOnPhysicalInput && v2Store.settings.confirmationTimeoutSeconds == 60, "SettingsStore 重启后保留 v2 显式 false/60")
+        checkEqual(v2Store.settings.modelName, "keep-v2", "SettingsStore 保留模型配置")
+
+        let blockerPath = settingsDir + "/not-a-directory"
+        FileManager.default.createFile(atPath: blockerPath, contents: Data())
+        let failingStore = SettingsStore(path: blockerPath + "/settings.json")
+        let retained = failingStore.update { s in s.modelName = "retained-in-memory" }
+        checkEqual(retained.modelName, "retained-in-memory", "设置回写失败仍保留内存更新结果")
+        checkEqual(failingStore.settings.modelName, "retained-in-memory", "设置回写失败不丢内存值")
+        check(failingStore.lastAuditMessage?.contains("settings persist failed") == true, "设置回写失败写审计")
     }
 
     private static var PermissionStepTitlesConsistent: Bool {

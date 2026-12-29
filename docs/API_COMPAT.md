@@ -20,7 +20,7 @@
 | 录制 | ScreenCaptureKit / AVAssetWriter | 支持 H.264/HEVC、分片、系统音频与麦克风混音 |
 | 辅助功能 | AXUIElement / AXObserver | 需要辅助功能授权；密码/安全输入框内容不返回 |
 | 键鼠注入 | CGEvent | 受辅助功能授权约束；支持 dry-run 与 quiet period |
-| 输入监控 | CGEventTap / NSEvent 监听 | 仅旧版物理输入暂停兼容/全局快捷键使用；新默认不检测物理输入来暂停任务 |
+| 输入监控 | CGEventTap / NSEvent 监听 | 全局快捷键与物理输入接管使用（默认打断当前轮、释放键鼠并等待新帧）；可由 `settings.json` 的 `pauseOnPhysicalInput=false` 关闭 |
 | 麦克风 | AVAudioEngine / AVRecorder / AVCaptureSession | 需要麦克风授权；仅语音输入与可选录制使用 |
 | 系统语音识别 | Speech / SFSpeechRecognizer（SFSpeechURLRecognitionRequest） | 仅“macOS 系统语音识别”模式使用；优先 on-device；需要语音识别授权与 `NSSpeechRecognitionUsageDescription`，仅在用户开始语音时请求 |
 
@@ -43,7 +43,7 @@
 ## 5. 安全与权限
 
 - 所有 TCC 权限均通过系统公开接口触发与检查；不修改系统设置、不伪造授权、不绕过 SIP/TCC。
-- 紧急停止、dry-run、危险系统快捷键/受保护应用/密码框/Secure Input 保护、坐标校验与 Guardian 破坏性操作复核均在本地执行；普通动作不逐次确认，默认不因物理输入自动暂停。
+- 紧急停止、dry-run、危险系统快捷键/受保护应用/密码框/Secure Input 保护、坐标校验与 Guardian 破坏性操作复核均在本地执行；普通动作不逐次确认，物理输入默认接管当前轮（打断本轮、释放键鼠并等待新帧后继续）。
 - 具体权限说明见 [PERMISSIONS.md](PERMISSIONS.md)。
 
 ## 6. 已知未实测与差异

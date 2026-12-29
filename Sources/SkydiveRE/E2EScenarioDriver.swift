@@ -4,13 +4,25 @@ import CoreGraphics
 import SkydiveRECore
 
 /// 实机验收驱动：仅在 `SKYDIVE_E2E_SCENARIO` 非空时由主线程创建。
-/// s1 只实现 `s1_sse`；其余 6 个场景保留注册占位，由后续 slice 补全。
+/// s1/s2 场景已实现；s3/s4 场景保留注册占位，由后续 slice 补全。
 final class E2EScenarioDriver {
     private enum Stage {
         case boot
-        case waitingFirstError
-        case waitingPreview
-        case waitingFinalDone
+        case s1WaitingFirstError
+        case s1WaitingPreview
+        case s1WaitingFinalDone
+        case s2ConfirmWaiting
+        case s2HoldCrossRoundHeld
+        case s2HoldStopHeld
+        case s2HoldStopDone
+        case s2HoldConfirmPending
+        case s2HoldConfirmDone
+        case s2HoldSwitchHeld
+        case s2HoldSwitchDone
+        case s2HoldExitHeld
+        case s2HoldExitCheck
+        case s2PhysicalHold
+        case s2PhysicalDone
         case finished
     }
 
@@ -29,6 +41,11 @@ final class E2EScenarioDriver {
     private var timer: Timer?
     private var stage: Stage = .boot
     private var pass = true
+    private var confirmTaskStartedAt: Date?
+    private var holdCrossRoundObserved = false
+    private var physicalTaskStartedAt: Date?
+    private var physicalInjectedAt: Date?
+    private var exitReleaseDeadline: Date?
 
     init(controller: OverlayController, scenario: String) {
         self.controller = controller
@@ -62,17 +79,19 @@ final class E2EScenarioDriver {
             finish(exitCode: 2)
             return
         }
-        guard scenario == "s1_sse" else {
+        let implementedScenarios: Set<String> = ["s1_sse", "s2_confirm", "s2_hold", "s2_physical"]
+        guard implementedScenarios.contains(scenario) else {
             emitStateSnapshot(extra: [
                 "implementation": "pending",
                 "reason": "该场景骨架已注册，尚待后续 slice 实现"
             ])
-            recordAssertion(id: "scenario_implemented", pass: false, detail: "\(scenario) 尚未在 s1 实现")
+            recordAssertion(id: "scenario_implemented", pass: false, detail: "\(scenario) 尚未实现")
             finish(exitCode: 1)
             return
         }
 
-        let timer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+        let interval: TimeInterval = scenario == "s1_sse" ? 0.15 : (scenario == "s2_hold" ? 0.04 : 0.05)
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             self?.tick()
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -87,12 +106,39 @@ final class E2EScenarioDriver {
         switch stage {
         case .boot:
             guard !controller.running else { return }
-            emitStateSnapshot(extra: [
-                "phase": "submitting_first_task"
-            ])
-            stage = .waitingFirstError
-            controller.runE2ETask(prompt: "s1_sse：验证尾事件与流式错误分支")
-        case .waitingFirstError:
+            switch scenario {
+            case "s1_sse":
+                emitStateSnapshot(extra: [
+                    "phase": "submitting_first_task"
+                ])
+                stage = .s1WaitingFirstError
+                controller.runE2ETask(prompt: "s1_sse：验证尾事件与流式错误分支")
+            case "s2_confirm":
+                confirmTaskStartedAt = Date()
+                emitStateSnapshot(extra: [
+                    "phase": "submitting_confirm_task"
+                ])
+                stage = .s2ConfirmWaiting
+                controller.runE2ETask(prompt: "s2_confirm：验证同流模型取消确认")
+            case "s2_hold":
+                holdCrossRoundObserved = false
+                emitStateSnapshot(extra: [
+                    "phase": "submitting_hold_cross_round"
+                ])
+                stage = .s2HoldCrossRoundHeld
+                controller.runE2ETask(prompt: "s2_hold：跨轮按住与释放")
+            case "s2_physical":
+                physicalInjectedAt = nil
+                physicalTaskStartedAt = Date()
+                emitStateSnapshot(extra: [
+                    "phase": "submitting_physical_task"
+                ])
+                stage = .s2PhysicalHold
+                controller.runE2ETask(prompt: "s2_physical：物理输入接管并等新帧")
+            default:
+                break
+            }
+        case .s1WaitingFirstError:
             let audit = controller.workspace.audit()
             let waitObserved = audit.contains { record in
                 record.kind == "action" && record.message.contains("wait(ms: 50)")
@@ -125,9 +171,9 @@ final class E2EScenarioDriver {
                 finish(exitCode: 1)
                 return
             }
-            stage = .waitingPreview
+            stage = .s1WaitingPreview
             controller.runE2ETask(prompt: "s1_sse：请只输出一段固定说明文字，不要加 done")
-        case .waitingPreview:
+        case .s1WaitingPreview:
             guard !controller.running else { return }
             let preview = controller.roundUnexecutedPreview
             let previewObserved = preview?.reason == .proseWithoutDone
@@ -159,9 +205,9 @@ final class E2EScenarioDriver {
                 finish(exitCode: 1)
                 return
             }
-            stage = .waitingFinalDone
+            stage = .s1WaitingFinalDone
             controller.triggerFormatRetryForE2E()
-        case .waitingFinalDone:
+        case .s1WaitingFinalDone:
             guard !controller.running else { return }
             let audit = controller.workspace.audit()
             let retryObserved = audit.contains { $0.kind == "format-retry" }
@@ -187,9 +233,522 @@ final class E2EScenarioDriver {
                 "format_retry_observed": retryObserved
             ])
             finish(exitCode: pass ? 0 : 1)
+        case .s2ConfirmWaiting:
+            guard !controller.running else { return }
+            let audit = controller.workspace.audit()
+            let messages = audit.map(\.message)
+            let safetyCancelled = audit.contains { record in
+                record.kind == "safety"
+                    && record.message.contains("safetyFinished")
+                    && record.message.contains("checkID=confirm-")
+                    && record.message.contains("outcome=cancelled")
+            }
+            let executorCancelled = audit.contains { record in
+                record.kind == "safety"
+                    && record.message.contains("[confirm] confirm 未确认（模型请求 cancelConfirmation），未点击")
+            }
+            let sourceAudit = messages.contains { $0.contains("模型请求 cancelConfirmation") }
+            let clickAudit = messages.contains { message in
+                message.contains("[confirm] 已允许一次")
+                    || message.contains("confirm 用户已确认")
+                    || message.contains("已允许一次: confirm")
+            }
+            let streamTimeoutAudit = messages.contains { message in
+                message.contains("流式响应超时")
+                    || message.contains("streamTimeout")
+                    || message.contains("模型流式响应超过时长上限")
+            }
+            let duration = confirmTaskStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+            let confirmationResult = (safetyCancelled && executorCancelled && sourceAudit) ? "cancelled" : "unknown"
+            let confirmationSource = sourceAudit ? "model_cancel" : "unknown"
+            let modelCancelPass = confirmationResult == "cancelled" && sourceAudit
+            let noClickPass = !clickAudit && controller.confirmCompletion == nil
+            let noTimeoutPass = !streamTimeoutAudit && duration < 20
+            recordAssertion(
+                id: "s2_confirm_model_cancel",
+                pass: modelCancelPass,
+                detail: modelCancelPass
+                    ? "同流 800ms 后 cancelConfirmation 取消确认，safetyFinished outcome=cancelled 且来源为模型请求"
+                    : "模型取消确认证据不足：confirmation_result=\(confirmationResult) source=\(confirmationSource)"
+            )
+            recordAssertion(
+                id: "s2_confirm_no_click",
+                pass: noClickPass,
+                detail: noClickPass
+                    ? "确认被取消且未点击、未留下确认面板"
+                    : "不应点击但出现点击审计或确认面板仍占用：clickAudit=\(clickAudit) confirmCompletion=\(controller.confirmCompletion != nil)"
+            )
+            recordAssertion(
+                id: "s2_confirm_no_stream_timeout",
+                pass: noTimeoutPass,
+                detail: noTimeoutPass
+                    ? String(format: "确认等待期间流计时挂起，无流超时（耗时 %.2fs）", duration)
+                    : String(format: "出现流超时或耗时异常（耗时 %.2fs）", duration)
+            )
+            emitStateSnapshot(extra: [
+                "phase": "s2_confirm_finished",
+                "confirmation_result": confirmationResult,
+                "confirmation_source": confirmationSource,
+                "clicked": clickAudit,
+                "stream_timeout": streamTimeoutAudit,
+                "duration_seconds": duration,
+                "last_task_status": controller.lastTaskStatus,
+                "last_task_end_reason": controller.lastTaskEndReason,
+                "last_task_final_message": controller.lastTaskFinalMessage
+            ])
+            finish(exitCode: (modelCancelPass && noClickPass && noTimeoutPass) ? 0 : 1)
+        case .s2HoldCrossRoundHeld:
+            let snapshot = controller.heldInputSnapshotForE2E()
+            if !holdCrossRoundObserved, heldHasShiftAndLeft(snapshot) {
+                holdCrossRoundObserved = true
+                emitStateSnapshot(extra: [
+                    "phase": "s2_hold_cross_round_held",
+                    "held_phase": "cross_round"
+                ])
+                recordAssertion(
+                    id: "s2_hold_cross_round_held",
+                    pass: true,
+                    detail: "跨轮 hold key=shift 与 hold button=left 在 heldKeys/heldMouseButtons 中可观察"
+                )
+            }
+            guard !controller.running else { return }
+            guard holdCrossRoundObserved else {
+                recordAssertion(
+                    id: "s2_hold_cross_round_held",
+                    pass: false,
+                    detail: "跨轮任务结束前未观察到同时按住的 shift 与 left 鼠标键"
+                )
+                emitStateSnapshot(extra: ["phase": "s2_hold_cross_round_ended_without_held"])
+                finish(exitCode: 1)
+                return
+            }
+            let audit = controller.workspace.audit()
+            let releaseAudit = audit.contains { record in
+                record.kind == "action" && record.message.contains("release(\"all\")")
+            }
+            let completed = controller.lastTaskStatus == TaskCheckpoint.statusCompleted
+                && controller.lastTaskFinalMessage == "s2_hold 通过"
+            let finalSnapshot = controller.heldInputSnapshotForE2E()
+            let released = heldSnapshotIsEmpty(finalSnapshot) && systemInputStateClean()
+            let pass = releaseAudit && completed && released
+            recordAssertion(
+                id: "s2_hold_cross_round_release",
+                pass: pass,
+                detail: pass
+                    ? "req2 release 释放跨轮 held，任务完成且登记表与 CGEventSource 无残留"
+                    : "跨轮释放不符：releaseAudit=\(releaseAudit) completed=\(completed) status=\(controller.lastTaskStatus) final=\(controller.lastTaskFinalMessage)"
+            )
+            emitStateSnapshot(extra: [
+                "phase": "s2_hold_cross_round_released",
+                "release_audit": releaseAudit,
+                "last_task_status": controller.lastTaskStatus,
+                "last_task_end_reason": controller.lastTaskEndReason,
+                "last_task_final_message": controller.lastTaskFinalMessage
+            ])
+            guard pass else {
+                finish(exitCode: 1)
+                return
+            }
+            emitStateSnapshot(extra: ["phase": "s2_hold_submitting_stop"])
+            stage = .s2HoldStopHeld
+            controller.runE2ETask(prompt: "s2_hold：停止时释放")
+        case .s2HoldStopHeld:
+            let snapshot = controller.heldInputSnapshotForE2E()
+            if heldHasShiftAndLeft(snapshot) {
+                emitStateSnapshot(extra: [
+                    "phase": "s2_hold_stop_held",
+                    "held_phase": "before_stop"
+                ])
+                recordAssertion(
+                    id: "s2_hold_stop_held",
+                    pass: true,
+                    detail: "停止前观察到 hold key=shift + hold button=left"
+                )
+                controller.stopTaskForE2E()
+                stage = .s2HoldStopDone
+                return
+            }
+            if !controller.running {
+                recordAssertion(
+                    id: "s2_hold_stop_held",
+                    pass: false,
+                    detail: "任务在观察到 held 前结束：status=\(controller.lastTaskStatus) final=\(controller.lastTaskFinalMessage)"
+                )
+                emitStateSnapshot(extra: ["phase": "s2_hold_stop_ended_without_held"])
+                finish(exitCode: 1)
+            }
+        case .s2HoldStopDone:
+            guard !controller.running else { return }
+            let audit = controller.workspace.audit()
+            let snapshot = controller.heldInputSnapshotForE2E()
+            let stopAudit = audit.contains { $0.message.contains("停止请求") || $0.message.contains("任务停止") }
+            let stopped = controller.lastTaskStatus == TaskCheckpoint.statusStopped
+            let released = heldSnapshotIsEmpty(snapshot) && systemInputStateClean()
+            let pass = stopAudit && stopped && released
+            recordAssertion(
+                id: "s2_hold_stop_release",
+                pass: pass,
+                detail: pass
+                    ? "stop 后任务为 stopped，held 四数组与 CGEventSource 均无残留"
+                    : "stop 释放不符：stopAudit=\(stopAudit) status=\(controller.lastTaskStatus)"
+            )
+            emitStateSnapshot(extra: [
+                "phase": "s2_hold_stop_released",
+                "stop_audit": stopAudit,
+                "last_task_status": controller.lastTaskStatus,
+                "last_task_end_reason": controller.lastTaskEndReason
+            ])
+            guard pass else {
+                finish(exitCode: 1)
+                return
+            }
+            emitStateSnapshot(extra: ["phase": "s2_hold_submitting_confirm"])
+            stage = .s2HoldConfirmPending
+            controller.runE2ETask(prompt: "s2_hold：Esc 取消确认时释放")
+        case .s2HoldConfirmPending:
+            let pending = controller.activeTaskScope?.confirmationBroker.pendingCount ?? 0
+            let snapshot = controller.heldInputSnapshotForE2E()
+            if pending > 0, heldHasShiftAndLeft(snapshot) {
+                emitStateSnapshot(extra: [
+                    "phase": "s2_hold_confirm_held",
+                    "held_phase": "confirmation_pending",
+                    "pending_confirmation_count": pending
+                ])
+                recordAssertion(
+                    id: "s2_hold_confirm_held",
+                    pass: true,
+                    detail: "确认面板等待期间 heldKeys/heldMouseButtons 仍非空"
+                )
+                controller.cancelConfirmationForE2E()
+                stage = .s2HoldConfirmDone
+                return
+            }
+            if !controller.running {
+                recordAssertion(
+                    id: "s2_hold_confirm_held",
+                    pass: false,
+                    detail: "任务在确认面板等待状态前结束：status=\(controller.lastTaskStatus) final=\(controller.lastTaskFinalMessage)"
+                )
+                emitStateSnapshot(extra: ["phase": "s2_hold_confirm_ended_early"])
+                finish(exitCode: 1)
+            }
+        case .s2HoldConfirmDone:
+            guard !controller.running else { return }
+            let audit = controller.workspace.audit()
+            let snapshot = controller.heldInputSnapshotForE2E()
+            let escAudit = audit.contains { $0.message.contains("Esc 取消") }
+            let safetyCancelled = audit.contains { record in
+                record.kind == "safety"
+                    && record.message.contains("safetyFinished")
+                    && record.message.contains("checkID=confirm-")
+                    && record.message.contains("outcome=cancelled")
+            }
+            let blocked = controller.lastTaskStatus == TaskCheckpoint.statusBlocked
+            let released = heldSnapshotIsEmpty(snapshot) && systemInputStateClean()
+            let pass = escAudit && safetyCancelled && blocked && released
+            recordAssertion(
+                id: "s2_hold_esc_release",
+                pass: pass,
+                detail: pass
+                    ? "Esc 取消确认后 safetyFinished outcome=cancelled，held 四数组与 CGEventSource 无残留"
+                    : "Esc 释放不符：escAudit=\(escAudit) safetyCancelled=\(safetyCancelled) status=\(controller.lastTaskStatus)"
+            )
+            emitStateSnapshot(extra: [
+                "phase": "s2_hold_confirm_released",
+                "esc_audit": escAudit,
+                "safety_cancelled": safetyCancelled,
+                "last_task_status": controller.lastTaskStatus,
+                "last_task_end_reason": controller.lastTaskEndReason
+            ])
+            guard pass else {
+                finish(exitCode: 1)
+                return
+            }
+            emitStateSnapshot(extra: ["phase": "s2_hold_submitting_switch"])
+            stage = .s2HoldSwitchHeld
+            controller.runE2ETask(prompt: "s2_hold：切换任务前按住")
+        case .s2HoldSwitchHeld:
+            let snapshot = controller.heldInputSnapshotForE2E()
+            if heldHasShiftAndLeft(snapshot) {
+                emitStateSnapshot(extra: [
+                    "phase": "s2_hold_switch_held",
+                    "held_phase": "before_task_switch"
+                ])
+                recordAssertion(
+                    id: "s2_hold_switch_held",
+                    pass: true,
+                    detail: "切换任务前观察到 hold key=shift + hold button=left"
+                )
+                controller.switchTaskForE2E(prompt: "s2_hold：切换后的任务")
+                let afterSwitch = controller.heldInputSnapshotForE2E()
+                let released = heldSnapshotIsEmpty(afterSwitch) && systemInputStateClean()
+                recordAssertion(
+                    id: "s2_hold_switch_release",
+                    pass: released,
+                    detail: released
+                        ? "切换任务立即释放 held，held 四数组与 CGEventSource 无残留"
+                        : "切换任务后仍有 held 或系统输入状态残留"
+                )
+                emitStateSnapshot(extra: [
+                    "phase": "s2_hold_switch_released",
+                    "last_task_status": controller.lastTaskStatus,
+                    "last_task_final_message": controller.lastTaskFinalMessage
+                ])
+                guard released else {
+                    finish(exitCode: 1)
+                    return
+                }
+                stage = .s2HoldSwitchDone
+                return
+            }
+            if !controller.running {
+                recordAssertion(
+                    id: "s2_hold_switch_held",
+                    pass: false,
+                    detail: "任务在切换前结束：status=\(controller.lastTaskStatus) final=\(controller.lastTaskFinalMessage)"
+                )
+                emitStateSnapshot(extra: ["phase": "s2_hold_switch_ended_without_held"])
+                finish(exitCode: 1)
+            }
+        case .s2HoldSwitchDone:
+            guard !controller.running else { return }
+            let audit = controller.workspace.audit()
+            let snapshot = controller.heldInputSnapshotForE2E()
+            let switchedAudit = audit.contains { $0.message.contains("切换任务") }
+            let newTaskDone = controller.lastTaskStatus == TaskCheckpoint.statusCompleted
+                && controller.lastTaskFinalMessage == "s2_hold 切换完成"
+            let released = heldSnapshotIsEmpty(snapshot) && systemInputStateClean()
+            let pass = switchedAudit && newTaskDone && released
+            recordAssertion(
+                id: "s2_hold_switch_new_task_done",
+                pass: pass,
+                detail: pass
+                    ? "切换后的 dry-run 任务完成（seq6），held 四数组与 CGEventSource 无残留"
+                    : "切换后新任务不符：switchedAudit=\(switchedAudit) status=\(controller.lastTaskStatus) final=\(controller.lastTaskFinalMessage)"
+            )
+            emitStateSnapshot(extra: [
+                "phase": "s2_hold_switch_done",
+                "switched_audit": switchedAudit,
+                "last_task_status": controller.lastTaskStatus,
+                "last_task_end_reason": controller.lastTaskEndReason,
+                "last_task_final_message": controller.lastTaskFinalMessage
+            ])
+            guard pass else {
+                finish(exitCode: 1)
+                return
+            }
+            emitStateSnapshot(extra: ["phase": "s2_hold_submitting_exit"])
+            stage = .s2HoldExitHeld
+            controller.runE2ETask(prompt: "s2_hold：退出前释放")
+        case .s2HoldExitHeld:
+            let snapshot = controller.heldInputSnapshotForE2E()
+            if heldHasShiftAndLeft(snapshot) {
+                emitStateSnapshot(extra: [
+                    "phase": "s2_hold_exit_held",
+                    "held_phase": "before_app_terminate"
+                ])
+                recordAssertion(
+                    id: "s2_hold_exit_held",
+                    pass: true,
+                    detail: "退出前观察到 hold key=shift + hold button=left"
+                )
+                controller.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+                exitReleaseDeadline = Date().addingTimeInterval(1.0)
+                stage = .s2HoldExitCheck
+                return
+            }
+            if !controller.running {
+                recordAssertion(
+                    id: "s2_hold_exit_held",
+                    pass: false,
+                    detail: "任务在退出检查前结束：status=\(controller.lastTaskStatus) final=\(controller.lastTaskFinalMessage)"
+                )
+                emitStateSnapshot(extra: ["phase": "s2_hold_exit_ended_without_held"])
+                finish(exitCode: 1)
+            }
+        case .s2HoldExitCheck:
+            let snapshot = controller.heldInputSnapshotForE2E()
+            let released = heldSnapshotIsEmpty(snapshot) && systemInputStateClean()
+            if !released, let deadline = exitReleaseDeadline, Date() < deadline { return }
+            let audit = controller.workspace.audit()
+            let quitAudit = audit.contains { $0.message.contains("appQuit") }
+            recordAssertion(
+                id: "s2_hold_exit_release",
+                pass: released,
+                detail: released
+                    ? "applicationWillTerminate 后 held 四数组与 CGEventSource 无残留"
+                    : "applicationWillTerminate 后仍有 held 或系统输入状态残留"
+            )
+            emitStateSnapshot(extra: [
+                "phase": "s2_hold_exit_released",
+                "quit_audit": quitAudit,
+                "last_task_status": controller.lastTaskStatus
+            ])
+            finish(exitCode: released ? 0 : 1)
+        case .s2PhysicalHold:
+            let audit = controller.workspace.audit()
+            let holdObserved = audit.contains { record in
+                record.kind == "action"
+                    && (record.message.contains("hold(\"shift\")") || record.message.contains("hold(shift)"))
+            }
+            let elapsed = physicalTaskStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+            if holdObserved, elapsed > 1.7 {
+                let injectedAt = Date()
+                let injected = controller.injectPhysicalInputForE2E("键盘")
+                physicalInjectedAt = injectedAt
+                recordAssertion(
+                    id: "s2_physical_injected",
+                    pass: injected,
+                    detail: injected
+                        ? String(format: "hold shift 已执行且在宽限期外（%.2fs）注入物理键盘输入", elapsed)
+                        : "injectForE2E 返回 false"
+                )
+                emitStateSnapshot(extra: [
+                    "phase": "s2_physical_injected",
+                    "hold_observed": holdObserved,
+                    "elapsed_since_start": elapsed,
+                    "injected_at": isoFormatter.string(from: injectedAt)
+                ])
+                guard injected else {
+                    finish(exitCode: 1)
+                    return
+                }
+                stage = .s2PhysicalDone
+                return
+            }
+            if !controller.running {
+                recordAssertion(
+                    id: "s2_physical_injected",
+                    pass: false,
+                    detail: "任务在观察到 hold 动作前结束：status=\(controller.lastTaskStatus) final=\(controller.lastTaskFinalMessage)"
+                )
+                emitStateSnapshot(extra: [
+                    "phase": "s2_physical_ended_before_injection",
+                    "hold_observed": holdObserved,
+                    "elapsed_since_start": elapsed
+                ])
+                finish(exitCode: 1)
+            }
+        case .s2PhysicalDone:
+            guard !controller.running else { return }
+            let audit = controller.workspace.audit()
+            let snapshot = controller.heldInputSnapshotForE2E()
+            let holdObserved = audit.contains { record in
+                record.kind == "action"
+                    && (record.message.contains("hold(\"shift\")") || record.message.contains("hold(shift)"))
+            }
+            let waitObserved = audit.contains { record in
+                record.kind == "action" && record.message.contains("wait(ms: 3000)")
+            }
+            let keyAExecuted = audit.contains { record in
+                record.kind == "action"
+                    && (record.message.contains("key(\"a\")") || record.message.contains("-> key a"))
+            }
+            let round1DoneExecuted = audit.contains { record in
+                record.kind == "action" && record.message.contains("第1轮 done(")
+            }
+            let takeoverAudit = audit.contains { record in
+                (record.kind == "input" || record.kind == "action")
+                    && (record.message.contains("物理键盘输入接管")
+                        || (record.message.contains("输入接管") && record.message.contains("已打断当前轮")))
+            }
+            let freshCapture = audit.first { record in
+                record.kind == "capture" && record.message.contains("captured_after_interrupt=true")
+            }
+            let captureAfterInterrupt = freshCapture != nil
+                && (physicalInjectedAt == nil || freshCapture!.timestamp >= physicalInjectedAt!)
+            let userInputContext = audit.contains { record in
+                record.kind == "model"
+                    && record.message.contains("逐帧上下文")
+                    && record.message.contains("user_input=")
+                    && !record.message.contains("user_input=absent")
+            }
+            let completed = controller.lastTaskStatus == TaskCheckpoint.statusCompleted
+                && controller.lastTaskFinalMessage == "s2_physical 通过"
+            let released = heldSnapshotIsEmpty(snapshot) && systemInputStateClean()
+            let paused = controller.lastTaskStatus == TaskCheckpoint.statusPaused
+                || audit.contains { $0.message.contains("物理输入暂停") || $0.message.contains("pauseTask") }
+            let remainingDiscarded = holdObserved && waitObserved && !keyAExecuted && !round1DoneExecuted
+            recordAssertion(
+                id: "s2_physical_remaining_actions_discarded",
+                pass: remainingDiscarded,
+                detail: remainingDiscarded
+                    ? "物理输入接管后剩余 key a / done 未执行，wait 被中断"
+                    : "剩余动作断言失败：hold=\(holdObserved) wait=\(waitObserved) keyA=\(keyAExecuted) round1Done=\(round1DoneExecuted)"
+            )
+            recordAssertion(
+                id: "s2_physical_takeover_and_fresh_frame",
+                pass: takeoverAudit && captureAfterInterrupt,
+                detail: takeoverAudit && captureAfterInterrupt
+                    ? "物理输入接管已打断本轮，并获取打断之后的新帧（captured_after_interrupt=true）"
+                    : "物理输入接管或新帧证据缺失：takeover=\(takeoverAudit) capture=\(captureAfterInterrupt)"
+            )
+            recordAssertion(
+                id: "s2_physical_user_input_context",
+                pass: userInputContext,
+                detail: userInputContext
+                    ? "下一轮逐帧上下文包含非 absent 的 user_input 单调时钟"
+                    : "未观察下一轮 user_input 逐帧上下文"
+            )
+            recordAssertion(
+                id: "s2_physical_held_released",
+                pass: released,
+                detail: released
+                    ? "物理输入接管后 held 四数组与 CGEventSource 无残留"
+                    : "物理输入接管后仍有 held 或系统输入状态残留"
+            )
+            recordAssertion(
+                id: "s2_physical_completed_without_pause",
+                pass: completed && !paused,
+                detail: (completed && !paused)
+                    ? "任务未整任务暂停，下一请求完成后正常结束"
+                    : "任务未按预期继续完成：status=\(controller.lastTaskStatus) final=\(controller.lastTaskFinalMessage) paused=\(paused)"
+            )
+            emitStateSnapshot(extra: [
+                "phase": "s2_physical_finished",
+                "hold_observed": holdObserved,
+                "wait_observed": waitObserved,
+                "key_a_executed": keyAExecuted,
+                "round1_done_executed": round1DoneExecuted,
+                "takeover_audit": takeoverAudit,
+                "capture_after_interrupt": captureAfterInterrupt,
+                "user_input_context": userInputContext,
+                "injected_at": physicalInjectedAt.map { isoFormatter.string(from: $0) } ?? "",
+                "last_task_status": controller.lastTaskStatus,
+                "last_task_end_reason": controller.lastTaskEndReason,
+                "last_task_final_message": controller.lastTaskFinalMessage
+            ])
+            let allPass = remainingDiscarded && takeoverAudit && captureAfterInterrupt
+                && userInputContext && released && completed && !paused
+            finish(exitCode: allPass ? 0 : 1)
         case .finished:
             break
         }
+    }
+
+    private func heldHasShiftAndLeft(
+        _ snapshot: (heldKeys: [String], heldMouseButtons: [String], transientKeys: [String], transientMouseButtons: [String])
+    ) -> Bool {
+        snapshot.heldKeys.contains("shift") && snapshot.heldMouseButtons.contains("left")
+    }
+
+    private func heldSnapshotIsEmpty(
+        _ snapshot: (heldKeys: [String], heldMouseButtons: [String], transientKeys: [String], transientMouseButtons: [String])
+    ) -> Bool {
+        snapshot.heldKeys.isEmpty
+            && snapshot.heldMouseButtons.isEmpty
+            && snapshot.transientKeys.isEmpty
+            && snapshot.transientMouseButtons.isEmpty
+    }
+
+    private func systemInputStateClean() -> Bool {
+        let session = CGEventSourceStateID.combinedSessionState
+        let flags = CGEventSource.flagsState(session)
+        return !flags.contains(.maskShift)
+            && !CGEventSource.keyState(session, key: 56)
+            && !CGEventSource.buttonState(session, button: .left)
+            && !CGEventSource.buttonState(session, button: .right)
+            && !CGEventSource.buttonState(session, button: .center)
     }
 
     private func recordAssertion(id: String, pass: Bool, detail: String) {
@@ -202,15 +761,16 @@ final class E2EScenarioDriver {
     }
 
     private func emitStateSnapshot(extra: [String: Any]) {
-        let snapshot = controller?.heldInputSnapshotForE2E() ?? (heldKeys: [String](), heldMouseButtons: [String]())
+        let snapshot = controller?.heldInputSnapshotForE2E() ?? (heldKeys: [String](), heldMouseButtons: [String](), transientKeys: [String](), transientMouseButtons: [String]())
         let session = CGEventSourceStateID.combinedSessionState
         let flags = CGEventSource.flagsState(session)
         var data: [String: Any] = [
             "heldKeys": snapshot.heldKeys,
             "heldMouseButtons": snapshot.heldMouseButtons,
-            "transientKeys": [String](),
-            "transientMouseButtons": [String](),
+            "transientKeys": snapshot.transientKeys,
+            "transientMouseButtons": snapshot.transientMouseButtons,
             "systemFlagsState": String(format: "0x%llx", flags.rawValue),
+            "systemShiftFlag": flags.contains(.maskShift),
             "leftButtonState": CGEventSource.buttonState(session, button: .left),
             "rightButtonState": CGEventSource.buttonState(session, button: .right),
             "centerButtonState": CGEventSource.buttonState(session, button: .center),

@@ -278,8 +278,8 @@ public enum PermissionGuide {
             ),
             PermissionGuideItem(
                 kind: .inputMonitoring,
-                title: "允许输入监控以使用 Ctrl + Shift 和物理输入暂停",
-                detail: "让 Skydive RE 在后台接收 Ctrl + Shift 按键事件，并在检测到物理键盘、鼠标和滚轮输入时暂停运行中的任务。",
+                title: "允许输入监控以使用 Ctrl + Shift 和物理输入接管",
+                detail: "让 Skydive RE 在后台接收 Ctrl + Shift 按键事件，并在检测到物理键盘、鼠标和滚轮输入时接管当前任务：打断本轮、释放按住的键鼠并等待新画面。",
                 statusText: inputMonitoringAuthorized ? "已允许" : "未允许",
                 granted: inputMonitoringAuthorized,
                 actionTitle: "请求输入监控",

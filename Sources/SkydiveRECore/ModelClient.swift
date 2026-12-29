@@ -106,27 +106,44 @@ public struct ModelStreamReply: Sendable {
 /// 也不算模型流超时，不丢弃已返回的完整响应。
 private final class StreamActivityClock: @unchecked Sendable {
     private let lock = NSLock()
-    private var lastActivity: TimeInterval
+    private let nowProvider: () -> Date
+    private let timeoutSuspension: StreamActivitySuspension?
+    private let attemptStarted: Date
+    private let suspensionAtStart: TimeInterval
+    private var lastActivity: Date
+    private var suspendedAtLastActivity: TimeInterval
     private var expiredReason: String?
     private var networkFinished = false
     private var responseReceived = false
     private var meaningfulOutput = false
     private var reasoningOutput = false
 
-    init(now: TimeInterval = Date().timeIntervalSinceReferenceDate) {
-        self.lastActivity = now
+    init(
+        attemptStarted: Date,
+        nowProvider: @escaping () -> Date = Date.init,
+        timeoutSuspension: StreamActivitySuspension? = nil
+    ) {
+        self.attemptStarted = attemptStarted
+        self.nowProvider = nowProvider
+        self.timeoutSuspension = timeoutSuspension
+        let baseline = timeoutSuspension?.suspendedTotal ?? 0
+        self.suspensionAtStart = baseline
+        self.lastActivity = attemptStarted
+        self.suspendedAtLastActivity = baseline
     }
 
     func touch() {
         lock.lock()
-        lastActivity = Date().timeIntervalSinceReferenceDate
+        lastActivity = nowProvider()
+        suspendedAtLastActivity = currentSuspended()
         lock.unlock()
     }
 
     /// 仅非空 reasoning/content 等有意义进展调用；空 SSE 心跳不得无限刷新空闲计时。
     func touchMeaningful() {
         lock.lock()
-        lastActivity = Date().timeIntervalSinceReferenceDate
+        lastActivity = nowProvider()
+        suspendedAtLastActivity = currentSuspended()
         lock.unlock()
     }
 
@@ -193,10 +210,23 @@ private final class StreamActivityClock: @unchecked Sendable {
         return expiredReason
     }
 
+    /// 已消耗的流活动时长：扣除确认等待等挂起区间。用于总时长与 reasoning 硬上限。
+    var activeElapsed: TimeInterval {
+        lock.lock()
+        defer { lock.unlock() }
+        let suspendedDelta = currentSuspended() - suspensionAtStart
+        return max(0, nowProvider().timeIntervalSince(attemptStarted) - suspendedDelta)
+    }
+
     var idleSeconds: TimeInterval {
         lock.lock()
         defer { lock.unlock() }
-        return Date().timeIntervalSinceReferenceDate - lastActivity
+        let suspendedDelta = currentSuspended() - suspendedAtLastActivity
+        return max(0, nowProvider().timeIntervalSince(lastActivity) - suspendedDelta)
+    }
+
+    private func currentSuspended() -> TimeInterval {
+        timeoutSuspension?.suspendedTotal ?? 0
     }
 }
 
@@ -737,7 +767,9 @@ public final class ModelClient {
         localMemoryContext: String? = nil,
         onContentDelta: ((String) -> Void)? = nil,
         shouldCancel: (() -> Bool)? = nil,
-        onEvent: ((ModelRequestEvent) -> Void)? = nil
+        onEvent: ((ModelRequestEvent) -> Void)? = nil,
+        timeoutSuspension: StreamActivitySuspension? = nil,
+        nowProvider: @escaping () -> Date = Date.init
     ) async throws -> ModelStreamReply {
         do {
             return try await streamUsing(
@@ -762,7 +794,9 @@ public final class ModelClient {
                 localMemoryContext: localMemoryContext,
                 onContentDelta: onContentDelta,
                 shouldCancel: shouldCancel,
-                onEvent: onEvent
+                onEvent: onEvent,
+                timeoutSuspension: timeoutSuspension,
+                nowProvider: nowProvider
             )
         } catch let error as ModelError {
             if shouldCancel?() == true { throw ModelError.cancelled }
@@ -792,7 +826,9 @@ public final class ModelClient {
                     localMemoryContext: localMemoryContext,
                     onContentDelta: onContentDelta,
                     shouldCancel: shouldCancel,
-                    onEvent: onEvent
+                    onEvent: onEvent,
+                    timeoutSuspension: timeoutSuspension,
+                    nowProvider: nowProvider
                 )
             }
             throw error
@@ -824,7 +860,9 @@ public final class ModelClient {
         localMemoryContext: String?,
         onContentDelta: ((String) -> Void)?,
         shouldCancel: (() -> Bool)?,
-        onEvent: ((ModelRequestEvent) -> Void)?
+        onEvent: ((ModelRequestEvent) -> Void)?,
+        timeoutSuspension: StreamActivitySuspension?,
+        nowProvider: @escaping () -> Date
     ) async throws -> ModelStreamReply {
         guard let key = activeConfig.apiKey, !key.isEmpty else {
             throw ModelError.missingAPIKey
@@ -860,7 +898,7 @@ public final class ModelClient {
                 minimalPrompt: minimalPrompt
             )
         }
-        let started = Date()
+        let started = nowProvider()
         let request = try makeRequest(includeOptionalContexts: true)
         var currentRequest = request
         var attempt = 0
@@ -886,7 +924,9 @@ public final class ModelClient {
                     maxAttempts: eventMaxAttempts,
                     onContentDelta: onContentDelta,
                     shouldCancel: shouldCancel,
-                    onEvent: onEvent
+                    onEvent: onEvent,
+                    timeoutSuspension: timeoutSuspension,
+                    nowProvider: nowProvider
                 )
                 return reply
             } catch let failure as StreamAttemptFailure {
@@ -1100,14 +1140,19 @@ public final class ModelClient {
         maxAttempts: Int,
         onContentDelta: ((String) -> Void)?,
         shouldCancel: (() -> Bool)?,
-        onEvent: ((ModelRequestEvent) -> Void)?
+        onEvent: ((ModelRequestEvent) -> Void)?,
+        timeoutSuspension: StreamActivitySuspension? = nil,
+        nowProvider: @escaping () -> Date = Date.init
     ) async throws -> ModelStreamReply {
         if shouldCancel?() == true { throw ModelError.cancelled }
-        let attemptStarted = Date()
+        let attemptStarted = nowProvider()
         let deadlines = Self.streamDeadlines(requestTimeout: request.timeoutInterval)
         let reasoningHardLimit = Self.streamReasoningHardLimit(idle: deadlines.idle, total: deadlines.total)
-        let activity = StreamActivityClock()
-        let totalDeadline = Date().addingTimeInterval(deadlines.total)
+        let activity = StreamActivityClock(
+            attemptStarted: attemptStarted,
+            nowProvider: nowProvider,
+            timeoutSuspension: timeoutSuspension
+        )
         let (signals, continuation) = AsyncStream<StreamSignal>.makeStream()
         let producer = Task {
             do {
@@ -1143,9 +1188,9 @@ public final class ModelClient {
                 if Task.isCancelled { return }
                 // 网络响应已完整读完：后续耗时属于上层同步消费/执行已收到的动作，不能按模型流超时处理。
                 if activity.isNetworkFinished { return }
-                let elapsed = Date().timeIntervalSince(attemptStarted)
+                let elapsed = activity.activeElapsed
                 // 已收到非空 reasoning：豁免普通总时长上限以支持长思考；但仍有有限硬上限以防无限续命。
-                if Date() >= totalDeadline && !activity.hasReasoningOutput {
+                if elapsed >= deadlines.total && !activity.hasReasoningOutput {
                     let seconds = String(format: "%.1f", deadlines.total)
                     let reason: String
                     if !activity.hasResponse {
@@ -1213,7 +1258,7 @@ public final class ModelClient {
         var lastReasoningReportedChars = 0
 
         func reportReasoningProgress(totalCharacters: Int) {
-            let now = Date()
+            let now = nowProvider()
             let shouldEmit = lastReasoningReportedChars == 0
                 || now.timeIntervalSince(lastReasoningReportedAt ?? .distantPast) >= 0.4
                 || totalCharacters - lastReasoningReportedChars >= 400
@@ -1232,7 +1277,7 @@ public final class ModelClient {
             // 不应延长或误触发模型流读取的空闲/总时长超时。
             if !didEmitContentStarted {
                 didEmitContentStarted = true
-                let now = Date()
+                let now = nowProvider()
                 let elapsed = now.timeIntervalSince(attemptStarted)
                 if timeToFirstContent == nil { timeToFirstContent = elapsed }
                 if timeToFirstOutput == nil { timeToFirstOutput = elapsed }
@@ -1249,7 +1294,7 @@ public final class ModelClient {
             if shouldCancel?() == true || Self.isCancellation(error) { return ModelError.cancelled }
             if let urlError = error as? URLError, urlError.code == .timedOut {
                 let message = Self.streamURLSessionTimeoutMessage(
-                    elapsed: Date().timeIntervalSince(attemptStarted),
+                    elapsed: nowProvider().timeIntervalSince(attemptStarted),
                     hasResponse: activity.hasResponse,
                     hasMeaningfulOutput: activity.hasMeaningfulOutput,
                     idle: deadlines.idle,
@@ -1276,7 +1321,7 @@ public final class ModelClient {
                         reasoningChars: &reasoningChars,
                         finishReason: &finishReason,
                         onReasoningDelta: { totalCharacters in
-                            let now = Date()
+                            let now = nowProvider()
                             if timeToFirstOutput == nil {
                                 timeToFirstOutput = now.timeIntervalSince(attemptStarted)
                             }
@@ -1320,7 +1365,7 @@ public final class ModelClient {
                 httpStatus = http.statusCode
                 responseReceived = true
                 if timeToResponse == nil {
-                    timeToResponse = Date().timeIntervalSince(attemptStarted)
+                    timeToResponse = nowProvider().timeIntervalSince(attemptStarted)
                 }
                 if (200...299).contains(http.statusCode) {
                     onEvent?(.streamConnected(attempt: attemptNumber, maxAttempts: maxAttempts))
@@ -1400,7 +1445,7 @@ public final class ModelClient {
             content: content,
             finishReason: finishReason,
             reasoningCharacters: reasoningChars,
-            elapsed: Date().timeIntervalSince(started),
+            elapsed: nowProvider().timeIntervalSince(started),
             httpStatus: httpStatus,
             timeToResponse: timeToResponse,
             timeToFirstOutput: timeToFirstOutput,

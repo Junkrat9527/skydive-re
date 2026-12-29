@@ -592,6 +592,9 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     var e2eDriver: E2EScenarioDriver?
     /// 任务级执行器强持有（修 s1 P2-3）：任务结束/释放后快照仍读真实执行器状态。
     var activeInputExecutorForE2E: InputExecutor?
+    /// s3_canvas 端到端验收钩子：本轮截图真实像素尺寸与显示器全局 bounds。
+    let e2eRoundFramePixel = LockedBox<CGSize?>(nil)
+    let e2eRoundDisplayBounds = LockedBox<CGRect?>(nil)
     /// 当前/最近任务级执行作用域（队列、确认门、打断控制、账本）。
     var activeTaskScope: TaskExecutionScope?
     var hotKey: GlobalHotKey?
@@ -3696,6 +3699,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         let taskFailureRecovery = LockedBox(StreamActionFailureRecovery())
         let taskProgressWaitRounds = LockedBox(0)
         let taskMonitor = self.physicalInputMonitor
+        let taskFrameFreshness = FrameFreshnessMonitor()
         let initialPlaceholderMapper = CoordinateMapper(
             imageWidth: 1,
             imageHeight: 1,
@@ -3765,7 +3769,9 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 },
                 externalTargetObserver: { [weak self] pid in
                     self?.externalTargetTracker.record(pid)
-                }
+                },
+                captureIdentityProvider: { taskFrameFreshness.current() },
+                requiresFreshFrameToken: true
             ),
             safetyReviewer: taskSafetyReviewer,
             notesHandler: WorkspaceNotesActionHandler(workspace: self.workspace, taskID: runRecordID),
@@ -3814,10 +3820,13 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             var lastFrameFingerprint: FrameFingerprint?
             var previousRoundActions: [Action] = []
             var minSequenceForNextFrame: UInt64?
+            var minTimestampForNextFrame: Date?
             var taskStatus = "completed"
             var streamFramesUsed = 0
             var fallbackFramesUsed = 0
-            let captureSource = ContinuousScreenCapture()
+            let captureSource = ContinuousScreenCapture(onIdentityChange: { identity in
+                taskFrameFreshness.update(identity)
+            })
             let frameSampler = TaskFrameSampler(
                 source: captureSource,
                 request: selectionRequest,
@@ -3859,7 +3868,6 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             var pendingUserInputMonotonic: Double?
             var physicalInterruptWallTime: Date?
             var physicalInterruptMinSequence: UInt64?
-            var lastAcquiredSequence: UInt64 = 0
             do {
                 if startStep <= maxSteps {
                 for step in startStep...maxSteps {
@@ -3875,7 +3883,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         if let wall = interruption.physicalInputWallTime, let monotonic = interruption.physicalInputMonotonic {
                             pendingUserInputMonotonic = monotonic
                             physicalInterruptWallTime = wall
-                            physicalInterruptMinSequence = lastAcquiredSequence
+                            physicalInterruptMinSequence = await frameSampler.currentStreamSequence()
                             self.workspace.appendAudit(
                                 kind: "input",
                                 message: "第\(step)轮开始前处理物理输入接管：等待打断之后的新帧（monotonic=\(String(format: "%.3f", monotonic))）"
@@ -3891,41 +3899,22 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     var acquired: AcquiredFrame
                     var reusedFrame = false
                     if let interruptWall = physicalInterruptWallTime {
-                        // 物理输入接管后先等打断墙钟之后的新帧；超时按既有单帧回退（s3 前不改 FrameSampler 签名）。
+                        // 物理输入接管后先等打断墙钟之后的新帧；超时按既有单帧回退。
                         physicalInterruptWallTime = nil
                         let minSequence = physicalInterruptMinSequence
                         physicalInterruptMinSequence = nil
-                        let waitDeadline = Date().addingTimeInterval(1.0)
-                        var fresh: AcquiredFrame?
-                        var fallbackAttempt: AcquiredFrame?
-                        while Date() < waitDeadline {
-                            if token != self.runToken || self.stopController.shouldStop { break }
-                            do {
-                                let candidate = try await frameSampler.acquireInitialFrame(maxAge: 0.25, timeout: 0.15, minSequence: minSequence)
-                                fallbackAttempt = candidate
-                                if candidate.image.capturedAt >= interruptWall {
-                                    fresh = candidate
-                                    break
-                                }
-                            } catch {
-                                break
-                            }
-                        }
-                        if let fresh {
-                            acquired = fresh
-                            self.workspace.appendAudit(kind: "capture", message: "物理输入接管后已获取打断之后的新帧 seq=\(fresh.sequence) source=\(fresh.source.rawValue) captured_after_interrupt=true")
-                        } else if let fallback = fallbackAttempt ?? pendingFrame {
-                            acquired = fallback
-                            pendingFrame = nil
-                            self.workspace.appendAudit(kind: "capture", message: "物理输入接管后等待新帧超时，按既有单帧回退继续 seq=\(fallback.sequence)")
+                        acquired = try await frameSampler.acquireInitialFrame(
+                            maxAge: 1.0,
+                            timeout: 1.0,
+                            minSequence: minSequence,
+                            minTimestamp: interruptWall
+                        )
+                        if acquired.source == .continuousStream, acquired.image.capturedAt >= interruptWall {
+                            self.workspace.appendAudit(kind: "capture", message: "物理输入接管后已获取打断之后的新帧 seq=\(acquired.sequence) source=\(acquired.source.rawValue) captured_after_interrupt=true")
                         } else {
-                            let acquisition = TaskLoopPolicy.frameAcquisitionPlan(for: previousRoundActions, config: captureConfig)
-                            acquired = try await frameSampler.acquireInitialFrame(
-                                maxAge: acquisition.maxAge,
-                                timeout: acquisition.timeout,
-                                minSequence: minSequence
-                            )
+                            self.workspace.appendAudit(kind: "capture", message: "物理输入接管后等待新帧超时，按既有单帧回退继续 seq=\(acquired.sequence) source=\(acquired.source.rawValue)")
                         }
+                        pendingFrame = nil
                     } else if let pending = pendingFrame {
                         acquired = pending
                         pendingFrame = nil
@@ -3935,13 +3924,22 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         acquired = try await frameSampler.acquireInitialFrame(
                             maxAge: acquisition.maxAge,
                             timeout: acquisition.timeout,
-                            minSequence: minSequenceForNextFrame
+                            minSequence: minSequenceForNextFrame,
+                            minTimestamp: minTimestampForNextFrame
                         )
                     }
                     minSequenceForNextFrame = nil
-                    lastAcquiredSequence = max(lastAcquiredSequence, acquired.sequence)
+                    minTimestampForNextFrame = nil
                     let roundFrameCaptureMs = reusedFrame ? nil : LocalTelemetrySample.ms(since: frameAcquireStart)
                     let frame = acquired.image
+                    if captureSource.currentCaptureIdentity == nil {
+                        taskFrameFreshness.update(CaptureIdentity(
+                            generation: acquired.displayGeneration,
+                            displayID: acquired.displayID
+                        ))
+                    }
+                    self.e2eRoundFramePixel.set(CGSize(width: frame.pixelWidth, height: frame.pixelHeight))
+                    self.e2eRoundDisplayBounds.set(frame.displayBounds)
                     lastFrameFingerprint = frame.fingerprint
                     switch acquired.source {
                     case .continuousStream: streamFramesUsed += 1
@@ -4019,12 +4017,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     taskScope.streamSuspension.reset()
                     taskScope.ledger.reset()
                     taskScope.actionQueue.resetRoundCounter(step)
-                    let roundFrameToken = FrameToken(
-                        sequence: acquired.sequence,
-                        capturedAt: frame.capturedAt,
-                        processedAt: Date(),
-                        source: acquired.source
-                    )
+                    let roundFrameToken = acquired.token
+                    let roundLastActionCompletedAt = LockedBox<Date?>(nil)
                     var stopRound = false
                     var roundReason: String?
                     let axBaseline = Date().timeIntervalSince1970
@@ -4165,6 +4159,17 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         let actionStart = Date()
                         let record = taskScope.executor.executeQueued(queued, index: actionIndex, total: max(actionIndex + 1, 1))
                         let finishedAt = Date()
+                        if case .failed(let reason) = record.outcome, reason.hasPrefix("截图已过期：") {
+                            let feedback = "第\(step)轮动作「\(action.name)」未执行：\(reason)（已丢弃本轮剩余动作）"
+                            roundState.recordRecoverableFeedback(
+                                feedback,
+                                safeOutcome: "截图已过期，已拒绝执行并请求重新观察"
+                            )
+                            self.workspace.appendAudit(kind: "execution", message: feedback)
+                            roundState.setAbortReasonOnly("frameStale")
+                            taskScope.actionQueue.discardPending()
+                            return
+                        }
                         let entry = RoundExecutionEntry(
                             queuedAction: queued,
                             index: actionIndex,
@@ -4178,6 +4183,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         let safeOutcome = ConversationRoundSummary.safeOutcomeSummary(for: action, outcome: record.outcome)
                         let line = "第\(step)轮 \(action.summary) -> \(outcomeText(record.outcome))"
                         roundState.recordExecuted(entry: entry, line: line, safeAction: safeAction, safeOutcome: safeOutcome)
+                        roundLastActionCompletedAt.set(finishedAt)
                         self.workspace.appendAudit(kind: "action", message: line)
                         _ = queued.rawLine
                         switch record.outcome {
@@ -4493,6 +4499,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     }
                     // 轮末 barrier：等本轮已入队动作全部执行完，再由任务循环统一合并结果（不阻塞主线程/SSE 消费线程）。
                     await taskScope.actionQueue.waitForBarrier()
+                    let roundActionCompletedAt = roundLastActionCompletedAt.get() ?? Date()
                     let snap = roundState.snapshot()
                     _ = taskScope.ledger.drain()
                     // 合并动作结果到本轮变量（后续历史/断点/conversation/遥测统一读取）。
@@ -4693,6 +4700,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     if taskScope.runControl.currentInterruption?.isPhysicalInput == true {
                         pendingFrame = nil
                         minSequenceForNextFrame = nil
+                        minTimestampForNextFrame = nil
                         self.workspace.appendAudit(kind: "input", message: "第\(step)轮因物理输入接管结束，跳过画面等待直接进入下一轮（先等打断后的新帧）")
                         self.setStatus("Execution", color: UITheme.accentBlue, spinning: true, hint: "物理输入接管，等待新帧后继续…")
                         continue
@@ -4709,7 +4717,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         self.workspace.appendAudit(kind: "capture", message: "第\(step)轮动作无需等待界面变化，跳过帧等待直接进入下一轮")
                         pendingFrame = nil
                         if TaskLoopPolicy.requiresNewerFrameAfterSkipFrameWait(for: executedActions) {
-                            minSequenceForNextFrame = acquired.sequence
+                            minSequenceForNextFrame = await frameSampler.currentStreamSequence()
+                            minTimestampForNextFrame = roundActionCompletedAt
                         }
                         self.setStatus("Execution", color: UITheme.accentBlue, spinning: true, hint: "准备下一轮…")
                         continue
@@ -4722,6 +4731,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         after: acquired,
                         timeout: waitPlan.timeout,
                         settle: waitPlan.settle,
+                        minTimestamp: roundActionCompletedAt,
                         interruptCheck: {
                             self.steeringQueue.hasPending || self.stopController.shouldStop || token != self.runToken || taskScope.runControl.isInterrupted
                         }

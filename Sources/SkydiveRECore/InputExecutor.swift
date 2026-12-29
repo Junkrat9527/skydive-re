@@ -1839,11 +1839,33 @@ public final class InputExecutor {
     }
 
     public func execute(_ action: Action, index: Int, total: Int, context executionContext: ActionExecutionContext?) -> ExecutionRecord {
-        if environment.requiresFreshFrameToken, executionContext?.frameToken == nil {
-            return ExecutionRecord(action: action, outcome: .failed("截图已过期：缺少帧令牌，请重新观察"))
+        if environment.requiresFreshFrameToken {
+            guard let token = executionContext?.frameToken else {
+                return ExecutionRecord(action: action, outcome: .failed("截图已过期：缺少帧令牌，请重新观察"))
+            }
+            let currentIdentity = environment.captureIdentityProvider?()
+            let now = Date(timeIntervalSince1970: environment.nowProvider())
+            let decision = FrameFreshnessPolicy(maxAgeSeconds: FrameFreshnessPolicy.defaultMaxAgeSeconds).evaluate(
+                token: token,
+                current: currentIdentity,
+                now: now
+            )
+            if case .stale(let reason) = decision {
+                let message = "截图已过期：\(reason)，请重新观察"
+                environment.auditLog("[frame] 截图已过期，拒绝执行 \(action.summary)：\(reason)")
+                return ExecutionRecord(action: action, outcome: .failed(message))
+            }
         }
         let context = environment.safetyContextProvider()
-        let mapped = mapper.mapAction(action)
+        let mapped: Action
+        switch mapper.mapActionChecked(action) {
+        case .success(let value):
+            mapped = value
+        case .failure(let error):
+            let message = "canvas 坐标映射失败：\(error.localizedDescription)"
+            environment.auditLog("[canvas] \(message)")
+            return ExecutionRecord(action: action, outcome: .failed(message))
+        }
         let pointer = environment.pointerLocationProvider()
         let gateCheckID = "gate-\(index)"
         emitSafetyLifecycle(.started, kind: .safetyGate, checkID: gateCheckID, action: action)
@@ -2509,8 +2531,20 @@ public final class InputExecutor {
              .undoAnnotation, .redoAnnotation, .removeAnnotation,
              .clearAnnotations, .clearAnnotationsOn, .invertScreen:
             return executeAnnotationAction(mapped, original: action)
-        case .canvasOperation(let op, let canvasID, let title, let originX, let originY, let width, let height):
-            return executeCanvasOperation(op: op, canvasID: canvasID, title: title, originX: originX, originY: originY, width: width, height: height, original: action)
+        case .canvasOperation:
+            if case .canvasOperation(let op, let canvasID, let title, let originX, let originY, let width, let height) = mapped {
+                return executeCanvasOperation(
+                    op: op,
+                    canvasID: canvasID,
+                    title: title,
+                    originX: originX,
+                    originY: originY,
+                    width: width,
+                    height: height,
+                    original: action
+                )
+            }
+            return ExecutionRecord(action: action, outcome: .failed("canvas 坐标映射失败：映射结果不是 canvas 操作"))
         case .taskActivate(let taskID):
             guard let handler = taskQueueHandler else {
                 return ExecutionRecord(action: action, outcome: .failed("本地任务队列未接入，无法 activate \(taskID)"))

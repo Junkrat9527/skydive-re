@@ -3284,7 +3284,7 @@ public enum OfficialPrompt {
     - polyline [points=[[x,y],[x,y],...]] 或直接列出坐标点
     - label at=x,y text="..." [color=...] [background=...] [size=N] [alignment=left|center|right]（回答/屏幕标签的首选方式；本地渲染支持多行、按框宽换行、行距、粗细/阴影/描边与圆角材质背景，clean-room 本地近似）
     - ink [points=[[x,y],...]] [tool=pen|highlighter|eraser] [color=...] [size=N] [gesture=stroke|hold|lift|move|down|on|off|copy|cut|paste|clear|undo|redo|erase|select] [canvas_id=...]（本地墨迹文档：平滑二次贝塞尔笔触、按采样间距推导速度/压力粗细、荧光笔低透明度加宽、钢笔轻量笔锋、橡皮擦除、选择/剪切/复制/粘贴/移动/清空/撤销重做；公开 pen2..pen7/bg 等工具名映射到本地三类，官方笔迹材质未实现）
-    - canvas action=create|switch|list|clear|delete|current|update|show|hide [canvas_id=...] [title=...] [origin=x,y] [size=w,h]（本地多画布：最多 32 个独立画布，各自维护批注/墨迹/撤销栈与独立可见开关；未给 origin/size 的画布按全屏覆盖层显示；给出 origin/size 的画布创建独立透明/无边框画布窗口（顶部 HUD 可拖拽/缩放/关闭，正文区域鼠标穿透），窗口移动/缩放回写几何；canvasList 返回各画布序号/标题/id/批注数/墨迹数/几何/可见状态；action=update 用 origin/size 更新独立窗口几何，show/hide 切换可见性）
+    - canvas action=create|switch|list|clear|delete|current|update|show|hide [canvas_id=...] [title=...] [origin=x,y] [size=w,h]（本地多画布：最多 32 个独立画布，各自维护批注/墨迹/撤销栈与独立可见开关；origin/size 是当前截图的真实像素坐标（左上原点），程序按截图宽高与显示器 bounds 换算为全局屏幕点，含 Retina 缩放与多屏负原点；origin 与 size 可分别给出，create 未给几何保持全屏，update/move/resize 至少给一组，给出时 x/y 或 width/height 必须成对；越界、非有限、单轴缺对、带几何的非几何操作或未知 action 会明确报错且不执行；给出 origin/size 的画布创建独立透明/无边框画布窗口（顶部 HUD 可拖拽/缩放/关闭，正文区域鼠标穿透），窗口移动/缩放回写几何；canvasList 返回各画布序号/标题/id/批注数/墨迹数/几何/可见状态；action=update 用 origin/size 更新独立窗口几何，show/hide 切换可见性）
     - canvasList（列出本地画布序号/标题/id/批注与墨迹数量/几何/可见状态）
     - activate task_id=...（本地任务队列：激活/切换到指定任务，先保存当前任务断点并暂停，避免两个任务同时抢键鼠） | dismiss task_id=...（关闭/取消指定任务，运行中的先安全停止并记录）
     - confirm at=x,y [ms=N]（交互确认门，at 必填：必须等用户明确确认后才点击；取消、超时或没有确认通道时不会点击）

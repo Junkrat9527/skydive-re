@@ -85,6 +85,8 @@ def make_handler(state, recorder):
                 self._serve_s2_hold(seq)
             elif state.scenario == "s2_physical":
                 self._serve_s2_physical(seq)
+            elif state.scenario == "s3_canvas":
+                self._serve_s3_canvas(seq)
             elif state.scenario in SCENARIOS:
                 self._send_json(
                     501,
@@ -238,6 +240,15 @@ def make_handler(state, recorder):
                 self._serve_scenario_content("done s2_physical 通过\n")
                 return
             self._serve_unexpected("s2_physical", seq)
+
+        def _serve_s3_canvas(self, seq):
+            if seq == 1:
+                self._serve_scenario_content(
+                    "canvas action=create title=E2E origin=100,80 size=320,180\n"
+                    "done s3_canvas 通过\n",
+                )
+                return
+            self._serve_unexpected("s3_canvas", seq)
 
     return Handler
 

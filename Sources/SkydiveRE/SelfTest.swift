@@ -92,6 +92,7 @@ enum SelfTest {
         testAuditFixRegressions()
         await testV051Slice1ParseAndStreamBoundaries()
         await testV051Slice2ExecutionAndTakeover()
+        await testV051Slice3FramesAndCanvas()
         testSettingsLayoutAndModelEntry()
         testClientParityCommandsCanvasesRendering()
         testOfficialParityCanvasWindowsAndRendering()
@@ -7329,7 +7330,10 @@ enum SelfTest {
         sequence: UInt64,
         value: UInt8,
         capturedAt: Date,
-        displayID: CGDirectDisplayID = 1
+        displayID: CGDirectDisplayID = 1,
+        displayGeneration: UInt64 = 0,
+        processedAt: Date? = nil,
+        presentationTimeSeconds: Double? = nil
     ) -> StreamFrame {
         let bounds = displayID == 2 ? CGRect(x: 1920, y: 0, width: 1440, height: 900) : CGRect(x: 0, y: 0, width: 1280, height: 720)
         let display = DisplayInfo(
@@ -7342,7 +7346,18 @@ enum SelfTest {
             isMain: displayID == 1
         )
         let image = makeCapturedImage(value: value, capturedAt: capturedAt, displayID: displayID, bounds: bounds)
-        return StreamFrame(sequence: sequence, image: image, display: display, capturedAt: capturedAt, changed: true, changeDifference: 0)
+        return StreamFrame(
+            sequence: sequence,
+            image: image,
+            display: display,
+            capturedAt: capturedAt,
+            changed: true,
+            changeDifference: 0,
+            displayGeneration: displayGeneration,
+            displayID: displayID,
+            processedAt: processedAt,
+            presentationTimeSeconds: presentationTimeSeconds
+        )
     }
 
     private static func testContinuousCapture() async {
@@ -7398,7 +7413,7 @@ enum SelfTest {
         checkEqual(minMatch?.sequence, 3, "nextFrame 按 minTimestamp 过滤旧帧")
         let timeoutClock = SelfTestFakeClock(t0)
         let timeoutResult = await buffer.nextFrame(after: 3, minTimestamp: t0.addingTimeInterval(10), timeout: 0.5, clock: timeoutClock)
-        checkEqual(timeoutResult?.sequence, 3, "nextFrame 超时回退最新帧")
+        check(timeoutResult == nil, "nextFrame 超时不满足时间条件返回 nil（不回退旧帧）")
         check(timeoutClock.now().timeIntervalSince(t0) >= 0.49, "nextFrame 超时按 timeout 等待")
 
         let waitBuffer = StreamFrameBuffer(capacity: 2)
@@ -7414,7 +7429,7 @@ enum SelfTest {
         check(Date().timeIntervalSince(waitStart) >= 0.01, "nextFrame 确实等待了新帧到达")
         let staticStart = Date()
         let staticTimeout = await waitBuffer.nextFrame(after: 2, timeout: 0.05)
-        checkEqual(staticTimeout?.sequence, 2, "静态画面 nextFrame 超时回退最新帧")
+        check(staticTimeout == nil, "静态画面 nextFrame 超时不满足序号条件返回 nil")
         check(Date().timeIntervalSince(staticStart) >= 0.03, "静态画面 nextFrame 不会立即放弃")
         await waitBuffer.removeAll()
         let cleared = await waitBuffer.latest(maxAge: nil)
@@ -14583,8 +14598,8 @@ enum SelfTest {
         check(eraserCanvas.count { _, _, _, a in a > 15 } > 100, "橡皮轨迹半透明白色渲染出像素")
 
         // 8) 执行器 canvas 命令 origin/size 真正接线 + canvasList 几何/可见状态。
-        let normal = SafetyContext(frontmostBundleID: "com.example.target", frontmostName: "Target", secureInput: false, focusedIsSecureTextField: false, screenBounds: CGRect(x: 0, y: 0, width: 1000, height: 1000))
-        let mapper = CoordinateMapper(imageWidth: 1000, imageHeight: 1000, screenBounds: CGRect(x: 0, y: 0, width: 1000, height: 1000))
+        let normal = SafetyContext(frontmostBundleID: "com.example.target", frontmostName: "Target", secureInput: false, focusedIsSecureTextField: false, screenBounds: CGRect(x: 0, y: 0, width: 2560, height: 1600))
+        let mapper = CoordinateMapper(imageWidth: 1280, imageHeight: 800, screenBounds: CGRect(x: 0, y: 0, width: 2560, height: 1600))
         let config = InputExecutionConfig(clickQuietPeriodMs: 0, pointerQuietPeriodMs: 0, keyboardQuietPeriodMs: 0, autoSafetyReviewEnabled: false)
         let geoHandler = SelfTestParityAnnotationHandler()
         var geoAudits: [String] = []
@@ -14604,7 +14619,7 @@ enum SelfTest {
             environment: geoEnv,
             annotationHandler: geoHandler
         )
-        let createWindowResult = geoExecutor.execute(.canvasOperation(op: "create", canvasID: nil, title: "独立窗口", originX: 120, originY: 80, width: 640, height: 480), index: 0, total: 1)
+        let createWindowResult = geoExecutor.execute(.canvasOperation(op: "create", canvasID: nil, title: "独立窗口", originX: 60, originY: 40, width: 320, height: 240), index: 0, total: 1)
         let windowID = geoHandler.collection.list().last?.id.uuidString ?? ""
         if case .executed(let msg) = createWindowResult.outcome {
             check(msg.contains("mode=independent-window"), "执行器 canvas create 几何模式消息")
@@ -14622,16 +14637,16 @@ enum SelfTest {
             check(msg.contains("visible=true"), "执行器 canvas switch 输出可见状态")
             check(msg.contains("geometry=origin=(120,80) size=640x480"), "执行器 canvas switch 输出几何")
         } else { check(false, "执行器 canvas switch 到窗口画布应成功") }
-        let updateResult = geoExecutor.execute(.canvasOperation(op: "update", canvasID: windowID, title: nil, originX: -100, originY: -50, width: 800, height: 500), index: 0, total: 1)
+        let updateResult = geoExecutor.execute(.canvasOperation(op: "update", canvasID: windowID, title: nil, originX: 100, originY: 50, width: 400, height: 250), index: 0, total: 1)
         if case .executed(let msg) = updateResult.outcome {
-            check(msg.contains("geometry=origin=(-100,-50) size=800x500"), "执行器 canvas update 更新几何")
+            check(msg.contains("geometry=origin=(200,100) size=800x500"), "执行器 canvas update 更新几何")
         } else { check(false, "执行器 canvas update 应成功") }
-        checkEqual(geoHandler.collection.descriptor(for: UUID(uuidString: windowID)!)?.geometry, CanvasGeometry(originX: -100, originY: -50, width: 800, height: 500), "执行器 canvas update 真正写入几何")
-        if case .executed(let msg) = geoExecutor.execute(.canvasOperation(op: "move", canvasID: windowID, title: nil, originX: -10, originY: -20, width: nil, height: nil), index: 0, total: 1).outcome {
-            check(msg.contains("origin=(-10,-20) size=800x500"), "执行器 canvas move 只改位置保留尺寸")
+        checkEqual(geoHandler.collection.descriptor(for: UUID(uuidString: windowID)!)?.geometry, CanvasGeometry(originX: 200, originY: 100, width: 800, height: 500), "执行器 canvas update 真正写入几何")
+        if case .executed(let msg) = geoExecutor.execute(.canvasOperation(op: "move", canvasID: windowID, title: nil, originX: 25, originY: 30, width: nil, height: nil), index: 0, total: 1).outcome {
+            check(msg.contains("origin=(50,60) size=800x500"), "执行器 canvas move 只改位置保留尺寸")
         } else { check(false, "执行器 canvas move 应成功") }
-        if case .executed(let msg) = geoExecutor.execute(.canvasOperation(op: "resize", canvasID: windowID, title: nil, originX: nil, originY: nil, width: 300, height: 200), index: 0, total: 1).outcome {
-            check(msg.contains("origin=(-10,-20) size=300x200"), "执行器 canvas resize 只改尺寸保留位置")
+        if case .executed(let msg) = geoExecutor.execute(.canvasOperation(op: "resize", canvasID: windowID, title: nil, originX: nil, originY: nil, width: 150, height: 100), index: 0, total: 1).outcome {
+            check(msg.contains("origin=(50,60) size=300x200"), "执行器 canvas resize 只改尺寸保留位置")
         } else { check(false, "执行器 canvas resize 应成功") }
         if case .executed(let msg) = geoExecutor.execute(.canvasOperation(op: "hide", canvasID: windowID, title: nil, originX: nil, originY: nil, width: nil, height: nil), index: 0, total: 1).outcome {
             check(msg.contains("visible=false"), "执行器 canvas hide 输出 visible=false")
@@ -14640,7 +14655,7 @@ enum SelfTest {
         if case .executed(let msg) = geoExecutor.execute(.canvasOperation(op: "list", canvasID: nil, title: nil, originX: nil, originY: nil, width: nil, height: nil), index: 0, total: 1).outcome {
             check(msg.contains("canvasList count=3"), "执行器 canvasList 列出三块画布")
             check(msg.contains("id=\(windowID)"), "执行器 canvasList 输出画布 id")
-            check(msg.contains("visible=false geometry=origin=(-10,-20) size=300x200"), "执行器 canvasList 输出隐藏状态与更新后几何")
+            check(msg.contains("visible=false geometry=origin=(50,60) size=300x200"), "执行器 canvasList 输出隐藏状态与更新后几何")
             check(msg.contains("geometry=fullscreen"), "执行器 canvasList 输出全屏画布几何语义")
             check(msg.contains("title") || msg.contains("全屏画布"), "执行器 canvasList 输出标题")
             check(msg.contains("32 max"), "执行器 canvasList 输出 32 上限")
@@ -15915,6 +15930,7 @@ enum SelfTest {
             ownPID: 4242,
             cancelProvider: { false },
             pointerLocationProvider: { CGPoint(x: 100, y: 100) },
+            captureIdentityProvider: { CaptureIdentity(generation: 0, displayID: 0) },
             requiresFreshFrameToken: true
         )
         let tokenExecutor = InputExecutor(
@@ -16127,6 +16143,879 @@ enum SelfTest {
         checkEqual(retained.modelName, "retained-in-memory", "设置回写失败仍保留内存更新结果")
         checkEqual(failingStore.settings.modelName, "retained-in-memory", "设置回写失败不丢内存值")
         check(failingStore.lastAuditMessage?.contains("settings persist failed") == true, "设置回写失败写审计")
+    }
+
+    // MARK: - v0.5.1 s3 帧新鲜度与 canvas 坐标统一回归
+
+    private static func testV051Slice3FramesAndCanvas() async {
+        // 1) StreamFrame / AcquiredFrame 扩字段与旧构造器兼容、FrameToken 字段齐全。
+        let t0 = Date(timeIntervalSince1970: 5_000)
+        let legacyImage = makeCapturedImage(value: 12, capturedAt: t0, displayID: 4)
+        let legacyDisplay = makeStreamFrame(sequence: 99, value: 1, capturedAt: t0, displayID: 2).display
+        let legacyStreamFrame = StreamFrame(
+            sequence: 2,
+            image: legacyImage,
+            display: legacyDisplay,
+            capturedAt: t0,
+            changed: false,
+            changeDifference: 1.5
+        )
+        checkEqual(legacyStreamFrame.displayGeneration, 0, "旧 StreamFrame 构造器 displayGeneration 默认 0")
+        checkEqual(legacyStreamFrame.displayID, 4, "旧 StreamFrame 构造器 displayID 回退 image.displayID")
+        checkEqual(legacyStreamFrame.processedAt, t0, "旧 StreamFrame 构造器 processedAt 默认 capturedAt")
+        check(legacyStreamFrame.presentationTimeSeconds == nil, "旧 StreamFrame 构造器 PTS 默认 nil")
+
+        let richProcessed = t0.addingTimeInterval(0.1)
+        let richStreamFrame = makeStreamFrame(
+            sequence: 9,
+            value: 60,
+            capturedAt: t0,
+            displayID: 2,
+            displayGeneration: 4,
+            processedAt: richProcessed,
+            presentationTimeSeconds: 123.25
+        )
+        checkEqual(richStreamFrame.displayGeneration, 4, "StreamFrame 保留 displayGeneration")
+        checkEqual(richStreamFrame.displayID, 2, "StreamFrame 保留 displayID")
+        checkEqual(richStreamFrame.processedAt, richProcessed, "StreamFrame processedAt 与 capturedAt 分离")
+        checkEqual(richStreamFrame.presentationTimeSeconds, 123.25, "StreamFrame 保留 presentationTimeSeconds")
+        check(richStreamFrame.capturedAt != richStreamFrame.processedAt, "StreamFrame 采集时刻不等于处理时刻")
+
+        let legacyAcquired = AcquiredFrame(
+            image: legacyImage,
+            source: .screenshotFallback,
+            sequence: 3,
+            changed: false,
+            changeDifference: 0
+        )
+        checkEqual(legacyAcquired.displayGeneration, 0, "旧 AcquiredFrame 构造器 displayGeneration 默认 0")
+        checkEqual(legacyAcquired.displayID, 4, "旧 AcquiredFrame 构造器 displayID 回退 image.displayID")
+        checkEqual(legacyAcquired.processedAt, t0, "旧 AcquiredFrame 构造器 processedAt 默认 capturedAt")
+        check(legacyAcquired.presentationTimeSeconds == nil, "旧 AcquiredFrame 构造器 PTS 默认 nil")
+        checkEqual(legacyAcquired.token.sequence, 3, "AcquiredFrame.token 携带 sequence")
+        checkEqual(legacyAcquired.token.displayGeneration, 0, "AcquiredFrame.token 携带 generation")
+        checkEqual(legacyAcquired.token.displayID, 4, "AcquiredFrame.token 携带 displayID")
+        checkEqual(legacyAcquired.token.capturedAt, t0, "AcquiredFrame.token 携带 capturedAt")
+        checkEqual(legacyAcquired.token.processedAt, t0, "AcquiredFrame.token 携带 processedAt")
+        checkEqual(legacyAcquired.token.source, .screenshotFallback, "AcquiredFrame.token 携带 source")
+
+        let richAcquired = AcquiredFrame(
+            image: legacyImage,
+            source: .continuousStream,
+            sequence: 9,
+            changed: true,
+            changeDifference: 2.0,
+            displayGeneration: 7,
+            displayID: 2,
+            processedAt: richProcessed,
+            presentationTimeSeconds: 123.25
+        )
+        checkEqual(
+            richAcquired.token,
+            FrameToken(
+                sequence: 9,
+                displayGeneration: 7,
+                displayID: 2,
+                capturedAt: t0,
+                processedAt: richProcessed,
+                source: .continuousStream
+            ),
+            "AcquiredFrame.token 字段齐全且与 FrameToken 等值"
+        )
+
+        // 2) PTS 换算：有效 PTS 与处理时刻分离；无效/非有限 PTS 回退 wallNow 并标记 nil。
+        let hostNow = CMTime(seconds: 500.0, preferredTimescale: 1_000_000_000)
+        let wallNow = Date(timeIntervalSince1970: 10_000)
+        let validPTS = CMTime(seconds: 499.75, preferredTimescale: 1_000_000_000)
+        let resolvedPTS = StreamFrameTimestamps.resolve(presentationTime: validPTS, hostNow: hostNow, wallNow: wallNow)
+        check(
+            abs(resolvedPTS.capturedAt.timeIntervalSince(wallNow.addingTimeInterval(-0.25))) < 0.0001,
+            "有效 PTS 按 host 时钟延迟换算为 wall-clock 采集时刻"
+        )
+        checkEqual(resolvedPTS.presentationTimeSeconds, 499.75, "有效 PTS 保留 presentationTimeSeconds")
+        check(resolvedPTS.capturedAt != wallNow, "PTS 采集时刻早于处理时刻而非直接等同")
+
+        let invalidPTS = StreamFrameTimestamps.resolve(presentationTime: .invalid, hostNow: hostNow, wallNow: wallNow)
+        checkEqual(invalidPTS.capturedAt, wallNow, "无效 PTS 回退 wallNow")
+        check(invalidPTS.presentationTimeSeconds == nil, "无效 PTS 标记 presentationTimeSeconds=nil")
+        let indefinitePTS = StreamFrameTimestamps.resolve(presentationTime: .indefinite, hostNow: hostNow, wallNow: wallNow)
+        checkEqual(indefinitePTS.capturedAt, wallNow, "无限 PTS 回退 wallNow")
+        check(indefinitePTS.presentationTimeSeconds == nil, "无限 PTS 标记 nil")
+        let negativePTS = StreamFrameTimestamps.resolve(
+            presentationTime: CMTime(seconds: -0.5, preferredTimescale: 600),
+            hostNow: hostNow,
+            wallNow: wallNow
+        )
+        checkEqual(negativePTS.capturedAt, wallNow, "负 PTS 回退 wallNow")
+        check(negativePTS.presentationTimeSeconds == nil, "负 PTS 标记 nil")
+        let nonFinitePTS = StreamFrameTimestamps.resolve(
+            presentationTime: CMTime(seconds: .infinity, preferredTimescale: 600),
+            hostNow: hostNow,
+            wallNow: wallNow
+        )
+        checkEqual(nonFinitePTS.capturedAt, wallNow, "非有限 PTS 回退 wallNow")
+        check(nonFinitePTS.presentationTimeSeconds == nil, "非有限 PTS 标记 nil")
+        let invalidHost = StreamFrameTimestamps.resolve(presentationTime: validPTS, hostNow: .invalid, wallNow: wallNow)
+        checkEqual(invalidHost.capturedAt, wallNow, "无效 host 时钟回退 wallNow")
+        check(invalidHost.presentationTimeSeconds == nil, "无效 host 时钟标记 nil")
+
+        // 3) StreamFrameBuffer：世代切换清缓冲、只接受当前世代/显示器、容量 2、nextFrame 严格校验。
+        let identityA = CaptureIdentity(generation: 1, displayID: 1)
+        let identityB = CaptureIdentity(generation: 2, displayID: 1)
+        let buffer = StreamFrameBuffer(capacity: 2)
+        await buffer.setIdentity(identityA)
+        await buffer.insert(makeStreamFrame(sequence: 1, value: 10, capturedAt: t0, displayID: 1, displayGeneration: 1))
+        await buffer.insert(makeStreamFrame(sequence: 2, value: 20, capturedAt: t0.addingTimeInterval(0.1), displayID: 1, displayGeneration: 2))
+        await buffer.insert(makeStreamFrame(sequence: 3, value: 30, capturedAt: t0.addingTimeInterval(0.2), displayID: 2, displayGeneration: 1))
+        let onlyCurrentIdentity = await buffer.snapshot()
+        checkEqual(onlyCurrentIdentity.map { $0.sequence }, [1], "StreamFrameBuffer 拒绝旧世代/错误显示器帧")
+        await buffer.insert(makeStreamFrame(sequence: 4, value: 40, capturedAt: t0.addingTimeInterval(0.3), displayID: 1, displayGeneration: 1))
+        await buffer.insert(makeStreamFrame(sequence: 5, value: 50, capturedAt: t0.addingTimeInterval(0.4), displayID: 1, displayGeneration: 1))
+        let capacitySnapshot = await buffer.snapshot()
+        checkEqual(capacitySnapshot.map { $0.sequence }, [4, 5], "StreamFrameBuffer 容量保持 2")
+
+        await buffer.setIdentity(identityB)
+        let afterIdentitySwitch = await buffer.snapshot()
+        check(afterIdentitySwitch.isEmpty, "StreamFrameBuffer 世代切换清空旧缓冲")
+        await buffer.insert(makeStreamFrame(sequence: 6, value: 60, capturedAt: t0.addingTimeInterval(0.5), displayID: 1, displayGeneration: 1))
+        let rejectedAfterSwitch = await buffer.snapshot()
+        check(rejectedAfterSwitch.isEmpty, "StreamFrameBuffer 切换后拒绝旧世代帧重新进入")
+        await buffer.insert(makeStreamFrame(sequence: 7, value: 70, capturedAt: t0.addingTimeInterval(0.6), displayID: 1, displayGeneration: 2))
+        let latestB = await buffer.latest(maxAge: nil, now: t0, identity: identityB)
+        checkEqual(latestB?.sequence, 7, "StreamFrameBuffer latest 只返回当前 identity 的帧")
+        let latestWrongIdentity = await buffer.latest(maxAge: nil, now: t0, identity: identityA)
+        check(latestWrongIdentity == nil, "StreamFrameBuffer latest 传入错误 identity 返回 nil")
+
+        let intermediateBuffer = StreamFrameBuffer(capacity: 2)
+        await intermediateBuffer.setIdentity(identityA)
+        await intermediateBuffer.insert(makeStreamFrame(sequence: 10, value: 10, capturedAt: t0, displayID: 1, displayGeneration: 1))
+        await intermediateBuffer.insert(makeStreamFrame(sequence: 11, value: 20, capturedAt: t0.addingTimeInterval(0.5), displayID: 1, displayGeneration: 1))
+        let strictClock = SelfTestFakeClock(t0)
+        let strictTimeout = await intermediateBuffer.nextFrame(
+            after: 10,
+            minTimestamp: t0.addingTimeInterval(1.0),
+            timeout: 0.3,
+            clock: strictClock,
+            identity: identityA
+        )
+        check(strictTimeout == nil, "nextFrame 超时不返回 capturedAt 早于 minTimestamp 的中间旧帧")
+        check(strictClock.now().timeIntervalSince(t0) >= 0.29, "nextFrame 严格校验超时等待到 deadline")
+        let wrongGenerationTimeout = await intermediateBuffer.nextFrame(
+            after: 10,
+            minTimestamp: t0.addingTimeInterval(0.4),
+            timeout: 0.05,
+            clock: SelfTestFakeClock(t0.addingTimeInterval(2)),
+            identity: identityB
+        )
+        check(wrongGenerationTimeout == nil, "nextFrame 拒绝不匹配当前世代/显示器的缓存帧")
+        await intermediateBuffer.insert(makeStreamFrame(sequence: 12, value: 30, capturedAt: t0.addingTimeInterval(1.1), displayID: 1, displayGeneration: 1))
+        let strictMatch = await intermediateBuffer.nextFrame(
+            after: 10,
+            minTimestamp: t0.addingTimeInterval(1.0),
+            timeout: 0.05,
+            clock: SelfTestFakeClock(t0.addingTimeInterval(2)),
+            identity: identityA
+        )
+        checkEqual(strictMatch?.sequence, 12, "nextFrame 只返回序号、时间、世代均满足的新帧")
+
+        // 4) 单串行邮箱：1 编码中 + 1 pending（新覆盖旧）。
+        let mailbox = LatestPendingMailbox<Int>()
+        check(mailbox.offer(1), "邮箱首次 offer 启动消费循环")
+        check(!mailbox.offer(2), "邮箱消费中 offer 不启动第二循环")
+        check(!mailbox.offer(3), "邮箱消费中后续样本覆盖 pending 不启动循环")
+        checkEqual(mailbox.next(), 3, "邮箱只保留最新 pending 样本")
+        check(mailbox.next() == nil, "邮箱 drain 结束后无 pending")
+        check(mailbox.offer(4), "邮箱 drain 结束后可重新启动消费循环")
+        checkEqual(mailbox.next(), 4, "邮箱重启后消费新样本")
+        _ = mailbox.next()
+        check(mailbox.offer(5), "邮箱 drain 结束后再次 offer 启动消费循环")
+        check(!mailbox.offer(6), "邮箱同一时刻至多保留一个 pending（新样本覆盖旧 pending）")
+        checkEqual(mailbox.next(), 6, "邮箱 pending 永远保留最新覆盖样本")
+
+        // 5) FrameFreshnessPolicy：10s 边界、世代、显示器、无 current。
+        let policy = FrameFreshnessPolicy(maxAgeSeconds: 10.0)
+        checkEqual(FrameFreshnessPolicy.defaultMaxAgeSeconds, 10.0, "帧新鲜度默认上限 10.0s")
+        let freshnessNow = Date(timeIntervalSince1970: 20_000)
+        let currentIdentity = CaptureIdentity(generation: 3, displayID: 7)
+        let freshToken = FrameToken(
+            sequence: 1,
+            displayGeneration: 3,
+            displayID: 7,
+            capturedAt: freshnessNow,
+            processedAt: freshnessNow,
+            source: .continuousStream
+        )
+        checkEqual(
+            policy.evaluate(token: freshToken, current: currentIdentity, now: freshnessNow.addingTimeInterval(9.9)),
+            .fresh,
+            "FrameFreshnessPolicy 9.9s 为 fresh"
+        )
+        checkEqual(
+            policy.evaluate(token: freshToken, current: currentIdentity, now: freshnessNow.addingTimeInterval(10.0)),
+            .fresh,
+            "FrameFreshnessPolicy 恰好 10.0s 仍为 fresh（严格大于才过期）"
+        )
+        if case .stale(let reason) = policy.evaluate(
+            token: freshToken,
+            current: currentIdentity,
+            now: freshnessNow.addingTimeInterval(10.1)
+        ) {
+            check(reason.contains("截图已过期（"), "FrameFreshnessPolicy 10.1s 返回截图已过期原因")
+            check(reason.contains("10.1"), "FrameFreshnessPolicy 过期原因包含年龄")
+        } else {
+            check(false, "FrameFreshnessPolicy 10.1s 应为 stale")
+        }
+        let generationToken = FrameToken(
+            sequence: 2,
+            displayGeneration: 2,
+            displayID: 7,
+            capturedAt: freshnessNow,
+            processedAt: freshnessNow,
+            source: .continuousStream
+        )
+        checkEqual(
+            policy.evaluate(token: generationToken, current: currentIdentity, now: freshnessNow),
+            .stale(reason: "显示器世代已变化"),
+            "FrameFreshnessPolicy 世代不一致返回指定原因"
+        )
+        let displayToken = FrameToken(
+            sequence: 3,
+            displayGeneration: 3,
+            displayID: 8,
+            capturedAt: freshnessNow,
+            processedAt: freshnessNow,
+            source: .continuousStream
+        )
+        checkEqual(
+            policy.evaluate(token: displayToken, current: currentIdentity, now: freshnessNow),
+            .stale(reason: "截图显示器与当前流不一致"),
+            "FrameFreshnessPolicy 显示器不一致返回指定原因"
+        )
+        if case .stale(let reason) = policy.evaluate(token: freshToken, current: nil, now: freshnessNow) {
+            check(reason.contains("无法确认当前显示器世代"), "FrameFreshnessPolicy 无 current identity 返回 stale")
+        } else {
+            check(false, "FrameFreshnessPolicy 无 current identity 应为 stale")
+        }
+        let shortPolicy = FrameFreshnessPolicy(maxAgeSeconds: 1.0)
+        checkEqual(
+            shortPolicy.evaluate(token: freshToken, current: currentIdentity, now: freshnessNow.addingTimeInterval(0.9)),
+            .fresh,
+            "FrameFreshnessPolicy 自定义上限内 fresh"
+        )
+        if case .stale = shortPolicy.evaluate(token: freshToken, current: currentIdentity, now: freshnessNow.addingTimeInterval(1.01)) {
+            check(true, "FrameFreshnessPolicy 自定义上限外 stale")
+        } else {
+            check(false, "FrameFreshnessPolicy 自定义上限外应为 stale")
+        }
+
+        // 6) InputExecutor 生产模式：强制帧新鲜度、只走 checked 映射、失败不调用 handler/不注入。
+        let mapper = CoordinateMapper(
+            imageWidth: 2560,
+            imageHeight: 1600,
+            screenBounds: CGRect(x: 0, y: 0, width: 1280, height: 800)
+        )
+        let safety = SafetyContext(
+            frontmostBundleID: "com.example.target",
+            frontmostName: "Target",
+            secureInput: false,
+            focusedIsSecureTextField: false,
+            screenBounds: CGRect(x: 0, y: 0, width: 1280, height: 800)
+        )
+        let handler = SelfTestParityAnnotationHandler()
+        let identityBox = LockedBox<CaptureIdentity?>(CaptureIdentity(generation: 2, displayID: 5))
+        let execAudits = LockedBox<[String]>([])
+        let eventDeliverer = FakeEventDeliverer()
+        let execEnv = InputExecutorEnvironment(
+            safetyContextProvider: { safety },
+            postEventAccessProvider: { true },
+            targetPIDProvider: { nil },
+            processAliveProvider: { _ in false },
+            lastPhysicalInputProvider: { nil },
+            nowProvider: { freshnessNow.timeIntervalSince1970 },
+            sleepMicroseconds: { _ in },
+            deliverer: eventDeliverer,
+            ownPID: 4242,
+            cancelProvider: { false },
+            pointerLocationProvider: { CGPoint(x: 10, y: 10) },
+            auditLog: { line in execAudits.set(execAudits.get() + [line]) },
+            captureIdentityProvider: { identityBox.get() },
+            requiresFreshFrameToken: true
+        )
+        let execConfig = InputExecutionConfig(
+            clickQuietPeriodMs: 0,
+            pointerQuietPeriodMs: 0,
+            keyboardQuietPeriodMs: 0,
+            autoSafetyReviewEnabled: false
+        )
+        let executor = InputExecutor(
+            dryRun: false,
+            safetyGate: SafetyGate(),
+            mapper: mapper,
+            config: execConfig,
+            keyboardLayout: KeyboardLayoutMapper(table: .usANSI),
+            environment: execEnv,
+            annotationHandler: handler
+        )
+        func runQueued(_ action: Action, token: FrameToken?) -> ExecutionRecord {
+            executor.executeQueued(
+                QueuedAction(round: 1, streamSeq: 1, action: action, rawLine: action.summary, frameToken: token),
+                index: 0,
+                total: 1
+            )
+        }
+        let canvasAction = Action.canvasOperation(
+            op: "create",
+            canvasID: nil,
+            title: "E2E",
+            originX: 100,
+            originY: 80,
+            width: 320,
+            height: 180
+        )
+        let initialCanvasCount = handler.collection.count
+        let missingTokenRecord = executor.execute(canvasAction, index: 0, total: 1)
+        if case .failed(let reason) = missingTokenRecord.outcome {
+            checkEqual(reason, "截图已过期：缺少帧令牌，请重新观察", "生产模式缺 context/token 返回规定文案")
+        } else {
+            check(false, "生产模式缺 context/token 应 failed")
+        }
+        checkEqual(handler.collection.count, initialCanvasCount, "缺令牌不调用画布 handler")
+
+        let validLiveToken = FrameToken(
+            sequence: 10,
+            displayGeneration: 2,
+            displayID: 5,
+            capturedAt: freshnessNow,
+            processedAt: freshnessNow,
+            source: .continuousStream
+        )
+        let expiredLiveToken = FrameToken(
+            sequence: 11,
+            displayGeneration: 2,
+            displayID: 5,
+            capturedAt: freshnessNow.addingTimeInterval(-10.1),
+            processedAt: freshnessNow,
+            source: .continuousStream
+        )
+        let expiredRecord = runQueued(canvasAction, token: expiredLiveToken)
+        if case .failed(let reason) = expiredRecord.outcome {
+            check(reason.hasPrefix("截图已过期："), "超过 10s 返回截图已过期前缀")
+            check(reason.contains("截图已过期（"), "超过 10s 失败原因包含过期说明")
+            check(reason.hasSuffix("，请重新观察"), "超过 10s 失败原因提示重新观察")
+        } else {
+            check(false, "超过 10s 应 failed")
+        }
+        let expiredClick = runQueued(.click(x: 10, y: 20), token: expiredLiveToken)
+        if case .failed = expiredClick.outcome {
+            check(true, "过期帧拒绝点击动作")
+        } else {
+            check(false, "过期帧点击应为 failed")
+        }
+        check(eventDeliverer.deliveries.isEmpty, "过期帧拒绝后不注入键鼠事件")
+        checkEqual(handler.collection.count, initialCanvasCount, "过期帧不调用画布 handler")
+
+        let generationMismatchToken = FrameToken(
+            sequence: 12,
+            displayGeneration: 1,
+            displayID: 5,
+            capturedAt: freshnessNow,
+            processedAt: freshnessNow,
+            source: .continuousStream
+        )
+        let generationRecord = runQueued(canvasAction, token: generationMismatchToken)
+        if case .failed(let reason) = generationRecord.outcome {
+            check(reason.contains("显示器世代已变化"), "世代变化返回指定 stale 原因")
+        } else {
+            check(false, "世代变化应 failed")
+        }
+        let displayMismatchToken = FrameToken(
+            sequence: 13,
+            displayGeneration: 2,
+            displayID: 6,
+            capturedAt: freshnessNow,
+            processedAt: freshnessNow,
+            source: .continuousStream
+        )
+        let displayRecord = runQueued(canvasAction, token: displayMismatchToken)
+        if case .failed(let reason) = displayRecord.outcome {
+            check(reason.contains("截图显示器与当前流不一致"), "显示器不一致返回指定 stale 原因")
+        } else {
+            check(false, "显示器不一致应 failed")
+        }
+        identityBox.set(nil)
+        let nilIdentityRecord = runQueued(canvasAction, token: validLiveToken)
+        if case .failed(let reason) = nilIdentityRecord.outcome {
+            check(reason.contains("无法确认当前显示器世代"), "当前 identity 缺失返回 stale")
+        } else {
+            check(false, "当前 identity 缺失应 failed")
+        }
+        checkEqual(handler.collection.count, initialCanvasCount, "三种 stale 场景均不调用画布 handler")
+        check(execAudits.get().contains(where: { $0.hasPrefix("[frame]") }), "帧过期拒绝写入 [frame] 审计")
+
+        identityBox.set(CaptureIdentity(generation: 2, displayID: 5))
+        let createdRecord = runQueued(canvasAction, token: validLiveToken)
+        if case .executed = createdRecord.outcome {
+            check(true, "新鲜帧 canvas create 执行成功")
+        } else {
+            check(false, "新鲜帧 canvas create 应成功")
+        }
+        checkEqual(handler.collection.count, initialCanvasCount + 1, "新鲜帧调用画布 handler 创建画布")
+        let createdDescriptor = handler.collection.list().last
+        checkEqual(createdDescriptor?.title, "E2E", "checked 映射把 title 传给画布 handler")
+        checkEqual(
+            createdDescriptor?.geometry,
+            CanvasGeometry(originX: 50, originY: 40, width: 160, height: 90),
+            "checked 映射把全局屏幕点几何传给 annotationCreateCanvas"
+        )
+        let createdCanvasID = createdDescriptor?.id.uuidString ?? ""
+        let updateAction = Action.canvasOperation(
+            op: "update",
+            canvasID: createdCanvasID,
+            title: nil,
+            originX: 200,
+            originY: 100,
+            width: 400,
+            height: 200
+        )
+        let updatedRecord = runQueued(updateAction, token: validLiveToken)
+        if case .executed = updatedRecord.outcome {
+            check(true, "新鲜帧 canvas update 执行成功")
+        } else {
+            check(false, "新鲜帧 canvas update 应成功")
+        }
+        if let id = UUID(uuidString: createdCanvasID) {
+            checkEqual(
+                handler.collection.descriptor(for: id)?.geometry,
+                CanvasGeometry(originX: 100, originY: 50, width: 200, height: 100),
+                "checked 映射把全局屏幕点几何传给 annotationUpdateCanvas"
+            )
+        } else {
+            check(false, "canvas update 测试缺少画布 id")
+        }
+        let countBeforeMappingFailure = handler.collection.count
+        let outOfRangeAction = Action.canvasOperation(
+            op: "create",
+            canvasID: nil,
+            title: "Bad",
+            originX: 3_000,
+            originY: 10,
+            width: 10,
+            height: 10
+        )
+        let outOfRangeRecord = runQueued(outOfRangeAction, token: validLiveToken)
+        if case .failed(let reason) = outOfRangeRecord.outcome {
+            check(reason.hasPrefix("canvas 坐标映射失败："), "越界 canvas 返回 canvas 坐标映射失败前缀")
+            check(reason.contains("origin 超出截图范围"), "越界 canvas 原因明确")
+        } else {
+            check(false, "越界 canvas 应 failed")
+        }
+        let singleAxisAction = Action.canvasOperation(
+            op: "create",
+            canvasID: nil,
+            title: "Bad",
+            originX: 10,
+            originY: nil,
+            width: nil,
+            height: nil
+        )
+        let singleAxisRecord = runQueued(singleAxisAction, token: validLiveToken)
+        if case .failed(let reason) = singleAxisRecord.outcome {
+            check(reason.hasPrefix("canvas 坐标映射失败："), "单轴 canvas 返回映射失败前缀")
+            check(reason.contains("origin 必须同时给出"), "单轴 canvas 原因明确")
+        } else {
+            check(false, "单轴 canvas 应 failed")
+        }
+        checkEqual(handler.collection.count, countBeforeMappingFailure, "映射失败不调用画布 handler")
+        check(execAudits.get().contains(where: { $0.hasPrefix("[canvas]") }), "canvas 映射失败写入 [canvas] 审计")
+
+        // 7) CoordinateMapper.mapActionChecked：Retina 缩放、多屏负原点、独立成组、边界与错误 case。
+        func canvasTuple(_ result: Result<Action, CoordinateMappingError>) -> (
+            op: String,
+            canvasID: String?,
+            title: String?,
+            originX: Double?,
+            originY: Double?,
+            width: Double?,
+            height: Double?
+        )? {
+            if case .success(.canvasOperation(let op, let canvasID, let title, let originX, let originY, let width, let height)) = result {
+                return (op: op, canvasID: canvasID, title: title, originX: originX, originY: originY, width: width, height: height)
+            }
+            return nil
+        }
+        func expectMappingFailure(
+            _ result: Result<Action, CoordinateMappingError>,
+            _ label: String,
+            _ matches: (CoordinateMappingError) -> Bool
+        ) {
+            if case .failure(let error) = result, matches(error) {
+                check(true, label)
+            } else {
+                check(false, label)
+            }
+        }
+        func isNonFinite(_ error: CoordinateMappingError) -> Bool {
+            if case .nonFinite = error { return true }
+            return false
+        }
+        func isInvalidGeometry(_ error: CoordinateMappingError) -> Bool {
+            if case .invalidGeometry = error { return true }
+            return false
+        }
+        func isOutOfBounds(_ error: CoordinateMappingError) -> Bool {
+            if case .outOfBounds = error { return true }
+            return false
+        }
+        func isUnsupported(_ error: CoordinateMappingError) -> Bool {
+            if case .unsupportedCanvasOperation = error { return true }
+            return false
+        }
+
+        if let mapped = canvasTuple(mapper.mapActionChecked(canvasAction)) {
+            checkEqual(mapped.op, "create", "checked 映射保留 create op")
+            checkEqual(mapped.title, "E2E", "checked 映射保留 title")
+            check(mapped.originX == 50 && mapped.originY == 40, "Retina 2560x1600->1280x800 映射 origin=100,80 为 (50,40)")
+            check(mapped.width == 160 && mapped.height == 90, "Retina 映射 size=320x180 为 (160,90)")
+        } else {
+            check(false, "Retina canvas 映射应成功")
+        }
+
+        let leftMapper = CoordinateMapper(
+            imageWidth: 2560,
+            imageHeight: 1600,
+            screenBounds: CGRect(x: -1920, y: 0, width: 2560, height: 1600)
+        )
+        if let mapped = canvasTuple(leftMapper.mapActionChecked(canvasAction)) {
+            check(mapped.originX == -1820 && mapped.originY == 80, "多屏负 screenBounds.minX 映射为负全局点")
+            check(mapped.width == 320 && mapped.height == 180, "多屏负原点下尺寸映射正确")
+        } else {
+            check(false, "左屏 canvas 映射应成功")
+        }
+
+        let originOnly = Action.canvasOperation(op: "move", canvasID: "c1", title: nil, originX: 100, originY: 80, width: nil, height: nil)
+        if let mapped = canvasTuple(mapper.mapActionChecked(originOnly)) {
+            checkEqual(mapped.op, "move", "origin-only move 保留 op")
+            check(mapped.originX == 50 && mapped.originY == 40, "origin-only move 映射位置")
+            check(mapped.width == nil && mapped.height == nil, "origin-only move 未提供尺寸保持 nil")
+        } else {
+            check(false, "origin-only move 应成功")
+        }
+        let sizeOnly = Action.canvasOperation(op: "resize", canvasID: "c1", title: nil, originX: nil, originY: nil, width: 320, height: 180)
+        if let mapped = canvasTuple(mapper.mapActionChecked(sizeOnly)) {
+            checkEqual(mapped.op, "resize", "size-only resize 保留 op")
+            check(mapped.originX == nil && mapped.originY == nil, "size-only resize 未提供位置保持 nil")
+            check(mapped.width == 160 && mapped.height == 90, "size-only resize 映射尺寸")
+        } else {
+            check(false, "size-only resize 应成功")
+        }
+        let fullCreate = Action.canvasOperation(op: "create", canvasID: nil, title: "Full", originX: nil, originY: nil, width: nil, height: nil)
+        if case .success(let mapped) = mapper.mapActionChecked(fullCreate), case .canvasOperation(let op, _, let title, let ox, let oy, let w, let h) = mapped {
+            checkEqual(op, "create", "create 无几何保持 create")
+            checkEqual(title, "Full", "create 无几何保留 title")
+            check(ox == nil && oy == nil && w == nil && h == nil, "create 无几何保持全屏 nil 几何")
+        } else {
+            check(false, "create 无几何应原样通过")
+        }
+        let noGeoSwitch = Action.canvasOperation(op: "switch", canvasID: "c1", title: nil, originX: nil, originY: nil, width: nil, height: nil)
+        checkEqual(mapper.mapActionChecked(noGeoSwitch), .success(noGeoSwitch), "非几何 switch 无几何原样通过")
+
+        expectMappingFailure(
+            mapper.mapActionChecked(.canvasOperation(op: "update", canvasID: "c1", title: nil, originX: nil, originY: nil, width: nil, height: nil)),
+            "update 无几何返回 invalidGeometry",
+            isInvalidGeometry
+        )
+        expectMappingFailure(
+            mapper.mapActionChecked(.canvasOperation(op: "update", canvasID: "c1", title: nil, originX: 10, originY: nil, width: nil, height: nil)),
+            "origin 单轴返回 invalidGeometry",
+            isInvalidGeometry
+        )
+        expectMappingFailure(
+            mapper.mapActionChecked(.canvasOperation(op: "resize", canvasID: "c1", title: nil, originX: nil, originY: nil, width: 100, height: nil)),
+            "size 单轴返回 invalidGeometry",
+            isInvalidGeometry
+        )
+        expectMappingFailure(
+            mapper.mapActionChecked(.canvasOperation(op: "create", canvasID: nil, title: nil, originX: nil, originY: nil, width: 0, height: 100)),
+            "width<=0 返回 invalidGeometry",
+            isInvalidGeometry
+        )
+        expectMappingFailure(
+            mapper.mapActionChecked(.canvasOperation(op: "create", canvasID: nil, title: nil, originX: nil, originY: nil, width: 100, height: -1)),
+            "height<=0 返回 invalidGeometry",
+            isInvalidGeometry
+        )
+        expectMappingFailure(
+            mapper.mapActionChecked(.canvasOperation(op: "create", canvasID: nil, title: nil, originX: -1, originY: 10, width: nil, height: nil)),
+            "origin 小于 0 返回 outOfBounds",
+            isOutOfBounds
+        )
+        expectMappingFailure(
+            mapper.mapActionChecked(.canvasOperation(op: "create", canvasID: nil, title: nil, originX: 2561, originY: 10, width: nil, height: nil)),
+            "originX 超出截图宽度返回 outOfBounds",
+            isOutOfBounds
+        )
+        expectMappingFailure(
+            mapper.mapActionChecked(.canvasOperation(op: "create", canvasID: nil, title: nil, originX: 10, originY: 1601, width: nil, height: nil)),
+            "originY 超出截图高度返回 outOfBounds",
+            isOutOfBounds
+        )
+        expectMappingFailure(
+            mapper.mapActionChecked(.canvasOperation(op: "create", canvasID: nil, title: nil, originX: nil, originY: nil, width: 3000, height: 100)),
+            "size 映射后超出屏幕宽度返回 outOfBounds",
+            isOutOfBounds
+        )
+        expectMappingFailure(
+            mapper.mapActionChecked(.canvasOperation(op: "create", canvasID: nil, title: nil, originX: 2000, originY: 100, width: 1000, height: 100)),
+            "origin+size 映射矩形越界返回 outOfBounds",
+            isOutOfBounds
+        )
+        expectMappingFailure(
+            mapper.mapActionChecked(.canvasOperation(op: "switch", canvasID: "c1", title: nil, originX: 10, originY: 10, width: nil, height: nil)),
+            "非几何 switch 带几何返回 unsupportedCanvasOperation",
+            isUnsupported
+        )
+        expectMappingFailure(
+            mapper.mapActionChecked(.canvasOperation(op: "explode", canvasID: nil, title: nil, originX: nil, originY: nil, width: nil, height: nil)),
+            "未知 canvas op 返回 unsupportedCanvasOperation",
+            isUnsupported
+        )
+        expectMappingFailure(
+            mapper.mapActionChecked(.canvasOperation(op: "create", canvasID: nil, title: nil, originX: .nan, originY: 10, width: nil, height: nil)),
+            "非有限 origin 返回 nonFinite",
+            isNonFinite
+        )
+        expectMappingFailure(
+            mapper.mapActionChecked(.canvasOperation(op: "create", canvasID: nil, title: nil, originX: nil, originY: nil, width: .infinity, height: 10)),
+            "非有限 size 返回 nonFinite",
+            isNonFinite
+        )
+        let zeroImageMapper = CoordinateMapper(imageWidth: 0, imageHeight: 1600, screenBounds: CGRect(x: 0, y: 0, width: 1280, height: 800))
+        expectMappingFailure(
+            zeroImageMapper.mapActionChecked(canvasAction),
+            "截图宽高<=0 返回 invalidGeometry",
+            isInvalidGeometry
+        )
+        let zeroScreenMapper = CoordinateMapper(imageWidth: 2560, imageHeight: 1600, screenBounds: CGRect(x: 0, y: 0, width: 0, height: 800))
+        expectMappingFailure(
+            zeroScreenMapper.mapActionChecked(canvasAction),
+            "屏幕宽高<=0 返回 invalidGeometry",
+            isInvalidGeometry
+        )
+        let infiniteScreenMapper = CoordinateMapper(
+            imageWidth: 2560,
+            imageHeight: 1600,
+            screenBounds: CGRect(x: 0, y: 0, width: CGFloat.infinity, height: 800)
+        )
+        expectMappingFailure(
+            infiniteScreenMapper.mapActionChecked(canvasAction),
+            "屏幕 bounds 非有限返回 nonFinite",
+            isNonFinite
+        )
+
+        let unitMapper = CoordinateMapper(imageWidth: 1280, imageHeight: 800, screenBounds: CGRect(x: 0, y: 0, width: 1280, height: 800))
+        if let boundary = canvasTuple(unitMapper.mapActionChecked(.canvasOperation(
+            op: "create",
+            canvasID: nil,
+            title: nil,
+            originX: 1280,
+            originY: 800,
+            width: 0.5,
+            height: 0.5
+        ))) {
+            check(boundary.originX == 1280 && boundary.originY == 800, "边界 origin 映射到屏幕右下角")
+            check(boundary.width == 0.5 && boundary.height == 0.5, "+0.5pt 容差边界内尺寸可通过")
+        } else {
+            check(false, "+0.5pt 容差边界内映射应成功")
+        }
+        expectMappingFailure(
+            unitMapper.mapActionChecked(.canvasOperation(op: "create", canvasID: nil, title: nil, originX: 0, originY: 0, width: 1280.6, height: 100)),
+            "超过 +0.5pt 容差返回 outOfBounds",
+            isOutOfBounds
+        )
+        let legacyBad = Action.canvasOperation(op: "update", canvasID: "c1", title: nil, originX: nil, originY: nil, width: nil, height: nil)
+        checkEqual(mapper.mapAction(legacyBad), legacyBad, "旧 mapAction 对 canvas 失败原样返回")
+        let legacyGood = mapper.mapAction(canvasAction)
+        if case .canvasOperation(_, _, _, let ox, let oy, let w, let h) = legacyGood {
+            check(ox == 50 && oy == 40 && w == 160 && h == 90, "旧 mapAction 对合法 canvas 走 checked 映射")
+        } else {
+            check(false, "旧 mapAction 合法 canvas 应返回映射结果")
+        }
+
+        // 8) TaskFrameSampler：世代切换/显示器切换拒绝旧帧、P2-3 中间旧帧与低 fps、fallback 时间归一化。
+        let base = Date()
+        let request = DisplaySelectionRequest(mode: .main, displayUUID: "", showsCursor: true)
+        let samplerConfig = ContinuousCaptureConfig(fps: 1)
+
+        let clockA = SelfTestFakeClock(base)
+        let sourceA = SelfTestFakeFrameSource()
+        sourceA.setFrames([makeStreamFrame(sequence: 1, value: 10, capturedAt: base, displayID: 1, displayGeneration: 0)])
+        let fallbackA = SelfTestFakeFallback(images: [
+            makeCapturedImage(value: 200, capturedAt: base.addingTimeInterval(-100)),
+            makeCapturedImage(value: 201, capturedAt: base.addingTimeInterval(-100))
+        ])
+        let samplerA = TaskFrameSampler(
+            source: sourceA,
+            fallback: fallbackA,
+            request: request,
+            config: samplerConfig,
+            clock: clockA
+        )
+        _ = await samplerA.startContinuous()
+        let initialA = try? await samplerA.acquireInitialFrame(maxAge: 1.0, timeout: 0.05)
+        checkEqual(initialA?.source, .continuousStream, "s3 sampler 初始帧来自流")
+        checkEqual(initialA?.displayGeneration, 0, "s3 sampler 初始帧世代为 0")
+        checkEqual(
+            await samplerA.lastCaptureIdentity,
+            CaptureIdentity(generation: 0, displayID: 1),
+            "sampler 记录最近帧 identity"
+        )
+        sourceA.setCaptureIdentity(CaptureIdentity(generation: 1, displayID: 1))
+        sourceA.setFrames([makeStreamFrame(sequence: 2, value: 80, capturedAt: base.addingTimeInterval(0.2), displayID: 1, displayGeneration: 0)])
+        let oldGeneration = try? await samplerA.acquireInitialFrame(maxAge: 1.0, timeout: 0.05, minSequence: 1)
+        checkEqual(oldGeneration?.source, .screenshotFallback, "世代变化后旧世代流帧被拒绝并回退单帧")
+        check(oldGeneration?.image.capturedAt ?? .distantPast >= base, "fallback 帧 capturedAt 不早于拍照开始")
+        checkEqual(fallbackA.callCount, 1, "旧世代流帧拒绝后 fallback 调用一次")
+        sourceA.setFrames([makeStreamFrame(sequence: 3, value: 90, capturedAt: base.addingTimeInterval(0.3), displayID: 1, displayGeneration: 1)])
+        let newGeneration = try? await samplerA.acquireInitialFrame(maxAge: 1.0, timeout: 0.05, minSequence: 1)
+        checkEqual(newGeneration?.source, .continuousStream, "新世代流帧可被接受")
+        checkEqual(newGeneration?.sequence, 3, "新世代流帧携带新序号")
+        checkEqual(newGeneration?.displayGeneration, 1, "新世代流帧携带新世代")
+        sourceA.setCaptureIdentity(CaptureIdentity(generation: 1, displayID: 2))
+        sourceA.setFrames([makeStreamFrame(sequence: 4, value: 100, capturedAt: base.addingTimeInterval(0.4), displayID: 1, displayGeneration: 1)])
+        let wrongDisplay = try? await samplerA.acquireInitialFrame(maxAge: 1.0, timeout: 0.05, minSequence: 3)
+        checkEqual(wrongDisplay?.source, .screenshotFallback, "显示器切换后旧显示器流帧被拒绝")
+        checkEqual(fallbackA.callCount, 2, "旧显示器流帧拒绝后 fallback 调用一次")
+
+        // P2-3：1fps 下模型调用期间产生的中间旧帧（序号更大但早于动作完成）不被当作动作后新帧。
+        let clockB = SelfTestFakeClock(base)
+        let sourceB = SelfTestFakeFrameSource()
+        sourceB.setFrames([makeStreamFrame(sequence: 1, value: 10, capturedAt: base, displayID: 1, displayGeneration: 0)])
+        let fallbackB = SelfTestFakeFallback(images: [
+            makeCapturedImage(value: 202, capturedAt: base.addingTimeInterval(-50)),
+            makeCapturedImage(value: 203, capturedAt: base.addingTimeInterval(-50))
+        ])
+        let samplerB = TaskFrameSampler(
+            source: sourceB,
+            fallback: fallbackB,
+            request: request,
+            config: samplerConfig,
+            clock: clockB
+        )
+        _ = await samplerB.startContinuous()
+        let initialB = try? await samplerB.acquireInitialFrame(maxAge: 1.0, timeout: 0.05)
+        checkEqual(initialB?.sequence, 1, "低 fps 初始帧序号为 1")
+        sourceB.setFrames([
+            makeStreamFrame(sequence: 1, value: 10, capturedAt: base, displayID: 1, displayGeneration: 0),
+            makeStreamFrame(sequence: 2, value: 80, capturedAt: base.addingTimeInterval(0.5), displayID: 1, displayGeneration: 0)
+        ])
+        let latestSequenceAtCompletion = await samplerB.currentStreamSequence()
+        checkEqual(latestSequenceAtCompletion, 2, "动作完成时 currentStreamSequence 取最新流序号")
+        let actionCompletedAt = base.addingTimeInterval(0.8)
+        await clockB.sleep(seconds: 0.8)
+        let afterActionLowFPS = try? await samplerB.acquireInitialFrame(
+            maxAge: 1.0,
+            timeout: 0.2,
+            minSequence: latestSequenceAtCompletion,
+            minTimestamp: actionCompletedAt
+        )
+        checkEqual(afterActionLowFPS?.source, .screenshotFallback, "低 fps 动作后不接受中间旧帧并回退单帧")
+        check(afterActionLowFPS?.image.capturedAt ?? .distantPast >= actionCompletedAt, "动作后 fallback 帧不早于动作完成墙钟")
+        checkEqual(fallbackB.callCount, 1, "低 fps 回退单帧抓屏一次")
+        sourceB.setFrames([
+            makeStreamFrame(sequence: 3, value: 90, capturedAt: base.addingTimeInterval(0.9), displayID: 1, displayGeneration: 0)
+        ])
+        let afterActionNewFrame = try? await samplerB.acquireInitialFrame(
+            maxAge: 1.0,
+            timeout: 0.05,
+            minSequence: latestSequenceAtCompletion,
+            minTimestamp: actionCompletedAt
+        )
+        checkEqual(afterActionNewFrame?.source, .continuousStream, "动作完成后的新流帧按 minTimestamp 被接受")
+        checkEqual(afterActionNewFrame?.sequence, 3, "动作后返回严格更新的流序号")
+
+        // 年龄超限旧帧不被 acquireInitialFrame 当作流帧返回。
+        let clockD = SelfTestFakeClock(base)
+        let sourceD = SelfTestFakeFrameSource()
+        sourceD.setFrames([makeStreamFrame(sequence: 5, value: 10, capturedAt: base.addingTimeInterval(-5), displayID: 1, displayGeneration: 0)])
+        let fallbackD = SelfTestFakeFallback(images: [makeCapturedImage(value: 99, capturedAt: base.addingTimeInterval(-50))])
+        let samplerD = TaskFrameSampler(
+            source: sourceD,
+            fallback: fallbackD,
+            request: request,
+            config: samplerConfig,
+            clock: clockD
+        )
+        _ = await samplerD.startContinuous()
+        let staleAgeFrame = try? await samplerD.acquireInitialFrame(maxAge: 1.0, timeout: 0.05, minSequence: 0)
+        checkEqual(staleAgeFrame?.source, .screenshotFallback, "nextFrame 返回年龄超限旧帧时 acquireInitialFrame 拒绝并回退")
+        checkEqual(fallbackD.callCount, 1, "年龄超限旧帧回退单帧一次")
+
+        // waitForFrameChange 传 minTimestamp：忽略动作前中间帧，只接受动作完成后的新帧。
+        let clockE = SelfTestFakeClock(base)
+        let sourceE = SelfTestFakeFrameSource()
+        sourceE.setFrames([makeStreamFrame(sequence: 1, value: 10, capturedAt: base, displayID: 1, displayGeneration: 0)])
+        let fallbackE = SelfTestFakeFallback(images: [makeCapturedImage(value: 10, capturedAt: base)])
+        let samplerE = TaskFrameSampler(
+            source: sourceE,
+            fallback: fallbackE,
+            request: request,
+            config: samplerConfig,
+            clock: clockE
+        )
+        _ = await samplerE.startContinuous()
+        let initialE = try? await samplerE.acquireInitialFrame(maxAge: 1.0, timeout: 0.05)
+        sourceE.setFrames([makeStreamFrame(sequence: 2, value: 80, capturedAt: base.addingTimeInterval(0.5), displayID: 1, displayGeneration: 0)])
+        let earlyOutcome = await samplerE.waitForFrameChange(
+            after: initialE!,
+            timeout: 0.2,
+            settle: 0.05,
+            minTimestamp: base.addingTimeInterval(1.0)
+        )
+        if case .unchanged(let latestE) = earlyOutcome {
+            checkEqual(latestE?.source, .screenshotFallback, "waitForFrameChange 忽略早于 minTimestamp 的中间旧帧并回退单帧")
+        } else {
+            check(false, "waitForFrameChange 早于 minTimestamp 的帧不应返回 changed")
+        }
+        sourceE.setFrames([
+            makeStreamFrame(sequence: 2, value: 80, capturedAt: base.addingTimeInterval(0.5), displayID: 1, displayGeneration: 0),
+            makeStreamFrame(sequence: 3, value: 90, capturedAt: base.addingTimeInterval(1.1), displayID: 1, displayGeneration: 0)
+        ])
+        let settledOutcome = await samplerE.waitForFrameChange(
+            after: initialE!,
+            timeout: 0.2,
+            settle: 0.05,
+            minTimestamp: base.addingTimeInterval(1.0)
+        )
+        if case .changed(let nextE) = settledOutcome {
+            checkEqual(nextE.source, .continuousStream, "waitForFrameChange 接受 >= minTimestamp 的新流帧")
+            checkEqual(nextE.sequence, 3, "waitForFrameChange 跳过中间旧帧返回新序号")
+        } else {
+            check(false, "waitForFrameChange 应返回动作后的新帧")
+        }
+
+        // 9) OfficialPrompt canvas 坐标口径同步（其余提示词不改）。
+        let canvasPromptLine = OfficialPrompt.systemPromptExtension
+            .split(separator: "\n")
+            .map(String.init)
+            .first { $0.contains("canvas action=create") } ?? ""
+        check(!canvasPromptLine.isEmpty, "OfficialPrompt 含 canvas 命令行")
+        for token in [
+            "真实像素坐标",
+            "显示器 bounds",
+            "全局屏幕点",
+            "Retina",
+            "多屏负原点",
+            "origin 与 size 可分别给出",
+            "至少给一组",
+            "必须成对",
+            "明确报错"
+        ] {
+            check(canvasPromptLine.contains(token), "OfficialPrompt canvas 行含口径：\(token)")
+        }
+        check(
+            !canvasPromptLine.contains("原样") && !canvasPromptLine.contains("直接作为屏幕点") && !canvasPromptLine.contains("截图坐标即屏幕坐标"),
+            "OfficialPrompt canvas 行无按像素当屏幕点旧口径"
+        )
     }
 
     private static var PermissionStepTitlesConsistent: Bool {
@@ -16391,9 +17280,23 @@ private final class SelfTestFakeFrameSource: ScreenFrameSource, @unchecked Senda
     private var _stopCount = 0
     private var _frames: [StreamFrame] = []
     private var _startError: Error?
+    private var _captureIdentity: CaptureIdentity?
 
-    init(startError: Error? = nil) {
+    init(startError: Error? = nil, captureIdentity: CaptureIdentity? = CaptureIdentity(generation: 0, displayID: 1)) {
         self._startError = startError
+        self._captureIdentity = captureIdentity
+    }
+
+    var currentCaptureIdentity: CaptureIdentity? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _captureIdentity
+    }
+
+    func setCaptureIdentity(_ identity: CaptureIdentity?) {
+        lock.lock()
+        _captureIdentity = identity
+        lock.unlock()
     }
 
     var startError: Error? {
@@ -16459,6 +17362,7 @@ private final class SelfTestFakeFrameSource: ScreenFrameSource, @unchecked Senda
         lock.lock()
         _stopCount += 1
         _active = false
+        _captureIdentity = nil
         lock.unlock()
     }
 

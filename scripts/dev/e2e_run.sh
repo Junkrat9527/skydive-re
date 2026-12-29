@@ -445,6 +445,70 @@ elif scenario == "s2_physical":
                 file=sys.stderr,
             )
             ok = False
+elif scenario == "s3_canvas":
+    ok = ok and require_assertions(
+        [
+            "s3_canvas_geometry_mapped",
+            "s3_canvas_completed",
+        ]
+    )
+    data = snapshot_data("s3_canvas_finished")
+    if data is not None:
+        try:
+            frame_pixel = data.get("framePixel") or {}
+            display_bounds = data.get("displayBounds") or {}
+            canvas_geometry = data.get("canvasGeometry") or {}
+            fpw = float(frame_pixel["width"])
+            fph = float(frame_pixel["height"])
+            dbx = float(display_bounds["minX"])
+            dby = float(display_bounds["minY"])
+            dbw = float(display_bounds["width"])
+            dbh = float(display_bounds["height"])
+            gox = float(canvas_geometry["originX"])
+            goy = float(canvas_geometry["originY"])
+            gw = float(canvas_geometry["width"])
+            gh = float(canvas_geometry["height"])
+        except (KeyError, TypeError, ValueError):
+            print(f"s3_canvas: missing geometry fields in snapshot {data}", file=sys.stderr)
+            ok = False
+        else:
+            valid_frame = fpw > 0 and fph > 0 and dbw > 0 and dbh > 0
+            sx = dbw / fpw if fpw > 0 else 0.0
+            sy = dbh / fph if fph > 0 else 0.0
+            expected_origin_x = dbx + 100.0 * sx
+            expected_origin_y = dby + 80.0 * sy
+            expected_width = 320.0 * sx
+            expected_height = 180.0 * sy
+            tol = 1.0 + 1e-6
+            mapped = (
+                valid_frame
+                and abs(gox - expected_origin_x) <= tol
+                and abs(goy - expected_origin_y) <= tol
+                and abs(gw - expected_width) <= tol
+                and abs(gh - expected_height) <= tol
+            )
+            snapshot_ok = (
+                mapped
+                and data.get("canvas_title") == "E2E"
+                and data.get("last_task_status") == "completed"
+                and data.get("last_task_final_message") == "s3_canvas 通过"
+                and four_arrays_empty(data)
+                and system_state_clean(data)
+            )
+            if not snapshot_ok:
+                print(f"s3_canvas: invalid snapshot {data}", file=sys.stderr)
+            ok = ok and snapshot_ok
+    else:
+        ok = False
+    if len(records) != 1:
+        print(
+            f"s3_canvas: expected exactly 1 request, got {len(records)}",
+            file=sys.stderr,
+        )
+        ok = False
+    elif "s3_canvas" not in json.dumps(records[0].get("body") or {}, ensure_ascii=False):
+        print("s3_canvas: request body missing s3_canvas prompt", file=sys.stderr)
+        ok = False
 
 sys.exit(0 if ok else 1)
 PY

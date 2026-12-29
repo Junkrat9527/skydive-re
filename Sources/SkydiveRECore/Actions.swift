@@ -1377,13 +1377,36 @@ public enum ActionParser {
     }
 }
 
+/// canvas 几何映射失败原因（只由 `mapActionChecked` 返回，执行路径必须显式处理）。
+public enum CoordinateMappingError: Error, LocalizedError, Equatable, Sendable {
+    case nonFinite(String)
+    case invalidGeometry(String)
+    case outOfBounds(String)
+    case unsupportedCanvasOperation(String)
+
+    public var errorDescription: String? { detail }
+    public var localizedDescription: String { detail }
+
+    private var detail: String {
+        switch self {
+        case .nonFinite(let detail), .invalidGeometry(let detail), .outOfBounds(let detail), .unsupportedCanvasOperation(let detail):
+            return detail
+        }
+    }
+}
+
 /// 截图像素坐标 -> 屏幕点坐标。
 public struct CoordinateMapper: Equatable, Sendable {
+    /// 未钳制的截图宽高，供 `mapActionChecked` 校验；旧 `map` 仍使用下方钳制值。
+    public let rawImageWidth: Double
+    public let rawImageHeight: Double
     public let imageWidth: Double
     public let imageHeight: Double
     public let screenBounds: CGRect
 
     public init(imageWidth: Double, imageHeight: Double, screenBounds: CGRect) {
+        self.rawImageWidth = imageWidth
+        self.rawImageHeight = imageHeight
         self.imageWidth = max(1, imageWidth)
         self.imageHeight = max(1, imageHeight)
         self.screenBounds = screenBounds
@@ -1400,6 +1423,14 @@ public struct CoordinateMapper: Equatable, Sendable {
 
     public func mapAction(_ action: Action) -> Action {
         switch action {
+        case .canvasOperation:
+            // 兼容旧调用与既有自测：失败时原样返回。生产执行路径必须走 mapActionChecked。
+            switch mapActionChecked(action) {
+            case .success(let mapped):
+                return mapped
+            case .failure:
+                return action
+            }
         case .click(let x, let y):
             let p = map(x: x, y: y)
             return .click(x: p.x, y: p.y)
@@ -1544,5 +1575,130 @@ public struct CoordinateMapper: Equatable, Sendable {
         default:
             return action
         }
+    }
+
+    /// 可失败映射入口：生产执行器只走这里。canvas 几何按截图真实宽高与显示器 bounds 换算为全局屏幕点。
+    public func mapActionChecked(_ action: Action) -> Result<Action, CoordinateMappingError> {
+        guard case .canvasOperation(let op, let canvasID, let title, let originX, let originY, let width, let height) = action else {
+            return .success(mapAction(action))
+        }
+
+        let rawWidth = rawImageWidth
+        let rawHeight = rawImageHeight
+        guard rawWidth.isFinite, rawHeight.isFinite else {
+            return .failure(.nonFinite("截图宽高必须是有限数值"))
+        }
+        let bounds = screenBounds
+        guard Double(bounds.minX).isFinite, Double(bounds.minY).isFinite,
+              Double(bounds.width).isFinite, Double(bounds.height).isFinite else {
+            return .failure(.nonFinite("屏幕边界必须是有限数值"))
+        }
+        guard rawWidth > 0, rawHeight > 0, bounds.width > 0, bounds.height > 0 else {
+            return .failure(.invalidGeometry("截图宽高与屏幕尺寸必须大于 0"))
+        }
+        let providedValues = [originX, originY, width, height].compactMap { $0 }
+        guard providedValues.allSatisfy({ $0.isFinite }) else {
+            return .failure(.nonFinite("canvas 坐标参数必须是有限数值"))
+        }
+
+        let normalizedOp = op.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let geometryOps: Set<String> = ["create", "update", "move", "resize"]
+        let nonGeometryOps: Set<String> = ["switch", "list", "current", "clear", "delete", "show", "hide"]
+        let geometryProvided = [originX, originY, width, height].contains(where: { $0 != nil })
+
+        if nonGeometryOps.contains(normalizedOp) {
+            if geometryProvided {
+                return .failure(.unsupportedCanvasOperation("\(normalizedOp) 不支持 origin/size 几何参数"))
+            }
+            return .success(action)
+        }
+        guard geometryOps.contains(normalizedOp) else {
+            return .failure(.unsupportedCanvasOperation("不支持的 canvas 操作：\(op)"))
+        }
+
+        let hasOrigin = originX != nil || originY != nil
+        let hasSize = width != nil || height != nil
+        if (originX == nil) != (originY == nil) {
+            return .failure(.invalidGeometry("origin 必须同时给出 x 和 y"))
+        }
+        if (width == nil) != (height == nil) {
+            return .failure(.invalidGeometry("size 必须同时给出 width 和 height"))
+        }
+        if !hasOrigin && !hasSize {
+            if normalizedOp == "create" {
+                return .success(action)
+            }
+            return .failure(.invalidGeometry("\(normalizedOp) 至少需要提供 origin 或 size 之一"))
+        }
+        if let width, let height, (width <= 0 || height <= 0) {
+            return .failure(.invalidGeometry("size 的 width/height 必须大于 0"))
+        }
+        if let originX, let originY {
+            if originX < 0 || originX > rawWidth || originY < 0 || originY > rawHeight {
+                return .failure(.outOfBounds("origin 超出截图范围"))
+            }
+        }
+
+        let sx = Double(bounds.width) / rawWidth
+        let sy = Double(bounds.height) / rawHeight
+        let minX = Double(bounds.minX)
+        let minY = Double(bounds.minY)
+        let maxX = Double(bounds.maxX)
+        let maxY = Double(bounds.maxY)
+        let tolerance = 0.5
+
+        var mappedOriginX: Double?
+        var mappedOriginY: Double?
+        if let originX, let originY {
+            let mx = minX + originX * sx
+            let my = minY + originY * sy
+            guard mx.isFinite, my.isFinite else {
+                return .failure(.nonFinite("origin 映射结果不是有限数值"))
+            }
+            guard mx >= minX - tolerance, mx <= maxX + tolerance,
+                  my >= minY - tolerance, my <= maxY + tolerance else {
+                return .failure(.outOfBounds("origin 映射后超出屏幕范围"))
+            }
+            mappedOriginX = mx
+            mappedOriginY = my
+        }
+
+        var mappedWidth: Double?
+        var mappedHeight: Double?
+        if let width, let height {
+            let mw = width * sx
+            let mh = height * sy
+            guard mw.isFinite, mh.isFinite else {
+                return .failure(.nonFinite("size 映射结果不是有限数值"))
+            }
+            guard mw > 0, mh > 0 else {
+                return .failure(.invalidGeometry("size 映射后必须大于 0"))
+            }
+            guard mw <= Double(bounds.width) + tolerance,
+                  mh <= Double(bounds.height) + tolerance else {
+                return .failure(.outOfBounds("size 映射后超出屏幕范围"))
+            }
+            mappedWidth = mw
+            mappedHeight = mh
+        }
+
+        if let ox = mappedOriginX, let oy = mappedOriginY,
+           let mw = mappedWidth, let mh = mappedHeight {
+            guard ox >= minX - tolerance, ox <= maxX + tolerance,
+                  oy >= minY - tolerance, oy <= maxY + tolerance,
+                  ox + mw <= maxX + tolerance, oy + mh <= maxY + tolerance else {
+                return .failure(.outOfBounds("canvas 矩形超出屏幕范围"))
+            }
+        }
+
+        return .success(.canvasOperation(
+            op: op,
+            canvasID: canvasID,
+            title: title,
+            originX: mappedOriginX,
+            originY: mappedOriginY,
+            width: mappedWidth,
+            height: mappedHeight
+        ))
     }
 }

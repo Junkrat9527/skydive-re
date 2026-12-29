@@ -23,6 +23,7 @@ final class E2EScenarioDriver {
         case s2HoldExitCheck
         case s2PhysicalHold
         case s2PhysicalDone
+        case s3CanvasWaiting
         case finished
     }
 
@@ -79,7 +80,7 @@ final class E2EScenarioDriver {
             finish(exitCode: 2)
             return
         }
-        let implementedScenarios: Set<String> = ["s1_sse", "s2_confirm", "s2_hold", "s2_physical"]
+        let implementedScenarios: Set<String> = ["s1_sse", "s2_confirm", "s2_hold", "s2_physical", "s3_canvas"]
         guard implementedScenarios.contains(scenario) else {
             emitStateSnapshot(extra: [
                 "implementation": "pending",
@@ -135,6 +136,12 @@ final class E2EScenarioDriver {
                 ])
                 stage = .s2PhysicalHold
                 controller.runE2ETask(prompt: "s2_physical：物理输入接管并等新帧")
+            case "s3_canvas":
+                emitStateSnapshot(extra: [
+                    "phase": "submitting_canvas_task"
+                ])
+                stage = .s3CanvasWaiting
+                controller.runE2ETask(prompt: "s3_canvas：验证 canvas 几何映射")
             default:
                 break
             }
@@ -721,6 +728,95 @@ final class E2EScenarioDriver {
             let allPass = remainingDiscarded && takeoverAudit && captureAfterInterrupt
                 && userInputContext && released && completed && !paused
             finish(exitCode: allPass ? 0 : 1)
+        case .s3CanvasWaiting:
+            guard !controller.running else { return }
+            let framePixel = controller.e2eRoundFramePixel.get()
+            let displayBounds = controller.e2eRoundDisplayBounds.get()
+            let canvases = AnnotationOverlayController.shared.listCanvases()
+            let canvas = canvases.last(where: { $0.title == "E2E" })
+            let geometry = canvas?.geometry
+            let frameValid = framePixel.map {
+                $0.width.isFinite && $0.height.isFinite && $0.width > 0 && $0.height > 0
+            } ?? false
+            let boundsValid = displayBounds.map {
+                $0.minX.isFinite && $0.minY.isFinite && $0.width.isFinite && $0.height.isFinite
+                    && $0.width > 0 && $0.height > 0
+            } ?? false
+            var expectedGeometry: (originX: Double, originY: Double, width: Double, height: Double)?
+            if let framePixel, let displayBounds, frameValid, boundsValid {
+                let sx = Double(displayBounds.width) / Double(framePixel.width)
+                let sy = Double(displayBounds.height) / Double(framePixel.height)
+                expectedGeometry = (
+                    originX: Double(displayBounds.minX) + 100.0 * sx,
+                    originY: Double(displayBounds.minY) + 80.0 * sy,
+                    width: 320.0 * sx,
+                    height: 180.0 * sy
+                )
+            }
+            let tolerance = 1.0 + 1e-6
+            var geometryMatches = false
+            if let geometry, let expectedGeometry {
+                geometryMatches = abs(geometry.originX - expectedGeometry.originX) <= tolerance
+                    && abs(geometry.originY - expectedGeometry.originY) <= tolerance
+                    && abs(geometry.width - expectedGeometry.width) <= tolerance
+                    && abs(geometry.height - expectedGeometry.height) <= tolerance
+            }
+            let completed = controller.lastTaskStatus == TaskCheckpoint.statusCompleted
+                && controller.lastTaskFinalMessage == "s3_canvas 通过"
+            recordAssertion(
+                id: "s3_canvas_geometry_mapped",
+                pass: geometryMatches,
+                detail: geometryMatches
+                    ? "canvas 像素几何按截图宽高与显示器 bounds 映射为全局点（误差 ≤ 1pt）"
+                    : "canvas 几何映射不符：framePixel=\(String(describing: framePixel)) displayBounds=\(String(describing: displayBounds)) geometry=\(String(describing: geometry)) expected=\(String(describing: expectedGeometry))"
+            )
+            recordAssertion(
+                id: "s3_canvas_completed",
+                pass: completed,
+                detail: completed
+                    ? "s3_canvas 任务完成且最终消息为 s3_canvas 通过"
+                    : "s3_canvas 任务未按预期完成：status=\(controller.lastTaskStatus) final=\(controller.lastTaskFinalMessage)"
+            )
+            let framePixelPayload: Any = framePixel.map {
+                ["width": Double($0.width), "height": Double($0.height)]
+            } ?? NSNull()
+            let displayBoundsPayload: Any = displayBounds.map {
+                [
+                    "minX": Double($0.minX),
+                    "minY": Double($0.minY),
+                    "width": Double($0.width),
+                    "height": Double($0.height)
+                ]
+            } ?? NSNull()
+            let canvasGeometryPayload: Any = geometry.map {
+                [
+                    "originX": $0.originX,
+                    "originY": $0.originY,
+                    "width": $0.width,
+                    "height": $0.height
+                ]
+            } ?? NSNull()
+            let expectedGeometryPayload: Any = expectedGeometry.map {
+                [
+                    "originX": $0.originX,
+                    "originY": $0.originY,
+                    "width": $0.width,
+                    "height": $0.height
+                ]
+            } ?? NSNull()
+            let canvasTitle = canvas?.title ?? ""
+            emitStateSnapshot(extra: [
+                "phase": "s3_canvas_finished",
+                "framePixel": framePixelPayload,
+                "displayBounds": displayBoundsPayload,
+                "canvasGeometry": canvasGeometryPayload,
+                "expectedGeometry": expectedGeometryPayload,
+                "canvas_title": canvasTitle,
+                "last_task_status": controller.lastTaskStatus,
+                "last_task_end_reason": controller.lastTaskEndReason,
+                "last_task_final_message": controller.lastTaskFinalMessage
+            ])
+            finish(exitCode: geometryMatches && completed ? 0 : 1)
         case .finished:
             break
         }

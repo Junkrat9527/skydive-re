@@ -96,6 +96,10 @@ public struct StreamFrame: Sendable {
     public let image: CapturedImage
     public let display: DisplayInfo
     public let capturedAt: Date
+    public let processedAt: Date
+    public let presentationTimeSeconds: Double?
+    public let displayGeneration: UInt64
+    public let displayID: CGDirectDisplayID
     public let changed: Bool
     public let changeDifference: Double
 
@@ -105,12 +109,20 @@ public struct StreamFrame: Sendable {
         display: DisplayInfo,
         capturedAt: Date,
         changed: Bool,
-        changeDifference: Double
+        changeDifference: Double,
+        displayGeneration: UInt64 = 0,
+        displayID: CGDirectDisplayID? = nil,
+        processedAt: Date? = nil,
+        presentationTimeSeconds: Double? = nil
     ) {
         self.sequence = sequence
         self.image = image
         self.display = display
         self.capturedAt = capturedAt
+        self.processedAt = processedAt ?? capturedAt
+        self.presentationTimeSeconds = presentationTimeSeconds
+        self.displayGeneration = displayGeneration
+        self.displayID = displayID ?? image.displayID
         self.changed = changed
         self.changeDifference = changeDifference
     }
@@ -148,6 +160,12 @@ public protocol ScreenFrameSource: Sendable {
     func isActive() async -> Bool
     func latestFrame(maxAge: TimeInterval?) async -> StreamFrame?
     func nextFrame(after sequence: UInt64, minTimestamp: Date?, timeout: TimeInterval) async -> StreamFrame?
+    /// 当前连续流世代与显示器；同步读取，供采样器/执行前新鲜度校验使用。
+    var currentCaptureIdentity: CaptureIdentity? { get }
+}
+
+public extension ScreenFrameSource {
+    var currentCaptureIdentity: CaptureIdentity? { nil }
 }
 
 /// 单帧 fallback 抽象：默认走现有 `ScreenCaptureService.captureJPEG`（SCScreenshotManager）。
@@ -168,24 +186,40 @@ public struct ScreenCaptureSingleFrameProvider: SingleFrameCapturing {
     }
 }
 
-/// 最新帧小缓存（默认保留 2 帧）：提供新鲜度检查与异步等待新帧（超时回退最新帧）。
+/// 最新帧小缓存（默认保留 2 帧）：只保留当前世代/显示器的帧；超时不满足条件的旧帧一律返回 nil。
 public actor StreamFrameBuffer {
     private var frames: [StreamFrame] = []
     private let capacity: Int
+    private var identity: CaptureIdentity?
 
     public init(capacity: Int = 2) {
         self.capacity = max(1, capacity)
     }
 
+    public func setIdentity(_ newIdentity: CaptureIdentity?) {
+        if identity != newIdentity {
+            frames.removeAll()
+        }
+        identity = newIdentity
+    }
+
+    public func currentIdentity() -> CaptureIdentity? { identity }
+
     public func insert(_ frame: StreamFrame) {
+        guard matches(frame, identity: identity) else { return }
         frames.append(frame)
         if frames.count > capacity {
             frames.removeFirst(frames.count - capacity)
         }
     }
 
-    public func latest(maxAge: TimeInterval? = nil, now: Date? = nil) -> StreamFrame? {
-        guard let last = frames.last else { return nil }
+    public func latest(
+        maxAge: TimeInterval? = nil,
+        now: Date? = nil,
+        identity: CaptureIdentity? = nil
+    ) -> StreamFrame? {
+        let effectiveIdentity = identity ?? self.identity
+        guard let last = frames.last(where: { matches($0, identity: effectiveIdentity) }) else { return nil }
         if let maxAge {
             let current = now ?? Date()
             if current.timeIntervalSince(last.capturedAt) > maxAge { return nil }
@@ -197,29 +231,78 @@ public actor StreamFrameBuffer {
 
     public func removeAll() { frames.removeAll() }
 
-    /// 等待序号 > sequence（且时间 >= minTimestamp，若有）的新帧；超时返回当前最新帧（可能仍是旧序号）或 nil。
+    /// 等待序号 > sequence、时间 >= minTimestamp 且匹配当前世代/显示器的新帧。
+    /// 超时仅在最新帧仍同时满足全部条件时返回，否则返回 nil（绝不回退旧帧）。
     public func nextFrame(
         after sequence: UInt64,
         minTimestamp: Date? = nil,
         timeout: TimeInterval,
         clock: FrameClock = SystemFrameClock(),
-        pollInterval: TimeInterval = 0.015
+        pollInterval: TimeInterval = 0.015,
+        identity: CaptureIdentity? = nil
     ) async -> StreamFrame? {
+        let effectiveIdentity = identity ?? self.identity
+        func isMatch(_ frame: StreamFrame) -> Bool {
+            frame.sequence > sequence
+                && (minTimestamp == nil || frame.capturedAt >= minTimestamp!)
+                && matches(frame, identity: effectiveIdentity)
+        }
         let deadline = clock.now().addingTimeInterval(max(0, timeout))
         let poll = max(0.001, pollInterval)
         while true {
-            if let match = frames.last(where: { frame in
-                frame.sequence > sequence && (minTimestamp == nil || frame.capturedAt >= minTimestamp!)
-            }) {
+            if let match = frames.last(where: isMatch) {
                 return match
             }
             let now = clock.now()
             if now >= deadline {
-                return frames.last
+                guard let last = frames.last, isMatch(last) else { return nil }
+                return last
             }
             let remaining = deadline.timeIntervalSince(now)
             await clock.sleep(seconds: min(poll, max(0.001, remaining)))
         }
+    }
+
+    private func matches(_ frame: StreamFrame, identity: CaptureIdentity?) -> Bool {
+        guard let identity else { return true }
+        return frame.displayGeneration == identity.generation && frame.displayID == identity.displayID
+    }
+}
+
+/// 单串行采样邮箱：同一时刻最多 1 个样本在处理 + 1 个待处理；新样本覆盖待处理旧样本。
+public final class LatestPendingMailbox<Item>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: Item?
+    private var draining = false
+
+    public init() {}
+
+    /// 放入/覆盖待处理样本；返回 true 表示当前没有消费循环，调用方应启动一个 drain 循环。
+    public func offer(_ item: Item) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        pending = item
+        if draining { return false }
+        draining = true
+        return true
+    }
+
+    /// 取出最新待处理样本；取空时结束消费循环，允许下一次 offer 重新启动。
+    public func next() -> Item? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let item = pending {
+            pending = nil
+            return item
+        }
+        draining = false
+        return nil
+    }
+
+    public var hasPending: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pending != nil
     }
 }
 
@@ -281,6 +364,8 @@ public actor ContinuousScreenCapture: ScreenFrameSource {
     private let buffer: StreamFrameBuffer
     private let clock: FrameClock
     private let onLog: (@Sendable (String) -> Void)?
+    private let onIdentityChange: (@Sendable (CaptureIdentity?) -> Void)?
+    private let identityBox = LockedBox<CaptureIdentity?>(nil)
     private let ciContext = CIContext()
 
     private var config = ContinuousCaptureConfig()
@@ -294,15 +379,18 @@ public actor ContinuousScreenCapture: ScreenFrameSource {
     private var generation: UInt64 = 0
     private var changeDetector = FrameChangeDetector()
     private var lastError: String?
+    private var didLogInvalidPTS = false
 
     public init(
         clock: FrameClock = SystemFrameClock(),
         bufferCapacity: Int = 2,
-        onLog: (@Sendable (String) -> Void)? = nil
+        onLog: (@Sendable (String) -> Void)? = nil,
+        onIdentityChange: (@Sendable (CaptureIdentity?) -> Void)? = nil
     ) {
         self.clock = clock
         self.buffer = StreamFrameBuffer(capacity: bufferCapacity)
         self.onLog = onLog
+        self.onIdentityChange = onIdentityChange
     }
 
     deinit {
@@ -363,12 +451,19 @@ public actor ContinuousScreenCapture: ScreenFrameSource {
         stream != nil
     }
 
+    /// 线程安全同步读取当前流世代/显示器；teardown/流中断时发布 nil。
+    nonisolated public var currentCaptureIdentity: CaptureIdentity? {
+        identityBox.get()
+    }
+
     public func latestFrame(maxAge: TimeInterval?) async -> StreamFrame? {
-        await buffer.latest(maxAge: maxAge, now: clock.now())
+        guard let identity = currentCaptureIdentity else { return nil }
+        return await buffer.latest(maxAge: maxAge, now: clock.now(), identity: identity)
     }
 
     public func nextFrame(after sequence: UInt64, minTimestamp: Date?, timeout: TimeInterval) async -> StreamFrame? {
-        await buffer.nextFrame(after: sequence, minTimestamp: minTimestamp, timeout: timeout, clock: clock)
+        guard let identity = currentCaptureIdentity else { return nil }
+        return await buffer.nextFrame(after: sequence, minTimestamp: minTimestamp, timeout: timeout, clock: clock, identity: identity)
     }
 
     public func currentDisplayID() -> CGDirectDisplayID? {
@@ -397,10 +492,16 @@ public actor ContinuousScreenCapture: ScreenFrameSource {
     private func teardownCurrentStream() async {
         let oldStream = stream
         let oldProxy = outputProxy
+        let hadStream = oldStream != nil || oldProxy != nil
         stream = nil
         outputProxy = nil
         currentDisplay = nil
         generation &+= 1
+        await buffer.removeAll()
+        await buffer.setIdentity(nil)
+        if hadStream, self.stream == nil {
+            publishIdentity(nil)
+        }
         if let oldStream, let oldProxy {
             do {
                 try oldStream.removeStreamOutput(oldProxy, type: .screen)
@@ -490,9 +591,17 @@ public actor ContinuousScreenCapture: ScreenFrameSource {
         let gen = generation
         let queue = DispatchQueue(label: "io.github.cleanroom.skydive-re.continuous.\(gen)")
         let proxy = StreamOutputProxy(queue: queue)
+        let mailbox = LatestPendingMailbox<SampleEnvelope>()
         proxy.onSample = { [weak self] sampleBuffer in
             guard let self else { return }
-            Task { await self.handleSampleBuffer(sampleBuffer, generation: gen) }
+            if mailbox.offer(SampleEnvelope(sampleBuffer: sampleBuffer, generation: gen)) {
+                Task { [weak self] in
+                    guard let self else { return }
+                    while let item = mailbox.next() {
+                        await self.handleSampleBuffer(item.sampleBuffer, generation: item.generation)
+                    }
+                }
+            }
         }
         proxy.onStop = { [weak self] error in
             guard let self else { return }
@@ -516,6 +625,11 @@ public actor ContinuousScreenCapture: ScreenFrameSource {
         self.outputProxy = proxy
         self.currentDisplay = display
         self.changeDetector = FrameChangeDetector(threshold: self.config.changeThreshold)
+        didLogInvalidPTS = false
+        let identity = CaptureIdentity(generation: gen, displayID: display.displayID)
+        await buffer.setIdentity(identity)
+        guard gen == generation, self.stream != nil else { return }
+        publishIdentity(identity)
     }
 
     // MARK: - 帧处理
@@ -524,7 +638,19 @@ public actor ContinuousScreenCapture: ScreenFrameSource {
         guard gen == generation, stream != nil, let display = currentDisplay else { return }
         guard sampleBuffer.isValid, CMSampleBufferDataIsReady(sampleBuffer),
               let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let capturedAt = clock.now()
+        let processedAt = clock.now()
+        let presentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let hostNow = CMClockGetTime(CMClockGetHostTimeClock())
+        let timestamps = StreamFrameTimestamps.resolve(
+            presentationTime: presentationTime,
+            hostNow: hostNow,
+            wallNow: processedAt
+        )
+        if timestamps.presentationTimeSeconds == nil, !didLogInvalidPTS {
+            didLogInvalidPTS = true
+            onLog?("连续抓屏样本 PTS 无效或非有限，capturedAt 回退处理时刻")
+        }
+        let capturedAt = timestamps.capturedAt
         let cursor = ScreenCaptureService.pointerLocation()
         let displays = ScreenCaptureService.onlineDisplays()
         let nextSequence = sequence + 1
@@ -535,11 +661,16 @@ public actor ContinuousScreenCapture: ScreenFrameSource {
             cursor: cursor,
             displays: displays,
             capturedAt: capturedAt,
+            processedAt: processedAt,
+            presentationTimeSeconds: timestamps.presentationTimeSeconds,
+            displayGeneration: gen,
+            displayID: display.displayID,
             sequence: nextSequence,
             ciContext: ciContext,
             detector: &changeDetector
         )
         guard let frame else { return }
+        guard gen == generation, stream != nil, currentDisplay?.displayID == display.displayID else { return }
         sequence = nextSequence
         await buffer.insert(frame)
     }
@@ -551,6 +682,10 @@ public actor ContinuousScreenCapture: ScreenFrameSource {
         cursor: CGPoint,
         displays: [DisplayInfo],
         capturedAt: Date,
+        processedAt: Date,
+        presentationTimeSeconds: Double?,
+        displayGeneration: UInt64,
+        displayID: CGDirectDisplayID,
         sequence: UInt64,
         ciContext: CIContext,
         detector: inout FrameChangeDetector
@@ -594,7 +729,11 @@ public actor ContinuousScreenCapture: ScreenFrameSource {
             display: display,
             capturedAt: capturedAt,
             changed: change.changed,
-            changeDifference: change.difference
+            changeDifference: change.difference,
+            displayGeneration: displayGeneration,
+            displayID: displayID,
+            processedAt: processedAt,
+            presentationTimeSeconds: presentationTimeSeconds
         )
     }
 
@@ -605,12 +744,28 @@ public actor ContinuousScreenCapture: ScreenFrameSource {
         stream = nil
         outputProxy = nil
         currentDisplay = nil
+        generation &+= 1
+        await buffer.removeAll()
+        await buffer.setIdentity(nil)
+        if self.stream == nil {
+            publishIdentity(nil)
+        }
         if let oldStream, let oldProxy {
             try? oldStream.removeStreamOutput(oldProxy, type: .screen)
         }
         lastError = error.localizedDescription
         onLog?("SCStream 中断：\(error.localizedDescription)，将回退单帧抓屏")
     }
+
+    private func publishIdentity(_ newIdentity: CaptureIdentity?) {
+        identityBox.set(newIdentity)
+        onIdentityChange?(newIdentity)
+    }
+}
+
+private struct SampleEnvelope: @unchecked Sendable {
+    let sampleBuffer: CMSampleBuffer
+    let generation: UInt64
 }
 
 /// SCStream 回调代理：把 sample buffer / 停止事件转发给 actor，避免 actor 直接继承 NSObject。
@@ -647,6 +802,84 @@ public enum CaptureSource: String, Sendable {
     }
 }
 
+/// 把 SCStream 样本的主机时钟 PTS 换算为 wall-clock 采集时刻；无效/非有限时回退处理时刻并标记 nil。
+public enum StreamFrameTimestamps {
+    public static func resolve(
+        presentationTime: CMTime,
+        hostNow: CMTime,
+        wallNow: Date
+    ) -> (capturedAt: Date, presentationTimeSeconds: Double?) {
+        let ptsSeconds = CMTimeGetSeconds(presentationTime)
+        let hostSeconds = CMTimeGetSeconds(hostNow)
+        guard presentationTime.isValid,
+              !presentationTime.isIndefinite,
+              presentationTime.value >= 0,
+              ptsSeconds.isFinite,
+              ptsSeconds >= 0,
+              hostNow.isValid,
+              !hostNow.isIndefinite,
+              hostSeconds.isFinite else {
+            return (wallNow, nil)
+        }
+        let latency = hostSeconds - ptsSeconds
+        guard latency.isFinite else {
+            return (wallNow, nil)
+        }
+        return (wallNow.addingTimeInterval(-latency), ptsSeconds)
+    }
+}
+
+public enum FreshnessDecision: Equatable, Sendable {
+    case fresh
+    case stale(reason: String)
+}
+
+/// 执行前帧新鲜度策略：当前世代、显示器与采集年龄（严格大于 maxAgeSeconds 视为过期）。
+public struct FrameFreshnessPolicy: Equatable, Sendable {
+    public static let defaultMaxAgeSeconds: TimeInterval = 10.0
+
+    public let maxAgeSeconds: TimeInterval
+
+    public init(maxAgeSeconds: TimeInterval = FrameFreshnessPolicy.defaultMaxAgeSeconds) {
+        let normalized = maxAgeSeconds.isFinite ? maxAgeSeconds : FrameFreshnessPolicy.defaultMaxAgeSeconds
+        self.maxAgeSeconds = max(0, normalized)
+    }
+
+    public func evaluate(token: FrameToken, current: CaptureIdentity?, now: Date) -> FreshnessDecision {
+        guard let current else {
+            return .stale(reason: "无法确认当前显示器世代")
+        }
+        if token.displayGeneration != current.generation {
+            return .stale(reason: "显示器世代已变化")
+        }
+        if token.displayID != current.displayID {
+            return .stale(reason: "截图显示器与当前流不一致")
+        }
+        let age = now.timeIntervalSince(token.capturedAt)
+        if age > maxAgeSeconds {
+            return .stale(reason: "截图已过期（\(String(format: "%.1f", age))s）")
+        }
+        return .fresh
+    }
+}
+
+/// 线程安全的当前显示器世代/ID 持有盒，供执行器同步闭包读取。
+public final class FrameFreshnessMonitor: @unchecked Sendable {
+    private let box: LockedBox<CaptureIdentity?>
+
+    public init(_ identity: CaptureIdentity? = nil) {
+        self.box = LockedBox(identity)
+    }
+
+    public func update(_ identity: CaptureIdentity?) {
+        box.set(identity)
+    }
+
+    public func current() -> CaptureIdentity? {
+        box.get()
+    }
+}
+
 public struct AcquiredFrame: Sendable {
     public let image: CapturedImage
     public let source: CaptureSource
@@ -654,13 +887,42 @@ public struct AcquiredFrame: Sendable {
     public let sequence: UInt64
     public let changed: Bool
     public let changeDifference: Double
+    public let displayGeneration: UInt64
+    public let displayID: CGDirectDisplayID
+    public let processedAt: Date
+    public let presentationTimeSeconds: Double?
 
-    public init(image: CapturedImage, source: CaptureSource, sequence: UInt64, changed: Bool, changeDifference: Double) {
+    public init(
+        image: CapturedImage,
+        source: CaptureSource,
+        sequence: UInt64,
+        changed: Bool,
+        changeDifference: Double,
+        displayGeneration: UInt64 = 0,
+        displayID: CGDirectDisplayID? = nil,
+        processedAt: Date? = nil,
+        presentationTimeSeconds: Double? = nil
+    ) {
         self.image = image
         self.source = source
         self.sequence = sequence
         self.changed = changed
         self.changeDifference = changeDifference
+        self.displayGeneration = displayGeneration
+        self.displayID = displayID ?? image.displayID
+        self.processedAt = processedAt ?? image.capturedAt
+        self.presentationTimeSeconds = presentationTimeSeconds
+    }
+
+    public var token: FrameToken {
+        FrameToken(
+            sequence: sequence,
+            displayGeneration: displayGeneration,
+            displayID: displayID,
+            capturedAt: image.capturedAt,
+            processedAt: processedAt,
+            source: source
+        )
     }
 }
 
@@ -681,6 +943,7 @@ public actor TaskFrameSampler {
 
     private var continuousAvailable = false
     private var lastStreamSequence: UInt64 = 0
+    private var lastStreamIdentity: CaptureIdentity?
     private var lastStreamFailure: String?
 
     public init(
@@ -699,6 +962,7 @@ public actor TaskFrameSampler {
 
     public var streamFailureReason: String? { lastStreamFailure }
     public var isContinuousAvailable: Bool { continuousAvailable }
+    public var lastCaptureIdentity: CaptureIdentity? { lastStreamIdentity }
 
     @discardableResult
     public func startContinuous() async -> Bool {
@@ -719,33 +983,45 @@ public actor TaskFrameSampler {
         continuousAvailable = false
     }
 
+    /// 动作完成时读取流的最新序号，供下一轮 minSequence 使用（不等待新帧）。
+    public func currentStreamSequence() async -> UInt64 {
+        guard continuousAvailable else { return lastStreamSequence }
+        let expectedIdentity = source.currentCaptureIdentity
+        if let latest = await source.latestFrame(maxAge: nil),
+           matchesIdentity(latest, expected: expectedIdentity) {
+            lastStreamSequence = max(lastStreamSequence, latest.sequence)
+            lastStreamIdentity = CaptureIdentity(
+                generation: latest.displayGeneration,
+                displayID: latest.displayID
+            )
+        }
+        return lastStreamSequence
+    }
+
     /// 首轮/无缓存帧：取新鲜流帧 -> 等首帧 -> 回退单帧抓屏。
-    /// minSequence 非空时只接受序号严格更新的流帧（跳过等帧后的下一轮必须看到动作之后的新画面）。
-    public func acquireInitialFrame(maxAge: TimeInterval = 1.0, timeout: TimeInterval = 0.75, minSequence: UInt64? = nil) async throws -> AcquiredFrame {
+    /// 流帧必须匹配当前世代/显示器，且满足序号严格更新与 `capturedAt >= minTimestamp`。
+    public func acquireInitialFrame(
+        maxAge: TimeInterval = 1.0,
+        timeout: TimeInterval = 0.75,
+        minSequence: UInt64? = nil,
+        minTimestamp: Date? = nil
+    ) async throws -> AcquiredFrame {
         if continuousAvailable {
+            let expectedIdentity = source.currentCaptureIdentity
             if let latest = await source.latestFrame(maxAge: maxAge),
-               minSequence == nil || latest.sequence > minSequence! {
-                lastStreamSequence = max(lastStreamSequence, latest.sequence)
-                return AcquiredFrame(
-                    image: latest.image,
-                    source: .continuousStream,
-                    sequence: latest.sequence,
-                    changed: latest.changed,
-                    changeDifference: latest.changeDifference
-                )
+               (minSequence == nil || latest.sequence > minSequence!),
+               (minTimestamp == nil || latest.capturedAt >= minTimestamp!),
+               matchesIdentity(latest, expected: expectedIdentity) {
+                return recordStreamFrame(latest)
             }
             let nextCursor = max(lastStreamSequence, minSequence ?? 0)
             if timeout > 0,
-               let next = await source.nextFrame(after: nextCursor, minTimestamp: nil, timeout: timeout),
-               next.sequence > nextCursor {
-                lastStreamSequence = max(lastStreamSequence, next.sequence)
-                return AcquiredFrame(
-                    image: next.image,
-                    source: .continuousStream,
-                    sequence: next.sequence,
-                    changed: next.changed,
-                    changeDifference: next.changeDifference
-                )
+               let next = await source.nextFrame(after: nextCursor, minTimestamp: minTimestamp, timeout: timeout),
+               next.sequence > nextCursor,
+               (minTimestamp == nil || next.capturedAt >= minTimestamp!),
+               clock.now().timeIntervalSince(next.capturedAt) <= maxAge,
+               matchesIdentity(next, expected: expectedIdentity) {
+                return recordStreamFrame(next)
             }
             let active = await source.isActive()
             if !active {
@@ -753,12 +1029,37 @@ public actor TaskFrameSampler {
                 if lastStreamFailure == nil { lastStreamFailure = "连续抓屏流已中断" }
             }
         }
+        let captureStart = clock.now()
         let image = try await fallback.captureSingleFrame(
             request: request,
             maxLongEdge: config.maxLongEdge,
             jpegQuality: config.jpegQuality
         )
-        return await makeFallbackFrame(image: image, changed: true, difference: 0)
+        let normalizedImage: CapturedImage
+        if image.capturedAt < captureStart {
+            let capturedAt = max(clock.now(), captureStart)
+            normalizedImage = CapturedImage(
+                jpegData: image.jpegData,
+                pixelWidth: image.pixelWidth,
+                pixelHeight: image.pixelHeight,
+                originalWidth: image.originalWidth,
+                originalHeight: image.originalHeight,
+                displayID: image.displayID,
+                displayBounds: image.displayBounds,
+                capturedAt: capturedAt,
+                fingerprint: image.fingerprint,
+                displayUUID: image.displayUUID,
+                displayScale: image.displayScale,
+                displayPixelWidth: image.displayPixelWidth,
+                displayPixelHeight: image.displayPixelHeight,
+                cursorLocation: image.cursorLocation,
+                cursorDisplayID: image.cursorDisplayID,
+                cursorOnSelectedDisplay: image.cursorOnSelectedDisplay
+            )
+        } else {
+            normalizedImage = image
+        }
+        return await makeFallbackFrame(image: normalizedImage, changed: true, difference: 0)
     }
 
     /// 动作后等待新画面：优先流帧（须晚于 settle 且指纹变化），超时/中断回退单帧抓屏。
@@ -768,6 +1069,7 @@ public actor TaskFrameSampler {
         timeout: TimeInterval = 2.0,
         settle: TimeInterval? = nil,
         threshold: Double? = nil,
+        minTimestamp: Date? = nil,
         interruptCheck: (@Sendable () -> Bool)? = nil
     ) async -> FrameWaitOutcome {
         let effectiveThreshold = threshold ?? config.changeThreshold
@@ -776,6 +1078,7 @@ public actor TaskFrameSampler {
         let start = clock.now()
         let deadline = start.addingTimeInterval(max(0, timeout))
         let settleUntil = start.addingTimeInterval(effectiveSettle)
+        let effectiveMinTimestamp = minTimestamp.map { max($0, settleUntil) } ?? settleUntil
 
         if continuousAvailable {
             var cursorSequence = previous.sequence
@@ -786,17 +1089,20 @@ public actor TaskFrameSampler {
                 // 以 ≤50ms 分片轮询，保证新 steering/取消能即时唤醒；真实帧缓冲/超时仍推进时钟。
                 let slice = min(remaining, 0.05)
                 let callStart = clock.now()
-                let frame = await source.nextFrame(after: cursorSequence, minTimestamp: settleUntil, timeout: slice)
+                let expectedIdentity = source.currentCaptureIdentity
+                let frame = await source.nextFrame(after: cursorSequence, minTimestamp: effectiveMinTimestamp, timeout: slice)
                 let progressed = clock.now() > callStart
                 if let frame {
-                    if frame.sequence <= cursorSequence {
-                        // 分片超时只拿到旧帧：继续等待直到 deadline；若无时钟推进（离线 fake）则退出避免空转。
+                    let valid = frame.sequence > cursorSequence
+                        && frame.capturedAt >= effectiveMinTimestamp
+                        && matchesIdentity(frame, expected: expectedIdentity)
+                    if !valid {
+                        // 分片超时只拿到旧帧/旧世代帧：继续等待直到 deadline；若无时钟推进（离线 fake）则退出避免空转。
                         if !progressed || remaining <= 0.05 { break }
                         continue
                     }
                     cursorSequence = frame.sequence
-                    lastStreamSequence = max(lastStreamSequence, frame.sequence)
-                    if frame.capturedAt < settleUntil { continue }
+                    let acquired = recordStreamFrame(frame)
                     let diff = reference.meanAbsoluteDifference(to: frame.image.fingerprint)
                     if frame.image.fingerprint.isChanged(comparedTo: reference, threshold: effectiveThreshold) {
                         return .changed(AcquiredFrame(
@@ -804,7 +1110,11 @@ public actor TaskFrameSampler {
                             source: .continuousStream,
                             sequence: frame.sequence,
                             changed: true,
-                            changeDifference: diff
+                            changeDifference: diff,
+                            displayGeneration: acquired.displayGeneration,
+                            displayID: acquired.displayID,
+                            processedAt: acquired.processedAt,
+                            presentationTimeSeconds: acquired.presentationTimeSeconds
                         ))
                     }
                     if remaining <= 0.05 { break }
@@ -828,14 +1138,39 @@ public actor TaskFrameSampler {
         }
         if Task.isCancelled || interruptCheck?() == true { return .interrupted }
         do {
+            let captureStart = clock.now()
             let image = try await fallback.captureSingleFrame(
                 request: request,
                 maxLongEdge: config.maxLongEdge,
                 jpegQuality: config.jpegQuality
             )
-            let diff = reference.meanAbsoluteDifference(to: image.fingerprint)
-            let changed = image.fingerprint.isChanged(comparedTo: reference, threshold: effectiveThreshold)
-            let acquired = await makeFallbackFrame(image: image, changed: changed, difference: diff)
+            let normalizedImage: CapturedImage
+            if image.capturedAt < captureStart {
+                let capturedAt = max(clock.now(), captureStart)
+                normalizedImage = CapturedImage(
+                    jpegData: image.jpegData,
+                    pixelWidth: image.pixelWidth,
+                    pixelHeight: image.pixelHeight,
+                    originalWidth: image.originalWidth,
+                    originalHeight: image.originalHeight,
+                    displayID: image.displayID,
+                    displayBounds: image.displayBounds,
+                    capturedAt: capturedAt,
+                    fingerprint: image.fingerprint,
+                    displayUUID: image.displayUUID,
+                    displayScale: image.displayScale,
+                    displayPixelWidth: image.displayPixelWidth,
+                    displayPixelHeight: image.displayPixelHeight,
+                    cursorLocation: image.cursorLocation,
+                    cursorDisplayID: image.cursorDisplayID,
+                    cursorOnSelectedDisplay: image.cursorOnSelectedDisplay
+                )
+            } else {
+                normalizedImage = image
+            }
+            let diff = reference.meanAbsoluteDifference(to: normalizedImage.fingerprint)
+            let changed = normalizedImage.fingerprint.isChanged(comparedTo: reference, threshold: effectiveThreshold)
+            let acquired = await makeFallbackFrame(image: normalizedImage, changed: changed, difference: diff)
             return changed ? .changed(acquired) : .unchanged(acquired)
         } catch {
             return .failed(error.localizedDescription)
@@ -843,15 +1178,58 @@ public actor TaskFrameSampler {
     }
 
     private func makeFallbackFrame(image: CapturedImage, changed: Bool, difference: Double) async -> AcquiredFrame {
-        if continuousAvailable, let latest = await source.latestFrame(maxAge: nil), latest.sequence > lastStreamSequence {
-            lastStreamSequence = latest.sequence
+        var identity: CaptureIdentity?
+        if continuousAvailable {
+            let expectedIdentity = source.currentCaptureIdentity
+            if let latest = await source.latestFrame(maxAge: nil),
+               matchesIdentity(latest, expected: expectedIdentity) {
+                lastStreamSequence = max(lastStreamSequence, latest.sequence)
+                let frameIdentity = CaptureIdentity(
+                    generation: latest.displayGeneration,
+                    displayID: latest.displayID
+                )
+                lastStreamIdentity = frameIdentity
+                identity = frameIdentity
+            } else if let expectedIdentity {
+                identity = expectedIdentity
+            }
         }
+        let resolvedIdentity = identity ?? CaptureIdentity(generation: 0, displayID: image.displayID)
+        lastStreamIdentity = resolvedIdentity
         return AcquiredFrame(
             image: image,
             source: .screenshotFallback,
             sequence: lastStreamSequence,
             changed: changed,
-            changeDifference: difference
+            changeDifference: difference,
+            displayGeneration: resolvedIdentity.generation,
+            displayID: resolvedIdentity.displayID,
+            processedAt: clock.now(),
+            presentationTimeSeconds: nil
         )
+    }
+
+    private func recordStreamFrame(_ frame: StreamFrame) -> AcquiredFrame {
+        lastStreamSequence = max(lastStreamSequence, frame.sequence)
+        lastStreamIdentity = CaptureIdentity(
+            generation: frame.displayGeneration,
+            displayID: frame.displayID
+        )
+        return AcquiredFrame(
+            image: frame.image,
+            source: .continuousStream,
+            sequence: frame.sequence,
+            changed: frame.changed,
+            changeDifference: frame.changeDifference,
+            displayGeneration: frame.displayGeneration,
+            displayID: frame.displayID,
+            processedAt: frame.processedAt,
+            presentationTimeSeconds: frame.presentationTimeSeconds
+        )
+    }
+
+    private func matchesIdentity(_ frame: StreamFrame, expected: CaptureIdentity?) -> Bool {
+        guard let expected else { return true }
+        return frame.displayGeneration == expected.generation && frame.displayID == expected.displayID
     }
 }

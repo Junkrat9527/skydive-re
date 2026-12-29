@@ -169,6 +169,16 @@ public struct WorkspaceState: Codable, Equatable, Sendable {
     }
 }
 
+/// 工作区权威源的变更事件：镜像层订阅后同步 SQLite `tasks`/`note_files`。
+public enum WorkspaceMutation: Equatable, Sendable {
+    case taskUpsert(TaskRecord)
+    case taskDelete(UUID)
+    case tasksClear
+    case noteUpsert(NoteRecord)
+    case noteDelete(UUID)
+    case notesReload([NoteRecord])
+}
+
 /// 本地任务/笔记/反馈/审计持久化（JSON 原子写 + 笔记 Markdown 文件库；不含截图与密钥）。
 public final class WorkspaceStore {
     public let path: String
@@ -176,6 +186,8 @@ public final class WorkspaceStore {
     public let notesStore: NotesFileStore
     public let checkpointStore: TaskCheckpointStore
     private let queue = DispatchQueue(label: "io.github.cleanroom.skydive-re.workspace")
+    private let observerLock = NSLock()
+    private var mutationHandler: ((WorkspaceMutation) -> Void)?
     private var state: WorkspaceState
 
     public static let maxTasks = 200
@@ -324,30 +336,63 @@ public final class WorkspaceStore {
         queue.sync { state }
     }
 
+    /// 线程安全的变更订阅（事件在队列锁释放后派发，订阅者可安全回到 workspace 读取快照）。
+    public var onMutation: ((WorkspaceMutation) -> Void)? {
+        get {
+            observerLock.lock()
+            defer { observerLock.unlock() }
+            return mutationHandler
+        }
+        set {
+            observerLock.lock()
+            mutationHandler = newValue
+            observerLock.unlock()
+        }
+    }
+
+    private func notifyMutation(_ mutations: [WorkspaceMutation]) {
+        guard !mutations.isEmpty else { return }
+        observerLock.lock()
+        let handler = mutationHandler
+        observerLock.unlock()
+        guard let handler else { return }
+        for mutation in mutations { handler(mutation) }
+    }
+
     // MARK: - 任务
 
     @discardableResult
     public func addTask(_ record: TaskRecord) -> TaskRecord {
-        queue.sync {
+        let (result, mutations): (TaskRecord, [WorkspaceMutation]) = queue.sync {
+            let before = Set(state.tasks.map(\.id))
             state.tasks.insert(record, at: 0)
             if state.tasks.count > WorkspaceStore.maxTasks {
                 state.tasks = Array(state.tasks.prefix(WorkspaceStore.maxTasks))
             }
             persist()
-            return record
+            let after = Set(state.tasks.map(\.id))
+            var events: [WorkspaceMutation] = [.taskUpsert(record)]
+            for id in before.subtracting(after) {
+                events.append(.taskDelete(id))
+            }
+            return (record, events)
         }
+        notifyMutation(mutations)
+        return result
     }
 
     @discardableResult
     public func updateTask(id: UUID, mutate: (inout TaskRecord) -> Void) -> TaskRecord? {
-        queue.sync {
-            guard let index = state.tasks.firstIndex(where: { $0.id == id }) else { return nil }
+        let (result, mutations): (TaskRecord?, [WorkspaceMutation]) = queue.sync {
+            guard let index = state.tasks.firstIndex(where: { $0.id == id }) else { return (nil, []) }
             mutate(&state.tasks[index])
             state.tasks[index].updatedAt = Date()
             let updated = state.tasks[index]
             persist()
-            return updated
+            return (updated, [.taskUpsert(updated)])
         }
+        notifyMutation(mutations)
+        return result
     }
 
     public func task(id: UUID) -> TaskRecord? {
@@ -355,32 +400,40 @@ public final class WorkspaceStore {
     }
 
     public func deleteTask(id: UUID) {
-        queue.sync {
+        let mutations: [WorkspaceMutation] = queue.sync {
+            var events: [WorkspaceMutation] = [.taskDelete(id)]
             // 清理关联笔记的 taskID 与任务 checkpoint。
             for idx in state.notes.indices where state.notes[idx].taskID == id {
                 state.notes[idx].taskID = nil
                 if let saved = try? notesStore.setTaskAssociation(id: state.notes[idx].id, taskID: nil) {
                     state.notes[idx] = saved
                 }
+                events.append(.noteUpsert(state.notes[idx]))
             }
             state.tasks.removeAll { $0.id == id }
             checkpointStore.remove(forTaskID: id)
             persist()
+            return events
         }
+        notifyMutation(mutations)
     }
 
     public func clearTasks() {
-        queue.sync {
+        let mutations: [WorkspaceMutation] = queue.sync {
+            var events: [WorkspaceMutation] = [.tasksClear]
             for idx in state.notes.indices where state.notes[idx].taskID != nil {
                 state.notes[idx].taskID = nil
                 if let saved = try? notesStore.setTaskAssociation(id: state.notes[idx].id, taskID: nil) {
                     state.notes[idx] = saved
                 }
+                events.append(.noteUpsert(state.notes[idx]))
             }
             state.tasks.removeAll()
             checkpointStore.clear()
             persist()
+            return events
         }
+        notifyMutation(mutations)
     }
 
     public func tasks() -> [TaskRecord] {
@@ -396,7 +449,7 @@ public final class WorkspaceStore {
     /// 从磁盘重新读取 notes 目录并同步 state 镜像（用于外部编辑/损坏恢复）。
     @discardableResult
     public func reloadNotesFromDisk() -> [NoteRecord] {
-        queue.sync {
+        let (notes, mutations): ([NoteRecord], [WorkspaceMutation]) = queue.sync {
             let disk = notesStore.list()
             // 若目录被删空但 state 镜像有数据，尝试从镜像恢复文件（自愈）。
             if disk.isEmpty && !state.notes.isEmpty {
@@ -407,20 +460,24 @@ public final class WorkspaceStore {
                 if !restored.isEmpty {
                     state.notes = restored.sorted { $0.updatedAt > $1.updatedAt }
                     persist()
-                    return state.notes
+                    let current = state.notes
+                    return (current, [.notesReload(current)])
                 }
             }
             if state.notes != disk {
                 state.notes = disk
                 persist()
             }
-            return state.notes
+            let current = state.notes
+            return (current, [.notesReload(current)])
         }
+        notifyMutation(mutations)
+        return notes
     }
 
     @discardableResult
     public func addNote(_ note: NoteRecord = NoteRecord()) -> NoteRecord {
-        queue.sync {
+        let (result, mutations): (NoteRecord, [WorkspaceMutation]) = queue.sync {
             var record = note
             if let saved = try? notesStore.save(record) {
                 record = saved
@@ -429,10 +486,14 @@ public final class WorkspaceStore {
             }
             state.notes.removeAll { $0.id == record.id }
             state.notes.insert(record, at: 0)
-            enforceNoteLimit()
+            let removed = enforceNoteLimit()
             persist()
-            return record
+            var events: [WorkspaceMutation] = [.noteUpsert(record)]
+            for id in removed { events.append(.noteDelete(id)) }
+            return (record, events)
         }
+        notifyMutation(mutations)
+        return result
     }
 
     @discardableResult
@@ -442,7 +503,7 @@ public final class WorkspaceStore {
         taskID: UUID? = nil,
         includeInContext: Bool = false
     ) -> NoteRecord? {
-        queue.sync {
+        let (result, mutations): (NoteRecord?, [WorkspaceMutation]) = queue.sync {
             let now = Date()
             guard let created = try? notesStore.create(
                 title: title,
@@ -456,18 +517,27 @@ public final class WorkspaceStore {
                 var fallback = NoteRecord(title: title.isEmpty ? "新笔记" : title, body: body, updatedAt: now, taskID: taskID, includeInContext: includeInContext)
                 fallback.fileName = NotesFileStore.sanitizeFileName(fallback.title)
                 state.notes.insert(fallback, at: 0)
-                enforceNoteLimit()
+                let removed = enforceNoteLimit()
                 persist()
-                return fallback
+                var events: [WorkspaceMutation] = [.noteUpsert(fallback)]
+                for id in removed { events.append(.noteDelete(id)) }
+                return (fallback, events)
             }
             state.notes.insert(created, at: 0)
+            var events: [WorkspaceMutation] = [.noteUpsert(created)]
             if let tid = taskID {
                 _linkTaskRecord(taskID: tid, noteID: created.id)
+                if let linkedTask = state.tasks.first(where: { $0.id == tid }) {
+                    events.append(.taskUpsert(linkedTask))
+                }
             }
-            enforceNoteLimit()
+            let removed = enforceNoteLimit()
+            for id in removed { events.append(.noteDelete(id)) }
             persist()
-            return created
+            return (created, events)
         }
+        notifyMutation(mutations)
+        return result
     }
 
     public func note(id: UUID) -> NoteRecord? {
@@ -501,16 +571,16 @@ public final class WorkspaceStore {
 
     @discardableResult
     public func saveNote(id: UUID, title: String, body: String) -> NoteRecord? {
-        queue.sync {
+        let (result, mutations): (NoteRecord?, [WorkspaceMutation]) = queue.sync {
             guard let updated = try? notesStore.update(id: id, title: title, body: body) else {
                 // 文件层失败时回退内存更新（尽量不丢编辑）。
-                guard let index = state.notes.firstIndex(where: { $0.id == id }) else { return nil }
+                guard let index = state.notes.firstIndex(where: { $0.id == id }) else { return (nil, []) }
                 state.notes[index].title = title
                 state.notes[index].body = body
                 state.notes[index].updatedAt = Date()
                 let note = state.notes[index]
                 persist()
-                return note
+                return (note, [.noteUpsert(note)])
             }
             if let index = state.notes.firstIndex(where: { $0.id == id }) {
                 state.notes[index] = updated
@@ -518,8 +588,10 @@ public final class WorkspaceStore {
                 state.notes.insert(updated, at: 0)
             }
             persist()
-            return updated
+            return (updated, [.noteUpsert(updated)])
         }
+        notifyMutation(mutations)
+        return result
     }
 
     @discardableResult
@@ -529,16 +601,19 @@ public final class WorkspaceStore {
         body: String? = nil,
         includeInContext: Bool? = nil
     ) -> NoteRecord? {
-        queue.sync {
+        let (result, mutations): (NoteRecord?, [WorkspaceMutation]) = queue.sync {
             guard let updated = try? notesStore.update(id: id, title: title, body: body, includeInContext: includeInContext) else {
-                return saveNoteLocked(id: id, title: title, body: body, includeInContext: includeInContext)
+                let fallback = saveNoteLocked(id: id, title: title, body: body, includeInContext: includeInContext)
+                return (fallback, fallback.map { [.noteUpsert($0)] } ?? [])
             }
             if let index = state.notes.firstIndex(where: { $0.id == id }) {
                 state.notes[index] = updated
             }
             persist()
-            return updated
+            return (updated, [.noteUpsert(updated)])
         }
+        notifyMutation(mutations)
+        return result
     }
 
     private func saveNoteLocked(id: UUID, title: String?, body: String?, includeInContext: Bool?) -> NoteRecord? {
@@ -554,19 +629,22 @@ public final class WorkspaceStore {
 
     @discardableResult
     public func appendNote(id: UUID, text: String) -> NoteRecord? {
-        queue.sync {
-            guard let updated = try? notesStore.append(id: id, text: text) else { return nil }
+        let (result, mutations): (NoteRecord?, [WorkspaceMutation]) = queue.sync {
+            guard let updated = try? notesStore.append(id: id, text: text) else { return (nil, []) }
             if let index = state.notes.firstIndex(where: { $0.id == id }) {
                 state.notes[index] = updated
             }
             persist()
-            return updated
+            return (updated, [.noteUpsert(updated)])
         }
+        notifyMutation(mutations)
+        return result
     }
 
     public func deleteNote(id: UUID) {
-        queue.sync {
+        let mutations: [WorkspaceMutation] = queue.sync {
             let note = state.notes.first { $0.id == id }
+            let affectedTaskIDs = state.tasks.filter { $0.noteIDs.contains(id) }.map(\.id)
             _ = try? notesStore.delete(id: id)
             state.notes.removeAll { $0.id == id }
             for idx in state.tasks.indices {
@@ -577,16 +655,24 @@ public final class WorkspaceStore {
                 cp.updatedAt = Date()
                 checkpointStore.save(cp)
             }
+            var events: [WorkspaceMutation] = [.noteDelete(id)]
+            for taskID in affectedTaskIDs {
+                if let task = state.tasks.first(where: { $0.id == taskID }) {
+                    events.append(.taskUpsert(task))
+                }
+            }
             persist()
+            return events
         }
+        notifyMutation(mutations)
     }
 
     // MARK: - 笔记 ↔ 任务关联
 
     @discardableResult
     public func linkNote(noteID: UUID, taskID: UUID) -> Bool {
-        queue.sync {
-            guard state.notes.contains(where: { $0.id == noteID }) else { return false }
+        let (result, mutations): (Bool, [WorkspaceMutation]) = queue.sync {
+            guard state.notes.contains(where: { $0.id == noteID }) else { return (false, []) }
             if let saved = try? notesStore.setTaskAssociation(id: noteID, taskID: taskID) {
                 if let idx = state.notes.firstIndex(where: { $0.id == noteID }) {
                     state.notes[idx] = saved
@@ -604,15 +690,25 @@ public final class WorkspaceStore {
                 }
             }
             persist()
-            return true
+            var events: [WorkspaceMutation] = []
+            if let note = state.notes.first(where: { $0.id == noteID }) {
+                events.append(.noteUpsert(note))
+            }
+            if let task = state.tasks.first(where: { $0.id == taskID }) {
+                events.append(.taskUpsert(task))
+            }
+            return (true, events)
         }
+        notifyMutation(mutations)
+        return result
     }
 
     @discardableResult
     public func unlinkNote(noteID: UUID) -> Bool {
-        queue.sync {
-            guard let note = state.notes.first(where: { $0.id == noteID }) else { return false }
+        let (result, mutations): (Bool, [WorkspaceMutation]) = queue.sync {
+            guard let note = state.notes.first(where: { $0.id == noteID }) else { return (false, []) }
             let oldTask = note.taskID
+            let affectedTaskIDs = state.tasks.filter { $0.noteIDs.contains(noteID) }.map(\.id)
             if let saved = try? notesStore.setTaskAssociation(id: noteID, taskID: nil) {
                 if let idx = state.notes.firstIndex(where: { $0.id == noteID }) {
                     state.notes[idx] = saved
@@ -637,12 +733,23 @@ public final class WorkspaceStore {
                 }
             }
             persist()
-            return true
+            var events: [WorkspaceMutation] = []
+            if let updatedNote = state.notes.first(where: { $0.id == noteID }) {
+                events.append(.noteUpsert(updatedNote))
+            }
+            for taskID in affectedTaskIDs {
+                if let task = state.tasks.first(where: { $0.id == taskID }) {
+                    events.append(.taskUpsert(task))
+                }
+            }
+            return (true, events)
         }
+        notifyMutation(mutations)
+        return result
     }
 
     public func setNoteIncludeInContext(id: UUID, include: Bool) {
-        queue.sync {
+        let mutations: [WorkspaceMutation] = queue.sync {
             if let saved = try? notesStore.setIncludeInContext(id: id, include: include) {
                 if let idx = state.notes.firstIndex(where: { $0.id == id }) {
                     state.notes[idx] = saved
@@ -652,7 +759,12 @@ public final class WorkspaceStore {
                 state.notes[idx].updatedAt = Date()
             }
             persist()
+            if let note = state.notes.first(where: { $0.id == id }) {
+                return [.noteUpsert(note)]
+            }
+            return []
         }
+        notifyMutation(mutations)
     }
 
     public func notes(forTaskID taskID: UUID) -> [NoteRecord] {
@@ -699,11 +811,14 @@ public final class WorkspaceStore {
         }
     }
 
-    private func enforceNoteLimit() {
+    private func enforceNoteLimit() -> [UUID] {
+        var removedIDs: [UUID] = []
         while state.notes.count > WorkspaceStore.maxNotes {
             let removed = state.notes.removeLast()
+            removedIDs.append(removed.id)
             _ = try? notesStore.delete(id: removed.id)
         }
+        return removedIDs
     }
 
     // MARK: - Composer 草稿

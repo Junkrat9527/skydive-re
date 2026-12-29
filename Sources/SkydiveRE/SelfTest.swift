@@ -5,6 +5,7 @@ import CoreMedia
 import AVFoundation
 import Carbon
 import Network
+import SQLite3
 import SkydiveRECore
 
 /// 离线自测（不访问网络、不抓屏、不注入）：`skydive-re selftest`
@@ -93,6 +94,7 @@ enum SelfTest {
         await testV051Slice1ParseAndStreamBoundaries()
         await testV051Slice2ExecutionAndTakeover()
         await testV051Slice3FramesAndCanvas()
+        testV051Slice4ReadonlyHistoryAndMirror()
         testSettingsLayoutAndModelEntry()
         testClientParityCommandsCanvasesRendering()
         testOfficialParityCanvasWindowsAndRendering()
@@ -13174,7 +13176,7 @@ enum SelfTest {
         let typeOutcome = ConversationRoundSummary.safeOutcomeSummary(for: .type(secretText), outcome: .executed("type \(secretText)"))
         checkEqual(typeOutcome, "已执行", "敏感动作结果摘要不泄露输入内容")
         let clipboardOutcome = ConversationRoundSummary.safeOutcomeSummary(for: .clipboardRead, outcome: .executed("clipboard_read -> secret-token"))
-        checkEqual(clipboardOutcome, "已执行", "剪贴板读取结果不进入会话摘要")
+        checkEqual(clipboardOutcome, "已执行：clipboard_read -> secret-token", "只读动作保留脱敏后的结果摘要")
         let noteSummary = ConversationRoundSummary.safeActionSummary(.noteWrite(id: "n1", title: "标题", body: secretText))
         check(!noteSummary.contains(secretText), "笔记写入摘要不包含正文")
         let clickOutcome = ConversationRoundSummary.safeOutcomeSummary(for: .click(x: 1, y: 2), outcome: .executed("click 屏幕(10,20)"))
@@ -15083,12 +15085,12 @@ enum SelfTest {
             let page0 = store.historyPage(sessionID: sessionA, limit: 1, offset: 0)
             checkEqual(page0.total, 2, "historyPage 统计 session 总数")
             checkEqual(page0.entries.count, 1, "historyPage limit=1 返回 1 条")
-            checkEqual(page0.entries.first?.kind, "task_start", "historyPage 返回 metadata kind")
+            checkEqual(page0.entries.first?.kind, "round_summary", "historyPage 返回最新条目（倒序）metadata kind")
             check(page0.hasMore, "historyPage 第一页 hasMore=true")
             checkEqual(page0.nextPage, 1, "historyPage 第一页 nextPage=1")
             checkEqual(page0.revision, rev2, "historyPage 返回当前 revision")
             let page1 = store.historyPage(sessionID: sessionA, limit: 1, offset: 1)
-            checkEqual(page1.entries.first?.text, "本轮摘要 A", "historyPage 第二页条目正确")
+            checkEqual(page1.entries.first?.text, "开始任务：演示", "historyPage 第二页条目正确")
             check(!page1.hasMore, "historyPage 末页 hasMore=false")
             check(page1.nextPage == nil, "historyPage 末页 nextPage=nil")
             try store.appendHistoryEntry(sessionID: "session-B", role: "user", kind: "task_start", text: "另一会话")
@@ -15099,7 +15101,7 @@ enum SelfTest {
             check(!boundedHistory.isEmpty && boundedHistory.count <= 40, "历史 prompt 摘录受 maxChars 限制")
             let reopened = try SQLiteLocalStore(path: dbPath)
             checkEqual(reopened.historyEntryCount(), 3, "重开已存在库保留历史条目")
-            checkEqual(reopened.historyPage(sessionID: sessionA, limit: 10, offset: 0).entries.last?.text, "本轮摘要 A", "重开库后 historyPage 正常")
+            checkEqual(reopened.historyPage(sessionID: sessionA, limit: 10, offset: 0).entries.last?.text, "开始任务：演示", "重开库后 historyPage 正常")
             checkEqual(reopened.schemaVersion(), 2, "重开库 schema 版本保持 2")
 
             // historyRequest 事件桥：真实分页/session/revision + 兼容字段。
@@ -15146,7 +15148,7 @@ enum SelfTest {
             check(report2.succeeded, "运行时追加后再次迁移成功")
             checkEqual(report2.totalInserted, 0, "再次迁移不重复插入")
             checkEqual(migrateStore.historyEntryCount(sessionID: migratedSession), migratedCountBefore + 1, "再次迁移保留运行时历史条目")
-            checkEqual(migrateStore.historyPage(sessionID: migratedSession, limit: 20, offset: 0).entries.last?.kind, "round_summary", "迁移+运行时条目按时间顺序可分页")
+            checkEqual(migrateStore.historyPage(sessionID: migratedSession, limit: 20, offset: 0).entries.first?.kind, "round_summary", "迁移+运行时条目按时间倒序可分页")
 
             // 2. 记忆：memoryUpdate/memoryUpdateChunk、updateID 幂等、baseRevision 冲突、任务状态事务应用。
             let memoryResponder = LocalEventResponder(store: store, notesDirectory: dir + "/notes")
@@ -17016,6 +17018,998 @@ enum SelfTest {
             !canvasPromptLine.contains("原样") && !canvasPromptLine.contains("直接作为屏幕点") && !canvasPromptLine.contains("截图坐标即屏幕坐标"),
             "OfficialPrompt canvas 行无按像素当屏幕点旧口径"
         )
+    }
+
+    private static func testV051Slice4ReadonlyHistoryAndMirror() {
+        // MARK: 1) 只读结果格式化：5 类只读动作、render 精确格式、ok/originalLength/truncated
+        let fakeKey = "sk-s4FakeKey1234567890ABCD"
+        let fakePassword = "s4FakePass987654321"
+        let actionCases: [(Action, String)] = [
+            (.inspect(query: "q"), "inspect"),
+            (.axQuery(spec: AXQuerySpec(role: "AXButton", title: "Save")), "ax_query"),
+            (.axActions(target: AXTargetSpec(elementID: 2)), "ax_actions"),
+            (.clipboardRead, "clipboard_read"),
+            (.noteRead(target: "n1"), "note_read")
+        ]
+        for (action, expectedName) in actionCases {
+            check(ReadOnlyResultFormatter.isReadOnlyAction(action), "s4 只读识别：\(expectedName)")
+            let observation = ReadOnlyResultFormatter.observe(action: action, outcome: .executed("detail-\(expectedName)"))
+            checkEqual(observation.actionName, expectedName, "s4 observe actionName=\(expectedName)")
+            check(observation.ok, "s4 observe executed ok=true：\(expectedName)")
+            check(!observation.truncated, "s4 observe 短文本不截断：\(expectedName)")
+            checkEqual(observation.originalLength, "detail-\(expectedName)".count, "s4 observe originalLength：\(expectedName)")
+            checkEqual(
+                observation.render(),
+                "command_result action=\(expectedName) ok=true truncated=false；summary=detail-\(expectedName)",
+                "s4 render 精确格式：\(expectedName)"
+            )
+        }
+        checkEqual(ReadOnlyResultFormatter.actionName(for: .type("x")), Action.type("x").name, "s4 非只读 actionName 回退 action.name")
+        let failedObs = ReadOnlyResultFormatter.observe(action: .inspect(query: nil), outcome: .failed("token=\(fakeKey) 失败"))
+        check(!failedObs.ok, "s4 failed 观测 ok=false")
+        check(failedObs.render().contains("ok=false"), "s4 failed render ok=false")
+        check(failedObs.summary.contains("[REDACTED]") && !failedObs.summary.contains(fakeKey), "s4 failed 错误文案也脱敏")
+        let blockedObs = ReadOnlyResultFormatter.observe(action: .axQuery(spec: AXQuerySpec(title: "Save")), outcome: .blocked("AX 权限不足：request failed password=\(fakePassword)"))
+        check(!blockedObs.ok, "s4 blocked 观测 ok=false")
+        check(blockedObs.summary.contains("[REDACTED]") && !blockedObs.summary.contains(fakePassword), "s4 blocked 错误文案脱敏")
+        let dryObs = ReadOnlyResultFormatter.observe(action: .clipboardRead, outcome: .dryRun("would clipboard_read"))
+        check(!dryObs.ok, "s4 dryRun 观测 ok=false")
+        check(dryObs.render().contains("ok=false"), "s4 dryRun render ok=false")
+        let stoppedObs = ReadOnlyResultFormatter.observe(action: .noteRead(target: "n1"), outcome: .stopped("stopped"))
+        check(!stoppedObs.ok, "s4 stopped 观测 ok=false")
+
+        // 脱敏规则 ①：键值（大小写不敏感、冒号/等号）
+        let kvSamples: [(String, String)] = [
+            ("api_key=abc123xyz", "abc123xyz"),
+            ("apiKey: abc123xyz", "abc123xyz"),
+            ("access_token=abc123xyz", "abc123xyz"),
+            ("refresh_token=abc123xyz", "abc123xyz"),
+            ("id_token=abc123xyz", "abc123xyz"),
+            ("token=abc123xyz", "abc123xyz"),
+            ("secret: abc123xyz", "abc123xyz"),
+            ("password=abc123xyz", "abc123xyz"),
+            ("passwd: abc123xyz", "abc123xyz"),
+            ("pwd=abc123xyz", "abc123xyz"),
+            ("authorization: Bearer abc123xyz", "abc123xyz"),
+            ("cookie: sid=abc123xyz", "abc123xyz"),
+            ("set-cookie: sid=abc123xyz; HttpOnly", "abc123xyz"),
+            ("TOKEN=abc123xyz", "abc123xyz"),
+            ("Password = abc123xyz", "abc123xyz")
+        ]
+        for (raw, secret) in kvSamples {
+            let redacted = ReadOnlyResultFormatter.redactSecrets(raw)
+            check(redacted.contains("[REDACTED]"), "s4 脱敏① 含 [REDACTED]：\(raw)")
+            check(!redacted.contains(secret), "s4 脱敏① 不含原值：\(raw)")
+        }
+        let kvTrailing = ReadOnlyResultFormatter.redactSecrets("token=abc123xyz and keep=1")
+        check(kvTrailing.contains("token=[REDACTED]") && kvTrailing.contains("and keep=1"), "s4 脱敏① 只替换值并保留后续文本")
+        // 脱敏规则 ②：Bearer / Basic
+        let bearer = ReadOnlyResultFormatter.redactSecrets("header Bearer abcdefgh1234567890 done")
+        check(bearer.contains("Bearer [REDACTED]") && !bearer.contains("abcdefgh1234567890") && bearer.contains(" done"), "s4 脱敏② Bearer → Bearer [REDACTED]")
+        let basic = ReadOnlyResultFormatter.redactSecrets("Basic dXNlcjpwYXNz")
+        check(basic.contains("Basic [REDACTED]") && !basic.contains("dXNlcjpwYXNz"), "s4 脱敏② Basic → Basic [REDACTED]")
+        // 脱敏规则 ③：常见 token 前缀 / JWT
+        let tokenSamples = [
+            "sk-abcdefghijkl123456",
+            "ghp_ABCDEFGHIJKLMNOPQRST",
+            "xoxb-1234567890-abcdef",
+            "AKIAABCDEFGHIJKLMNOP",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        ]
+        for token in tokenSamples {
+            let redacted = ReadOnlyResultFormatter.redactSecrets("value=\(token) end")
+            check(redacted.contains("[REDACTED]") && !redacted.contains(token) && redacted.contains("end"), "s4 脱敏③ token 前缀/JWT：\(token.prefix(10))")
+        }
+        // 脱敏规则 ④：URL 查询参数
+        let urlRaw = "https://example.com/cb?token=tok111&api_key=key222&access_token=acc333&password=pass444&keep=1"
+        let urlRedacted = ReadOnlyResultFormatter.redactSecrets(urlRaw)
+        for secret in ["tok111", "key222", "acc333", "pass444"] {
+            check(!urlRedacted.contains(secret), "s4 脱敏④ URL 参数不含原值：\(secret)")
+        }
+        check(
+            urlRedacted.contains("token=[REDACTED]")
+                && urlRedacted.contains("api_key=[REDACTED]")
+                && urlRedacted.contains("access_token=[REDACTED]")
+                && urlRedacted.contains("password=[REDACTED]"),
+            "s4 脱敏④ URL 四类参数均替换为 [REDACTED]"
+        )
+        check(urlRedacted.contains("keep=1"), "s4 脱敏④ 保留非敏感参数")
+        // 控制字符转义：保留可打印 Unicode
+        let escaped = ReadOnlyResultFormatter.escapeControlCharacters("a\nb\rc\td\u{0007}中文😀")
+        checkEqual(escaped, #"a\nb\rc\td\u0007中文😀"#, "s4 转义精确：\\n/\\r/\\t/C0 且保留中文与 emoji")
+        // 截断：≤800 不截断，>800 取前 799 + …，先脱敏再截断
+        let exact800 = String(repeating: "a", count: 800)
+        let noTruncate = ReadOnlyResultFormatter.truncateSummary(exact800)
+        checkEqual(noTruncate.text, exact800, "s4 800 字符不截断")
+        check(!noTruncate.truncated, "s4 800 字符 truncated=false")
+        let out801 = ReadOnlyResultFormatter.truncateSummary(String(repeating: "a", count: 801))
+        checkEqual(out801.text.count, 800, "s4 801 字符截断为 800")
+        check(out801.text.hasSuffix("…") && out801.text.hasPrefix(String(repeating: "a", count: 799)), "s4 801 字符取前 799 + …")
+        check(out801.truncated, "s4 801 字符 truncated=true")
+        let bigDetail = "token=\(fakeKey) " + String(repeating: "x", count: 900)
+        let bigObs = ReadOnlyResultFormatter.observe(action: .clipboardRead, outcome: .executed(bigDetail))
+        check(bigObs.truncated, "s4 转义后超 800 截断")
+        checkEqual(bigObs.summary.count, 800, "s4 截断后长度 800")
+        check(bigObs.summary.contains("[REDACTED]") && !bigObs.summary.contains(fakeKey), "s4 先脱敏再截断，不泄露假密钥")
+        checkEqual(bigObs.originalLength, bigDetail.count, "s4 originalLength 为脱敏前 detail.count")
+        let boundaryDetail = String(repeating: "b", count: 780) + " token=\(fakeKey) " + String(repeating: "c", count: 120)
+        let boundaryObs = ReadOnlyResultFormatter.observe(action: .noteRead(target: "n"), outcome: .executed(boundaryDetail))
+        check(boundaryObs.summary.contains("token=[REDACTED]") && !boundaryObs.summary.contains(fakeKey), "s4 脱敏先于截断不截坏脱敏标记")
+        check(boundaryObs.summary.count <= 800, "s4 脱敏后截断长度受 800 限制")
+        let escapeBoundary = String(repeating: "d", count: 798) + "\n" + "e"
+        let escapeBoundaryObs = ReadOnlyResultFormatter.observe(action: .inspect(query: nil), outcome: .executed(escapeBoundary))
+        checkEqual(escapeBoundaryObs.originalLength, 800, "s4 转义前 originalLength=800")
+        check(escapeBoundaryObs.truncated, "s4 转义后长度超 800 触发截断")
+        checkEqual(escapeBoundaryObs.summary.count, 800, "s4 转义后截断仍为 800")
+
+        // safeOutcomeSummary：只读保留脱敏单行摘要；写动作仍仅类别
+        let roOutcome = ConversationRoundSummary.safeOutcomeSummary(
+            for: .clipboardRead,
+            outcome: .executed("clipboard_read -> token=\(fakeKey) password=\(fakePassword)")
+        )
+        check(roOutcome.hasPrefix("已执行："), "s4 safeOutcomeSummary 只读保留类别前缀")
+        check(roOutcome.contains("[REDACTED]") && !roOutcome.contains(fakeKey) && !roOutcome.contains(fakePassword), "s4 safeOutcomeSummary 只读摘要脱敏")
+        let roMultiline = ConversationRoundSummary.safeOutcomeSummary(for: .inspect(query: nil), outcome: .executed("line1\nline2\tline3"))
+        check(!roMultiline.contains("\n") && !roMultiline.contains("\t"), "s4 safeOutcomeSummary 只读摘要合并为单行")
+        check(roMultiline.contains("line1 line2 line3"), "s4 safeOutcomeSummary 只读摘要保留内容")
+        let longRo = ConversationRoundSummary.safeOutcomeSummary(for: .noteRead(target: "x"), outcome: .executed(String(repeating: "长", count: 130)))
+        check(longRo.hasPrefix("已执行："), "s4 safeOutcomeSummary 长只读摘要保留类别前缀")
+        let longRoBody = String(longRo.dropFirst("已执行：".count))
+        checkEqual(longRoBody.count, 120, "s4 safeOutcomeSummary 只读 >120 截为 120 字符")
+        check(longRoBody.hasSuffix("…") && longRoBody.hasPrefix(String(repeating: "长", count: 119)), "s4 safeOutcomeSummary 只读取前 119 + …")
+        let blockedRo = ConversationRoundSummary.safeOutcomeSummary(for: .axQuery(spec: AXQuerySpec(title: "t")), outcome: .blocked("无权限"))
+        checkEqual(blockedRo, "被阻止：无权限", "s4 safeOutcomeSummary 只读 blocked 保留类别 + 摘要")
+        let failedRo = ConversationRoundSummary.safeOutcomeSummary(for: .axActions(target: nil), outcome: .failed("失败原因"))
+        checkEqual(failedRo, "失败：失败原因", "s4 safeOutcomeSummary 只读 failed 保留类别 + 摘要")
+        let emptyRo = ConversationRoundSummary.safeOutcomeSummary(for: .inspect(query: nil), outcome: .executed(""))
+        checkEqual(emptyRo, "已执行", "s4 safeOutcomeSummary 只读空摘要仅类别")
+        let sensitiveActions: [Action] = [
+            .type("secret-\(fakePassword)"),
+            .drawText(x: 1, y: 2, text: "secret-text", color: "red", size: 12),
+            .drawTextStyled(x: 1, y: 2, text: "secret-text", color: "red", size: 12, background: nil, alignment: "left", opacity: 1.0),
+            .clipboardWrite(text: "secret-clip"),
+            .noteWrite(id: nil, title: "标题", body: "secret-body"),
+            .noteAppend(target: "n1", text: "secret-append"),
+            .axSetValue(target: AXTargetSpec(elementID: 1), value: "secret-value")
+        ]
+        for action in sensitiveActions {
+            let executed = ConversationRoundSummary.safeOutcomeSummary(for: action, outcome: .executed("secret-detail \(fakePassword)"))
+            checkEqual(executed, "已执行", "s4 safeOutcomeSummary 写动作仅类别：\(action.name)")
+            let blocked = ConversationRoundSummary.safeOutcomeSummary(for: action, outcome: .blocked("secret-block"))
+            checkEqual(blocked, "被阻止", "s4 safeOutcomeSummary 写动作 blocked 仅类别：\(action.name)")
+            let failed = ConversationRoundSummary.safeOutcomeSummary(for: action, outcome: .failed("secret-fail"))
+            checkEqual(failed, "失败", "s4 safeOutcomeSummary 写动作 failed 仅类别：\(action.name)")
+        }
+
+        // appendCommandResult：role=user/kind=command_result，遵循既有上限，不含假密钥原文
+        var cmdConv = LocalConversation()
+        let renderedObservation = ReadOnlyResultFormatter.observe(action: .clipboardRead, outcome: .executed("clipboard_read -> token=\(fakeKey)")).render()
+        cmdConv.appendCommandResult(renderedObservation)
+        checkEqual(cmdConv.entries.count, 1, "s4 appendCommandResult 写入一条")
+        checkEqual(cmdConv.entries.first?.role, .user, "s4 command_result role=user")
+        checkEqual(cmdConv.entries.first?.kind, "command_result", "s4 command_result kind")
+        checkEqual(cmdConv.entries.first?.text, renderedObservation, "s4 command_result 文本为 render 结果")
+        check(cmdConv.entries.first?.text.contains("[REDACTED]") == true, "s4 command_result 含脱敏标记")
+        check(cmdConv.entries.first?.text.contains(fakeKey) == false, "s4 command_result 不含假密钥原文")
+        let promptJoined = cmdConv.prompts.joined(separator: "\n")
+        check(promptJoined.contains("command_result action=clipboard_read") && promptJoined.contains("；summary="), "s4 command_result 进入下一轮 prompts")
+        let payloadData = try? JSONSerialization.data(withJSONObject: cmdConv.messagesPayload())
+        let payloadText = payloadData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        check(payloadText.contains("command_result") && !payloadText.contains(fakeKey), "s4 command_result 进入 messagesPayload 且不含假密钥")
+        var cappedConv = LocalConversation(maxEntries: 2, maxCharsPerEntry: 80, maxTotalChars: 400)
+        for i in 0..<4 {
+            cappedConv.appendCommandResult("command_result action=inspect ok=true truncated=false；summary=\(String(repeating: "x", count: 120))-\(i)")
+        }
+        checkEqual(cappedConv.entries.count, 2, "s4 command_result 遵循 maxEntries 上限")
+        check(cappedConv.entries.allSatisfy { $0.text.count <= 81 }, "s4 command_result 遵循单条字符上限")
+        check(cappedConv.entries.last?.kind == "command_result", "s4 command_result 裁剪后保留最新条目")
+
+        // MARK: 2) SystemInspector.inspect 复用 AX 摘要；clipboardRead 完整文本；noteRead 8000 上限
+        let s4Dir = NSTemporaryDirectory() + "sp-v051-s4-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: s4Dir) }
+        try? FileManager.default.createDirectory(atPath: s4Dir, withIntermediateDirectories: true)
+        let normalCtx = SafetyContext(frontmostBundleID: "com.example.target", frontmostName: "Target", secureInput: false, focusedIsSecureTextField: false, screenBounds: CGRect(x: 0, y: 0, width: 1200, height: 800))
+        do {
+            let axBackend = axFakeBackend()
+            let axService = AccessibilityService(backend: axBackend)
+            let axInfo = SystemInspector.inspect(query: "保存按钮", context: normalCtx, accessibilityService: axService)
+            check(axInfo.contains("axContext:"), "s4 inspect 输出包含 AX 摘要")
+            check(axInfo.contains("Save"), "s4 inspect 输出包含 AX 控件文本")
+            check(!axInfo.contains("axError="), "s4 inspect 成功时不输出 axError")
+            check(axInfo.contains("query=保存按钮"), "s4 inspect 保留 query 字段")
+            let deniedAXBackend = axFakeBackend(trusted: false, raw: nil)
+            let deniedAXService = AccessibilityService(backend: deniedAXBackend)
+            let deniedInfo = SystemInspector.inspect(query: nil, context: normalCtx, accessibilityService: deniedAXService)
+            check(deniedInfo.contains("axError="), "s4 inspect 权限不足输出 axError")
+            check(deniedInfo.contains("需要辅助功能"), "s4 inspect 权限不足给出可读失败文本")
+            checkEqual(deniedAXBackend.captureCalls, 0, "s4 inspect 无权限不调用真实采集")
+            let errorInfo = SystemInspector.inspect(query: nil, context: normalCtx, accessibilityService: AccessibilityService(backend: axFakeBackend(trusted: true, raw: nil)))
+            check(errorInfo.contains("axError=无界面树"), "s4 inspect 采集失败输出可读错误")
+
+            func makeS4Executor(service: AccessibilityService, notesHandler: NotesActionHandling? = nil) -> InputExecutor {
+                let env = InputExecutorEnvironment(
+                    safetyContextProvider: { normalCtx },
+                    postEventAccessProvider: { true },
+                    targetPIDProvider: { nil },
+                    processAliveProvider: { _ in false },
+                    lastPhysicalInputProvider: { nil },
+                    nowProvider: { 0 },
+                    sleepMicroseconds: { _ in },
+                    deliverer: FakeEventDeliverer(),
+                    ownPID: 4242,
+                    cancelProvider: { false },
+                    auditLog: { _ in }
+                )
+                return InputExecutor(
+                    dryRun: false,
+                    safetyGate: SafetyGate(),
+                    mapper: CoordinateMapper(imageWidth: 1200, imageHeight: 800, screenBounds: normalCtx.screenBounds),
+                    confirmationProvider: nil,
+                    confirmationTimeout: 5,
+                    config: InputExecutionConfig(textEventDelayMs: 0, clickQuietPeriodMs: 0, pointerQuietPeriodMs: 0, keyboardQuietPeriodMs: 0, postKeyboardToTargetProcess: false),
+                    keyboardLayout: KeyboardLayoutMapper(table: .usANSI),
+                    environment: env,
+                    safetyReviewer: ActionSafetyReviewer(config: SafetyReviewConfig(enabled: true, strictness: .standard)),
+                    notesHandler: notesHandler,
+                    accessibilityService: service
+                )
+            }
+
+            let inspectExec = makeS4Executor(service: axService)
+            let inspectRecord = inspectExec.execute(.inspect(query: "启动"), index: 0, total: 1)
+            if case .executed(let detail) = inspectRecord.outcome {
+                check(detail.contains("inspect ->") && detail.contains("axContext:") && detail.contains("Save"), "s4 InputExecutor inspect 结果携带 AX 摘要")
+                let obs = ReadOnlyResultFormatter.observe(action: .inspect(query: "启动"), outcome: inspectRecord.outcome)
+                check(obs.summary.contains("axContext:") && obs.summary.contains("Save"), "s4 inspect 观测可回传 AX 摘要")
+            } else {
+                check(false, "s4 InputExecutor inspect 应 executed")
+            }
+            let deniedExec = makeS4Executor(service: deniedAXService)
+            let deniedRecord = deniedExec.execute(.inspect(query: nil), index: 0, total: 1)
+            if case .executed(let detail) = deniedRecord.outcome {
+                check(detail.contains("axError=需要辅助功能"), "s4 无 AX 权限时 inspect 仍 executed 且给可读错误（不阻塞）")
+            } else {
+                check(false, "s4 无 AX 权限时 inspect 不应 blocked/failed")
+            }
+
+            // note_read 沿用 8000 上限文本
+            let noteWs = WorkspaceStore(path: s4Dir + "/note-state.json", notesDirectory: s4Dir + "/note-files", checkpointPath: s4Dir + "/note-cp.json", markRunningInterruptedOnLoad: false)
+            let noteTask = noteWs.addTask(TaskRecord(task: "s4 笔记只读", status: "running", maxSteps: 2))
+            let bigBody = String(repeating: "A", count: 9000)
+            let bigNote = noteWs.createNote(title: "长笔记", body: bigBody, taskID: noteTask.id)!
+            let notesHandler = WorkspaceNotesActionHandler(workspace: noteWs)
+            let noteExec = makeS4Executor(service: axService, notesHandler: notesHandler)
+            let noteReadRecord = noteExec.execute(.noteRead(target: bigNote.id.uuidString), index: 0, total: 1)
+            if case .executed(let detail) = noteReadRecord.outcome {
+                check(detail.contains(String(repeating: "A", count: 8000)), "s4 note_read 保留 8000 字符文本")
+                check(detail.contains("…"), "s4 note_read 超长截断带省略号")
+                check(!detail.contains(String(repeating: "A", count: 8001)), "s4 note_read 不超过 8000 字符正文")
+            } else {
+                check(false, "s4 note_read 应 executed")
+            }
+
+            // clipboard_read 返回完整文本（不再 prefix(500)）；回传摘要再限 800
+            let longClip = "clip-" + String(repeating: "Z", count: 1200) + "-end"
+            let longClipOK: Bool = withPreservedPasteboard {
+                guard ClipboardService.write(longClip) else { return false }
+                let clipExec = makeS4Executor(service: axService)
+                let clipRecord = clipExec.execute(.clipboardRead, index: 0, total: 1)
+                guard case .executed(let detail) = clipRecord.outcome else { return false }
+                let fullReturned = detail == "clipboard_read -> \(longClip)"
+                let obs = ReadOnlyResultFormatter.observe(action: .clipboardRead, outcome: clipRecord.outcome)
+                let truncatedAt800 = obs.truncated && obs.summary.count == 800 && !obs.summary.contains("-end")
+                return fullReturned && truncatedAt800
+            }
+            check(longClipOK, "s4 clipboard_read 返回完整文本（不截 500），回传摘要再限 800")
+            let shortClip = "token=\(fakeKey) ok"
+            let shortClipOK: Bool = withPreservedPasteboard {
+                guard ClipboardService.write(shortClip) else { return false }
+                let clipExec = makeS4Executor(service: axService)
+                let clipRecord = clipExec.execute(.clipboardRead, index: 0, total: 1)
+                guard case .executed(let detail) = clipRecord.outcome, detail == "clipboard_read -> \(shortClip)" else { return false }
+                let obs = ReadOnlyResultFormatter.observe(action: .clipboardRead, outcome: clipRecord.outcome)
+                return !obs.truncated && obs.summary.contains("[REDACTED]") && !obs.summary.contains(fakeKey)
+            }
+            check(shortClipOK, "s4 clipboard_read 短文本回传摘要脱敏且不截断")
+
+            // MARK: 3) history 倒序分页/非对齐 offset/修订不写回/删除/清空/回滚
+            do {
+                let histPath = s4Dir + "/hist.sqlite3"
+                let histStore = try SQLiteLocalStore(path: histPath)
+                checkEqual(histStore.historyRevision(), 0, "s4 空库全局 historyRevision=0")
+                checkEqual(histStore.historyRevision(sessionID: "missing-session"), 0, "s4 空库 session historyRevision=0")
+                checkEqual(try histStore.rowCount(table: "history_revisions"), 0, "s4 空库 historyRevision 不插入历史修订行")
+                let emptyPage = histStore.historyPage(sessionID: "missing-session", limit: 200, offset: 0)
+                checkEqual(emptyPage.total, 0, "s4 空 session historyPage total=0")
+                check(emptyPage.entries.isEmpty && !emptyPage.hasMore && emptyPage.nextPage == nil, "s4 空 session historyPage 空页无 nextPage")
+                checkEqual(emptyPage.revision, 0, "s4 空 session historyPage revision=0")
+                checkEqual(try histStore.rowCount(table: "history_revisions"), 0, "s4 空 session historyPage 不写回 history_revisions")
+
+                let baseTime: Double = 1000
+                for index in 0..<450 {
+                    _ = try histStore.appendHistoryEntry(
+                        sessionID: "s4-history",
+                        role: index % 2 == 0 ? "user" : "assistant",
+                        kind: "round_summary",
+                        text: "历史条目 \(index)",
+                        metadata: ["index": "\(index)"],
+                        createdAt: Date(timeIntervalSince1970: baseTime + Double(index)),
+                        id: "s4-\(index)"
+                    )
+                }
+                checkEqual(histStore.historyEntryCount(sessionID: "s4-history"), 450, "s4 写入 450 条历史")
+                let page200 = histStore.historyPage(sessionID: "s4-history", limit: 200, offset: 0)
+                checkEqual(page200.total, 450, "s4 historyPage total=450")
+                checkEqual(page200.entries.count, 200, "s4 historyPage 首页 200 条")
+                checkEqual(page200.entries.first?.id, "s4-449", "s4 historyPage 首页首条为最新条目")
+                checkEqual(page200.entries.first?.text, "历史条目 449", "s4 historyPage 倒序首条文本")
+                checkEqual(page200.entries.last?.id, "s4-250", "s4 historyPage 首页末条为第 250 条")
+                checkEqual(page200.offset, 0, "s4 historyPage 首页 offset=0")
+                checkEqual(page200.nextPage, 1, "s4 historyPage 首页 nextPage=1")
+                check(page200.hasMore, "s4 historyPage 首页 hasMore=true")
+                checkEqual(page200.limit, 200, "s4 historyPage limit 回显 200")
+                let page201 = histStore.historyPage(sessionID: "s4-history", limit: 200, offset: 200)
+                checkEqual(page201.entries.count, 200, "s4 historyPage 次页 200 条")
+                checkEqual(page201.entries.first?.id, "s4-249", "s4 historyPage 次页首条 s4-249")
+                checkEqual(page201.offset, 200, "s4 historyPage 次页 offset=200")
+                checkEqual(page201.nextPage, 2, "s4 historyPage 次页 nextPage=2")
+                check(page201.hasMore, "s4 historyPage 次页 hasMore=true")
+                let page202 = histStore.historyPage(sessionID: "s4-history", limit: 200, offset: 400)
+                checkEqual(page202.entries.count, 50, "s4 historyPage 末页 50 条")
+                checkEqual(page202.entries.first?.id, "s4-49", "s4 historyPage 末页首条 s4-49")
+                checkEqual(page202.entries.last?.id, "s4-0", "s4 historyPage 末页末条 s4-0")
+                check(!page202.hasMore && page202.nextPage == nil, "s4 historyPage 末页无 nextPage")
+                let unalignedLow = histStore.historyPage(sessionID: "s4-history", limit: 200, offset: 100)
+                checkEqual(unalignedLow.offset, 0, "s4 historyPage 非对齐 offset=100 向下对齐到 0")
+                checkEqual(unalignedLow.entries.first?.id, "s4-449", "s4 historyPage 非对齐 offset 返回首页")
+                checkEqual(unalignedLow.nextPage, 1, "s4 historyPage 非对齐首页 nextPage=1")
+                let unalignedHigh = histStore.historyPage(sessionID: "s4-history", limit: 200, offset: 250)
+                checkEqual(unalignedHigh.offset, 200, "s4 historyPage 非对齐 offset=250 向下对齐到 200")
+                checkEqual(unalignedHigh.entries.first?.id, "s4-249", "s4 historyPage 非对齐 offset 返回第二页")
+                checkEqual(unalignedHigh.nextPage, 2, "s4 historyPage 非对齐第二页 nextPage=2")
+                let clampedLow = histStore.historyPage(sessionID: "s4-history", limit: 0, offset: 0)
+                checkEqual(clampedLow.limit, 1, "s4 historyPage limit 下限钳制为 1")
+                checkEqual(clampedLow.entries.count, 1, "s4 historyPage limit=0 返回 1 条")
+                let clampedHigh = histStore.historyPage(sessionID: "s4-history", limit: 10_000, offset: 0)
+                checkEqual(clampedHigh.limit, 500, "s4 historyPage limit 上限钳制为 500")
+                checkEqual(clampedHigh.entries.count, 450, "s4 historyPage limit=10000 返回全部 450 条")
+                check(!clampedHigh.hasMore && clampedHigh.nextPage == nil, "s4 historyPage limit>总数 时无更多页")
+                let defaultLimit = histStore.historyPage(sessionID: "s4-history")
+                checkEqual(defaultLimit.limit, 50, "s4 historyPage 默认 limit=50")
+                checkEqual(defaultLimit.entries.count, 50, "s4 historyPage 默认返回 50 条")
+                checkEqual(defaultLimit.entries.first?.id, "s4-449", "s4 historyPage 默认首页仍是倒序最新")
+                _ = try histStore.appendHistoryEntry(sessionID: "tie-session", role: "user", kind: "note", text: "tie-a", createdAt: Date(timeIntervalSince1970: 5000), id: "tie-a")
+                _ = try histStore.appendHistoryEntry(sessionID: "tie-session", role: "user", kind: "note", text: "tie-b", createdAt: Date(timeIntervalSince1970: 5000), id: "tie-b")
+                let tiePage = histStore.historyPage(sessionID: "tie-session", limit: 10, offset: 0)
+                checkEqual(tiePage.entries.map(\.id), ["tie-b", "tie-a"], "s4 historyPage createdAt 相同按 id DESC 排序")
+                if let entry = histStore.historyEntry(id: "s4-123") {
+                    checkEqual(entry.id, "s4-123", "s4 historyEntry id")
+                    checkEqual(entry.sessionID, "s4-history", "s4 historyEntry sessionID")
+                    checkEqual(entry.role, "assistant", "s4 historyEntry role")
+                    checkEqual(entry.kind, "round_summary", "s4 historyEntry kind")
+                    checkEqual(entry.text, "历史条目 123", "s4 historyEntry text")
+                    check(abs(entry.createdAt - 1123) < 0.0001, "s4 historyEntry createdAt")
+                    check(entry.metadata.contains("\"index\":\"123\""), "s4 historyEntry metadata 含 index")
+                } else {
+                    check(false, "s4 historyEntry(id:) 应命中 s4-123")
+                }
+                check(histStore.historyEntry(id: "no-such-entry") == nil, "s4 historyEntry 无匹配返回 nil")
+
+                // historyRevision：无行但有条目时按 max(1,count) 初始化并写回
+                let legacyRevPath = s4Dir + "/legacy-rev.sqlite3"
+                let legacyRevStore = try SQLiteLocalStore(path: legacyRevPath)
+                let rawSeeded = rawSQLiteExec(path: legacyRevPath, statements: [
+                    "INSERT INTO history_entries (id, session_id, role, text, created_at, metadata) VALUES ('legacy-1','legacy-session','user','旧条目1',10,'{\"kind\":\"round_summary\"}')",
+                    "INSERT INTO history_entries (id, session_id, role, text, created_at, metadata) VALUES ('legacy-2','legacy-session','assistant','旧条目2',11,'{\"kind\":\"round_summary\"}')",
+                    "INSERT INTO history_entries (id, session_id, role, text, created_at, metadata) VALUES ('legacy-3','legacy-session','user','旧条目3',12,'{\"kind\":\"round_summary\"}')"
+                ])
+                check(rawSeeded, "s4 夹具写入旧历史条目成功")
+                checkEqual(try legacyRevStore.rowCount(table: "history_revisions"), 0, "s4 旧库初始无修订行")
+                checkEqual(legacyRevStore.historyRevision(sessionID: "legacy-session"), 3, "s4 historyRevision 有条目时按 max(1,count) 初始化为 3")
+                checkEqual(try legacyRevStore.rowCount(table: "history_revisions"), 1, "s4 historyRevision 初始化写回一行")
+                checkEqual(legacyRevStore.historyRevision(sessionID: "legacy-session"), 3, "s4 historyRevision 二次读取保持稳定")
+                checkEqual(legacyRevStore.historyRevision(sessionID: "still-empty"), 0, "s4 historyRevision 无条目 session 返回 0")
+                checkEqual(try legacyRevStore.rowCount(table: "history_revisions"), 1, "s4 historyRevision 无条目 session 不写回")
+
+                // deleteHistoryEntry：同事务清 entries/items/assistant_chunks/file_item_refs；不存在返回 0
+                let delEntryPath = s4Dir + "/del-entry.sqlite3"
+                let delEntryStore = try SQLiteLocalStore(path: delEntryPath)
+                _ = try delEntryStore.appendHistoryEntry(sessionID: "entry-s", role: "assistant", kind: "round_summary", text: "待删条目", createdAt: Date(timeIntervalSince1970: 100), id: "entry-target")
+                _ = try delEntryStore.appendHistoryEntry(sessionID: "entry-s", role: "assistant", kind: "round_summary", text: "保留条目", createdAt: Date(timeIntervalSince1970: 101), id: "entry-keep")
+                check(rawSQLiteExec(path: delEntryPath, statements: [
+                    "INSERT INTO history_assistant_chunks (id, session_id, entry_id, chunk_index, text, created_at) VALUES ('ac-target','entry-s','entry-target',0,'t',100)",
+                    "INSERT INTO history_assistant_chunks (id, session_id, entry_id, chunk_index, text, created_at) VALUES ('ac-keep','entry-s','entry-keep',0,'k',101)",
+                    "INSERT INTO file_item_refs (file_id, item_id) VALUES ('file-1','entry-target')",
+                    "INSERT INTO file_item_refs (file_id, item_id) VALUES ('file-1','entry-keep')",
+                    "INSERT INTO history_blobs (id, mime, size, data, created_at) VALUES ('blob-1','text/plain',3,X'616263',100)"
+                ]), "s4 deleteHistoryEntry 夹具写入成功")
+                checkEqual(try delEntryStore.rowCount(table: "history_items"), 2, "s4 删除前 history_items 2 行")
+                checkEqual(try delEntryStore.deleteHistoryEntry(id: "missing-id"), 0, "s4 deleteHistoryEntry 不存在返回 0")
+                checkEqual(try delEntryStore.rowCount(table: "history_entries"), 2, "s4 删除不存在条目不改 entries")
+                checkEqual(try delEntryStore.deleteHistoryEntry(id: "entry-target"), 1, "s4 deleteHistoryEntry 返回删除条目数 1")
+                check(delEntryStore.historyEntry(id: "entry-target") == nil, "s4 deleteHistoryEntry 后条目不可查")
+                check(delEntryStore.historyEntry(id: "entry-keep") != nil, "s4 deleteHistoryEntry 保留其他条目")
+                checkEqual(try delEntryStore.rowCount(table: "history_entries"), 1, "s4 deleteHistoryEntry 后 entries 剩 1 行")
+                checkEqual(try delEntryStore.rowCount(table: "history_items"), 1, "s4 deleteHistoryEntry 同事务删 history_items")
+                checkEqual(rawSQLiteScalarInt(path: delEntryPath, sql: "SELECT COUNT(*) FROM history_assistant_chunks WHERE entry_id='entry-target'"), 0, "s4 deleteHistoryEntry 按 entry_id 删 assistant_chunks")
+                checkEqual(rawSQLiteScalarInt(path: delEntryPath, sql: "SELECT COUNT(*) FROM history_assistant_chunks WHERE entry_id='entry-keep'"), 1, "s4 deleteHistoryEntry 保留其他 entry 的 assistant_chunks")
+                checkEqual(rawSQLiteScalarInt(path: delEntryPath, sql: "SELECT COUNT(*) FROM file_item_refs WHERE item_id='entry-target'"), 0, "s4 deleteHistoryEntry 按 item_id 删 file_item_refs")
+                checkEqual(rawSQLiteScalarInt(path: delEntryPath, sql: "SELECT COUNT(*) FROM file_item_refs WHERE item_id='entry-keep'"), 1, "s4 deleteHistoryEntry 保留其他 item 的 file_item_refs")
+                checkEqual(try delEntryStore.rowCount(table: "history_blobs"), 1, "s4 deleteHistoryEntry 不删 history_blobs")
+
+                // deleteHistorySession：清该 session 全部历史行；history_blobs 保留；不存在返回 0
+                let delSessPath = s4Dir + "/del-session.sqlite3"
+                let delSessStore = try SQLiteLocalStore(path: delSessPath)
+                _ = try delSessStore.appendHistoryEntry(sessionID: "sess-del", role: "user", kind: "round_summary", text: "待删会话1", createdAt: Date(timeIntervalSince1970: 200), id: "sess-del-1")
+                _ = try delSessStore.appendHistoryEntry(sessionID: "sess-del", role: "assistant", kind: "round_summary", text: "待删会话2", createdAt: Date(timeIntervalSince1970: 201), id: "sess-del-2")
+                try delSessStore.bindHistorySession(sessionID: "sess-del", taskID: UUID(), checkpointID: "cp-del", status: "running")
+                _ = try delSessStore.appendHistoryEntry(sessionID: "sess-keep", role: "user", kind: "round_summary", text: "保留会话", createdAt: Date(timeIntervalSince1970: 300), id: "sess-keep-1")
+                check(rawSQLiteExec(path: delSessPath, statements: [
+                    "INSERT INTO history_assistant_chunks (id, session_id, entry_id, chunk_index, text, created_at) VALUES ('ac-del-1','sess-del','sess-del-1',0,'a',200)",
+                    "INSERT INTO history_assistant_chunks (id, session_id, entry_id, chunk_index, text, created_at) VALUES ('ac-keep','sess-keep','sess-keep-1',0,'c',300)",
+                    "INSERT INTO history_message_chunks (id, session_id, role, chunk_index, text, created_at) VALUES ('mc-del','sess-del','assistant',0,'m',200)",
+                    "INSERT INTO history_message_chunks (id, session_id, role, chunk_index, text, created_at) VALUES ('mc-keep','sess-keep','assistant',0,'m',300)",
+                    "INSERT INTO file_item_refs (file_id, item_id) VALUES ('f-del','sess-del-1')",
+                    "INSERT INTO file_item_refs (file_id, item_id) VALUES ('f-del','sess-del-2')",
+                    "INSERT INTO file_item_refs (file_id, item_id) VALUES ('f-keep','sess-keep-1')",
+                    "INSERT INTO history_blobs (id, mime, size, data, created_at) VALUES ('blob-del','text/plain',1,X'61',200)"
+                ]), "s4 deleteHistorySession 夹具写入成功")
+                checkEqual(try delSessStore.rowCount(table: "history_reply_state"), 1, "s4 bind 后 history_reply_state 有 1 行")
+                checkEqual(try delSessStore.rowCount(table: "history_sessions"), 2, "s4 两个会话 history_sessions 2 行")
+                checkEqual(try delSessStore.deleteHistorySession(sessionID: "no-such-session"), 0, "s4 deleteHistorySession 不存在返回 0")
+                checkEqual(try delSessStore.deleteHistorySession(sessionID: "   "), 0, "s4 deleteHistorySession 空 session 返回 0")
+                checkEqual(try delSessStore.deleteHistorySession(sessionID: "sess-del"), 2, "s4 deleteHistorySession 返回删除条目数 2")
+                checkEqual(delSessStore.historyEntryCount(sessionID: "sess-del"), 0, "s4 deleteHistorySession 后该会话无 entries")
+                checkEqual(delSessStore.historyEntryCount(sessionID: "sess-keep"), 1, "s4 deleteHistorySession 保留其他会话")
+                checkEqual(try delSessStore.rowCount(table: "history_sessions"), 1, "s4 deleteHistorySession 删 history_sessions 该会话行")
+                checkEqual(try delSessStore.rowCount(table: "history_session"), 1, "s4 deleteHistorySession 删 history_session 该会话行")
+                checkEqual(try delSessStore.rowCount(table: "history_reply_state"), 0, "s4 deleteHistorySession 删 history_reply_state")
+                checkEqual(rawSQLiteScalarInt(path: delSessPath, sql: "SELECT COUNT(*) FROM history_assistant_chunks WHERE session_id='sess-del' OR entry_id IN ('sess-del-1','sess-del-2')"), 0, "s4 deleteHistorySession 删 assistant_chunks")
+                checkEqual(rawSQLiteScalarInt(path: delSessPath, sql: "SELECT COUNT(*) FROM history_message_chunks WHERE session_id='sess-del'"), 0, "s4 deleteHistorySession 删 message_chunks")
+                checkEqual(rawSQLiteScalarInt(path: delSessPath, sql: "SELECT COUNT(*) FROM file_item_refs WHERE item_id IN ('sess-del-1','sess-del-2')"), 0, "s4 deleteHistorySession 按 item_id 删 file_item_refs")
+                checkEqual(rawSQLiteScalarInt(path: delSessPath, sql: "SELECT COUNT(*) FROM file_item_refs WHERE item_id='sess-keep-1'"), 1, "s4 deleteHistorySession 保留其他会话 file_item_refs")
+                checkEqual(rawSQLiteScalarInt(path: delSessPath, sql: "SELECT COUNT(*) FROM history_items WHERE session_id='sess-del'"), 0, "s4 deleteHistorySession 删 history_items")
+                checkEqual(try delSessStore.rowCount(table: "history_blobs"), 1, "s4 deleteHistorySession 保留 history_blobs")
+                checkEqual(rawSQLiteScalarInt(path: delSessPath, sql: "SELECT COUNT(*) FROM history_revisions WHERE session_id='sess-del'"), 0, "s4 deleteHistorySession 删该会话 history_revisions")
+                checkEqual(delSessStore.historyRevision(sessionID: "sess-del"), 0, "s4 deleteHistorySession 后 historyRevision 返回 0")
+                checkEqual(rawSQLiteScalarInt(path: delSessPath, sql: "SELECT COUNT(*) FROM history_revisions WHERE session_id='sess-del'"), 0, "s4 deleteHistorySession 后读取 revision 不写回")
+
+                // clearHistory：单事务清 10 张历史表，不动 tasks/note_files/local_audit；失败回滚不半删
+                let clearPath = s4Dir + "/clear.sqlite3"
+                let clearStore = try SQLiteLocalStore(path: clearPath)
+                _ = try clearStore.appendHistoryEntry(sessionID: "clear-s", role: "user", kind: "round_summary", text: "清空1", createdAt: Date(timeIntervalSince1970: 400), id: "clear-1")
+                _ = try clearStore.appendHistoryEntry(sessionID: "clear-s2", role: "assistant", kind: "round_summary", text: "清空2", createdAt: Date(timeIntervalSince1970: 401), id: "clear-2")
+                try clearStore.bindHistorySession(sessionID: "clear-s", taskID: UUID(), checkpointID: "cp-clear", status: "running")
+                try clearStore.upsertTask(TaskRecord(task: "保留下来的任务"))
+                try clearStore.upsertNote(NoteRecord(title: "保留下来的笔记", body: "正文"))
+                _ = clearStore.saveAudit(kind: "test", message: "保留审计")
+                check(rawSQLiteExec(path: clearPath, statements: [
+                    "INSERT INTO history_assistant_chunks (id, session_id, entry_id, chunk_index, text, created_at) VALUES ('c-ac','clear-s','clear-1',0,'x',400)",
+                    "INSERT INTO history_message_chunks (id, session_id, role, chunk_index, text, created_at) VALUES ('c-mc','clear-s','assistant',0,'y',400)",
+                    "INSERT INTO file_item_refs (file_id, item_id) VALUES ('c-file','clear-1')",
+                    "INSERT INTO history_blobs (id, mime, size, data, created_at) VALUES ('c-blob','text/plain',1,X'7a',400)"
+                ]), "s4 clearHistory 夹具写入成功")
+                let tenHistoryTables = [
+                    "history_entries", "history_items", "history_sessions", "history_session",
+                    "history_reply_state", "history_assistant_chunks", "history_message_chunks",
+                    "history_revisions", "history_blobs", "file_item_refs"
+                ]
+                var beforeCounts: [String: Int] = [:]
+                for table in tenHistoryTables {
+                    let count = try clearStore.rowCount(table: table)
+                    beforeCounts[table] = count
+                    check(count > 0, "s4 clearHistory 前 \(table) 有数据")
+                }
+                let tasksBefore = try clearStore.rowCount(table: "tasks")
+                let notesBefore = try clearStore.rowCount(table: "note_files")
+                let auditBefore = try clearStore.rowCount(table: "local_audit")
+                var rollbackThrew = false
+                do {
+                    _ = try clearStore.clearHistory(failAfterTables: 2)
+                } catch {
+                    rollbackThrew = true
+                }
+                check(rollbackThrew, "s4 clearHistory 注入失败抛错")
+                var rollbackIntact = true
+                for table in tenHistoryTables {
+                    if (try clearStore.rowCount(table: table)) != beforeCounts[table] { rollbackIntact = false }
+                }
+                check(rollbackIntact, "s4 clearHistory 失败回滚不半删（10 张表恢复原计数）")
+                checkEqual(try clearStore.rowCount(table: "tasks"), tasksBefore, "s4 clearHistory 回滚不动 tasks")
+                checkEqual(try clearStore.rowCount(table: "note_files"), notesBefore, "s4 clearHistory 回滚不动 note_files")
+                check(try clearStore.clearHistory() > 0, "s4 clearHistory 返回删除行数合计 > 0")
+                for table in tenHistoryTables {
+                    checkEqual(try clearStore.rowCount(table: table), 0, "s4 clearHistory 清空 \(table)")
+                }
+                checkEqual(try clearStore.rowCount(table: "tasks"), tasksBefore, "s4 clearHistory 不动 tasks")
+                checkEqual(try clearStore.rowCount(table: "note_files"), notesBefore, "s4 clearHistory 不动 note_files")
+                checkEqual(try clearStore.rowCount(table: "local_audit"), auditBefore, "s4 clearHistory 不动 local_audit")
+                let pageAfterClear = clearStore.historyPage(sessionID: nil, limit: 200, offset: 0)
+                check(pageAfterClear.entries.isEmpty && pageAfterClear.total == 0, "s4 clearHistory 后 historyPage 为空")
+                checkEqual(pageAfterClear.revision, 0, "s4 clearHistory 后 historyPage revision=0")
+                checkEqual(try clearStore.rowCount(table: "history_revisions"), 0, "s4 clearHistory 后 historyPage 不写回 history_revisions")
+                checkEqual(clearStore.historyRevision(), 0, "s4 clearHistory 后 historyRevision=0")
+                checkEqual(try clearStore.rowCount(table: "history_revisions"), 0, "s4 clearHistory 后 historyRevision 不写回")
+            } catch {
+                check(false, "s4 历史自测异常：\(error)")
+            }
+
+            // MARK: 4) WorkspaceStore 事件 + LocalStoreMirror 单源镜像 + 工具注入 + 诊断双来源
+            let eventWs = WorkspaceStore(path: s4Dir + "/events-state.json", notesDirectory: s4Dir + "/events-notes", checkpointPath: s4Dir + "/events-cp.json", markRunningInterruptedOnLoad: false)
+            var recorded: [WorkspaceMutation] = []
+            eventWs.onMutation = { recorded.append($0) }
+            func noteUpserts(_ events: [WorkspaceMutation]) -> [NoteRecord] {
+                events.compactMap { if case .noteUpsert(let note) = $0 { return note } else { return nil } }
+            }
+            func taskUpserts(_ events: [WorkspaceMutation]) -> [TaskRecord] {
+                events.compactMap { if case .taskUpsert(let task) = $0 { return task } else { return nil } }
+            }
+            let evTask = eventWs.addTask(TaskRecord(task: "事件任务", status: "running", maxSteps: 2))
+            checkEqual(recorded, [.taskUpsert(evTask)], "s4 addTask 发 taskUpsert")
+            recorded.removeAll()
+            let evTaskUpdated = eventWs.updateTask(id: evTask.id) { $0.task = "事件任务改"; $0.status = "completed" }
+            check(evTaskUpdated != nil && recorded == [.taskUpsert(evTaskUpdated!)], "s4 updateTask 发 taskUpsert")
+            recorded.removeAll()
+            let evAdded = eventWs.addNote(NoteRecord(title: "添加笔记", body: "添加正文"))
+            checkEqual(noteUpserts(recorded).map(\.id), [evAdded.id], "s4 addNote 发 noteUpsert")
+            recorded.removeAll()
+            let evCreated = eventWs.createNote(title: "创建笔记", body: "创建正文", taskID: evTask.id, includeInContext: true)!
+            check(noteUpserts(recorded).contains { $0.id == evCreated.id && $0.taskID == evTask.id && $0.includeInContext }, "s4 createNote 发 noteUpsert（含 taskID）")
+            check(taskUpserts(recorded).contains { $0.id == evTask.id && $0.noteIDs.contains(evCreated.id) }, "s4 createNote 关联任务发 taskUpsert")
+            recorded.removeAll()
+            let reloadedNotes = eventWs.reloadNotesFromDisk()
+            check(recorded.contains { if case .notesReload(let notes) = $0 { return notes.map(\.id) == reloadedNotes.map(\.id) } else { return false } }, "s4 reloadNotesFromDisk 发 notesReload")
+            recorded.removeAll()
+            let evSaved = eventWs.saveNote(id: evCreated.id, title: "保存笔记", body: "保存正文")
+            check(evSaved != nil && noteUpserts(recorded).contains { $0.id == evCreated.id && $0.title == "保存笔记" && $0.body == "保存正文" }, "s4 saveNote 发 noteUpsert")
+            recorded.removeAll()
+            let evUpdatedNote = eventWs.updateNote(id: evCreated.id, title: "更新笔记", body: "更新正文", includeInContext: false)
+            check(evUpdatedNote != nil && noteUpserts(recorded).contains { $0.id == evCreated.id && $0.title == "更新笔记" && $0.body == "更新正文" && $0.includeInContext == false }, "s4 updateNote 发 noteUpsert")
+            recorded.removeAll()
+            _ = eventWs.appendNote(id: evCreated.id, text: "追加行")
+            check(noteUpserts(recorded).contains { $0.id == evCreated.id && $0.body.contains("追加行") }, "s4 appendNote 发 noteUpsert")
+            recorded.removeAll()
+            check(eventWs.linkNote(noteID: evAdded.id, taskID: evTask.id), "s4 linkNote 返回 true")
+            check(noteUpserts(recorded).contains { $0.id == evAdded.id && $0.taskID == evTask.id }, "s4 linkNote 发 noteUpsert 带 taskID")
+            check(taskUpserts(recorded).contains { $0.id == evTask.id && $0.noteIDs.contains(evAdded.id) }, "s4 linkNote 发 taskUpsert 带 noteIDs")
+            recorded.removeAll()
+            check(eventWs.unlinkNote(noteID: evAdded.id), "s4 unlinkNote 返回 true")
+            check(noteUpserts(recorded).contains { $0.id == evAdded.id && $0.taskID == nil }, "s4 unlinkNote 发 noteUpsert 清 taskID")
+            check(taskUpserts(recorded).contains { $0.id == evTask.id && !$0.noteIDs.contains(evAdded.id) }, "s4 unlinkNote 发 taskUpsert 除 noteIDs")
+            recorded.removeAll()
+            eventWs.setNoteIncludeInContext(id: evCreated.id, include: true)
+            check(noteUpserts(recorded).contains { $0.id == evCreated.id && $0.includeInContext }, "s4 setNoteIncludeInContext 发 noteUpsert")
+            recorded.removeAll()
+            eventWs.deleteNote(id: evAdded.id)
+            check(recorded.contains(.noteDelete(evAdded.id)), "s4 deleteNote 发 noteDelete")
+            recorded.removeAll()
+            eventWs.deleteTask(id: evTask.id)
+            check(recorded.contains(.taskDelete(evTask.id)), "s4 deleteTask 发 taskDelete")
+            check(noteUpserts(recorded).contains { $0.id == evCreated.id && $0.taskID == nil }, "s4 deleteTask 为解除关联笔记发 noteUpsert(taskID=nil)")
+            checkEqual(eventWs.note(id: evCreated.id)?.taskID, nil, "s4 deleteTask 后权威源笔记 taskID=nil")
+            check(eventWs.tasks().isEmpty, "s4 deleteTask 后任务移除")
+            recorded.removeAll()
+            let evTask2 = eventWs.addTask(TaskRecord(task: "待清空任务", status: "running"))
+            let evNote2 = eventWs.createNote(title: "待清空笔记", body: "正文", taskID: evTask2.id)!
+            recorded.removeAll()
+            eventWs.clearTasks()
+            check(recorded.contains(.tasksClear), "s4 clearTasks 发 tasksClear")
+            check(noteUpserts(recorded).contains { $0.id == evNote2.id && $0.taskID == nil }, "s4 clearTasks 为解除关联笔记发 noteUpsert(taskID=nil)")
+            checkEqual(eventWs.note(id: evNote2.id)?.taskID, nil, "s4 clearTasks 后权威源笔记 taskID=nil")
+            check(eventWs.tasks().isEmpty, "s4 clearTasks 后任务清空")
+            eventWs.onMutation = nil
+
+            // UI 等价写路径 → mirror.flush() → SQLite 镜像与权威源一致
+            do {
+                let mirrorWs = WorkspaceStore(path: s4Dir + "/mirror-state.json", notesDirectory: s4Dir + "/mirror-notes", checkpointPath: s4Dir + "/mirror-cp.json", markRunningInterruptedOnLoad: false)
+                let mirrorPath = s4Dir + "/mirror.sqlite3"
+                let mirrorStore = try SQLiteLocalStore(path: mirrorPath)
+                let mirror = LocalStoreMirror(workspace: mirrorWs, store: mirrorStore)
+                func taskRow(_ id: UUID) -> SQLiteStoredTask? { mirrorStore.taskRecords().first { $0.id == id.uuidString } }
+                func noteRow(_ id: UUID) -> SQLiteStoredNote? { mirrorStore.noteRecords().first { $0.id == id.uuidString } }
+                func taskRowMatches(_ task: TaskRecord) -> Bool {
+                    guard let row = taskRow(task.id) else { return false }
+                    return row.title == task.task && row.prompt == task.task && row.status == task.status
+                        && row.dryRun == task.dryRun && row.steps == task.steps && row.maxSteps == task.maxSteps
+                        && row.summary == task.summary
+                        && abs(row.createdAt - task.createdAt.timeIntervalSince1970) < 0.0001
+                        && abs(row.updatedAt - task.updatedAt.timeIntervalSince1970) < 0.0001
+                }
+                func noteRowMatches(_ note: NoteRecord) -> Bool {
+                    guard let row = noteRow(note.id) else { return false }
+                    return row.title == note.title && row.body == note.body && row.fileName == note.fileName
+                        && row.taskID == note.taskID?.uuidString && row.includeInContext == note.includeInContext
+                        && abs(row.createdAt - note.createdAt.timeIntervalSince1970) < 0.0001
+                        && abs(row.updatedAt - note.updatedAt.timeIntervalSince1970) < 0.0001
+                }
+                let mTask = mirrorWs.addTask(TaskRecord(task: "镜像任务", status: "running", maxSteps: 3))
+                mirror.flush()
+                check(taskRowMatches(mTask), "s4 mirror addTask 同步到 SQLite tasks 镜像")
+                let mTaskUpdated = mirrorWs.updateTask(id: mTask.id) { $0.task = "镜像任务改"; $0.status = "completed"; $0.steps = 2; $0.summary = "完成" }!
+                mirror.flush()
+                check(taskRowMatches(mTaskUpdated), "s4 mirror updateTask 同步字段")
+                let mNote = mirrorWs.createNote(title: "镜像笔记", body: "镜像正文", taskID: mTask.id, includeInContext: true)!
+                mirror.flush()
+                check(noteRowMatches(mNote), "s4 mirror createNote 同步到 SQLite note_files 镜像")
+                let mNoteUpdated = mirrorWs.updateNote(id: mNote.id, title: "镜像笔记改", body: "镜像正文改", includeInContext: false)!
+                mirror.flush()
+                check(noteRowMatches(mNoteUpdated), "s4 mirror updateNote 同步字段")
+                let mNoteAppended = mirrorWs.appendNote(id: mNote.id, text: "追加内容")!
+                mirror.flush()
+                check(noteRowMatches(mNoteAppended), "s4 mirror appendNote 同步正文")
+                let mNoteSaved = mirrorWs.saveNote(id: mNote.id, title: "镜像笔记存", body: "镜像正文存")!
+                mirror.flush()
+                check(noteRowMatches(mNoteSaved), "s4 mirror saveNote 同步字段")
+                mirrorWs.setNoteIncludeInContext(id: mNote.id, include: true)
+                mirror.flush()
+                if let currentNote = mirrorWs.note(id: mNote.id) {
+                    check(noteRowMatches(currentNote), "s4 mirror setNoteIncludeInContext 同步字段")
+                } else {
+                    check(false, "s4 mirror 笔记应存在")
+                }
+                // deleteTask 连带把关联笔记 task_id 清 NULL（权威源 + 镜像）
+                let mTask2 = mirrorWs.addTask(TaskRecord(task: "镜像待删任务", status: "running"))
+                let mNote2 = mirrorWs.createNote(title: "镜像待删笔记", body: "正文2", taskID: mTask2.id)!
+                mirror.flush()
+                checkEqual(mirrorWs.note(id: mNote2.id)?.taskID, mTask2.id, "s4 deleteTask 前笔记已关联任务")
+                checkEqual(noteRow(mNote2.id)?.taskID, mTask2.id.uuidString, "s4 deleteTask 前 SQLite note_files.task_id 已镜像")
+                mirrorWs.deleteTask(id: mTask2.id)
+                mirror.flush()
+                check(taskRow(mTask2.id) == nil, "s4 deleteTask 后 SQLite tasks 移除该任务")
+                checkEqual(mirrorWs.note(id: mNote2.id)?.taskID, nil, "s4 deleteTask 后权威源笔记 taskID=nil")
+                checkEqual(noteRow(mNote2.id)?.taskID, nil, "s4 deleteTask 后镜像 note_files.task_id=NULL")
+                // clearTasks 同样连带清 note_files.task_id
+                let mTask3 = mirrorWs.addTask(TaskRecord(task: "镜像待清任务", status: "running"))
+                let mNote3 = mirrorWs.createNote(title: "镜像待清笔记", body: "正文3", taskID: mTask3.id)!
+                mirror.flush()
+                mirrorWs.clearTasks()
+                mirror.flush()
+                checkEqual(try mirrorStore.rowCount(table: "tasks"), 0, "s4 clearTasks 后 SQLite tasks 为 0")
+                checkEqual(mirrorWs.note(id: mNote3.id)?.taskID, nil, "s4 clearTasks 后权威源笔记 taskID=nil")
+                checkEqual(noteRow(mNote3.id)?.taskID, nil, "s4 clearTasks 后镜像 note_files.task_id=NULL")
+                mirrorWs.deleteNote(id: mNote3.id)
+                mirror.flush()
+                check(noteRow(mNote3.id) == nil, "s4 deleteNote 后 SQLite note_files 移除该笔记")
+                let mAdded1 = mirrorWs.addNote(NoteRecord(title: "镜像直接添加", body: "直接正文"))
+                let mAdded2 = mirrorWs.createNote(title: "镜像再创建", body: "再创建正文")!
+                let mReloaded = mirrorWs.reloadNotesFromDisk()
+                mirror.flush()
+                check(mirrorWs.notes().map(\.id).contains(mAdded1.id) && mirrorWs.notes().map(\.id).contains(mAdded2.id), "s4 reload 后权威源包含新建笔记")
+                checkEqual(Set(mirrorStore.noteRecords().map(\.id)), Set(mReloaded.map { $0.id.uuidString }), "s4 reloadNotesFromDisk 后镜像 note_files 与权威源一致")
+                let allMirroredTasks = mirrorStore.taskRecords()
+                check(mirrorWs.tasks().allSatisfy { task in
+                    guard let row = allMirroredTasks.first(where: { $0.id == task.id.uuidString }) else { return false }
+                    return row.title == task.task && row.status == task.status && abs(row.updatedAt - task.updatedAt.timeIntervalSince1970) < 0.0001
+                }, "s4 镜像 tasks 与 workspace.tasks() 全量一致")
+
+                // 启动 syncAll：用 workspace 快照事务覆盖脏镜像
+                let syncWs = WorkspaceStore(path: s4Dir + "/sync-state.json", notesDirectory: s4Dir + "/sync-notes", checkpointPath: s4Dir + "/sync-cp.json", markRunningInterruptedOnLoad: false)
+                let syncTask = syncWs.addTask(TaskRecord(task: "同步任务", status: "running", maxSteps: 4))
+                let syncNote = syncWs.createNote(title: "同步笔记", body: "同步正文", taskID: syncTask.id, includeInContext: true)!
+                let syncStore = try SQLiteLocalStore(path: s4Dir + "/sync.sqlite3")
+                try syncStore.upsertTask(TaskRecord(task: "SQLite 脏任务"))
+                try syncStore.upsertNote(NoteRecord(title: "SQLite 脏笔记", body: "脏正文"))
+                checkEqual(try syncStore.rowCount(table: "tasks"), 1, "s4 syncAll 前 SQLite tasks 有脏行")
+                checkEqual(try syncStore.rowCount(table: "note_files"), 1, "s4 syncAll 前 SQLite note_files 有脏行")
+                let syncMirror = LocalStoreMirror(workspace: syncWs, store: syncStore)
+                check(syncMirror.syncAll(), "s4 syncAll 返回成功")
+                checkEqual(Set(syncStore.taskRecords().map(\.id)), [syncTask.id.uuidString], "s4 syncAll 覆盖 tasks 为权威源快照")
+                checkEqual(Set(syncStore.noteRecords().map(\.id)), [syncNote.id.uuidString], "s4 syncAll 覆盖 note_files 为权威源快照")
+                check(syncStore.taskRecords().first?.title == "同步任务", "s4 syncAll tasks 内容来自 workspace")
+                check(syncStore.noteRecords().first?.body == "同步正文", "s4 syncAll note_files 内容来自 workspace")
+            } catch {
+                check(false, "s4 镜像自测异常：\(error)")
+            }
+
+            // 工具层注入 workspace：notes.* / tasks.list 走权威源，镜像随后一致；无 workspace 旧构造仍回退
+            do {
+                let toolWs = WorkspaceStore(path: s4Dir + "/tool-state.json", notesDirectory: s4Dir + "/tool-notes", checkpointPath: s4Dir + "/tool-cp.json", markRunningInterruptedOnLoad: false)
+                let toolStore = try SQLiteLocalStore(path: s4Dir + "/tool.sqlite3")
+                let toolMirror = LocalStoreMirror(workspace: toolWs, store: toolStore)
+                let legacyNotesDir = s4Dir + "/legacy-notes"
+                let dispatcher = LocalToolDispatcher(store: toolStore, notesDirectory: legacyNotesDir, workspace: toolWs)
+                check(dispatcher.workspace != nil, "s4 LocalToolDispatcher 注入 workspace")
+                let writeOut = dispatcher.handle(OfficialToolEvent(callID: "s4-tool-1", name: "notes.write", arguments: .object([
+                    "title": .string("工具笔记"),
+                    "body": .string("工具正文")
+                ])))
+                let writeObj: [String: OfficialJSONValue]
+                if case .object(let obj)? = writeOut.result { writeObj = obj } else { writeObj = [:] }
+                let createdID = writeObj["id"]?.stringValue ?? ""
+                check(writeOut.ok && writeObj["created"]?.boolValue == true, "s4 notes.write 经 workspace 创建")
+                let wsNote = toolWs.findNote(reference: "工具笔记")
+                check(wsNote != nil && wsNote?.id.uuidString == createdID && wsNote?.body == "工具正文", "s4 notes.write 写入权威源 workspace")
+                check(NotesFileStore(directory: legacyNotesDir).list().isEmpty, "s4 注入 workspace 后不写旧 NotesFileStore 目录")
+                toolMirror.flush()
+                check(toolStore.noteRecords().contains { $0.id == createdID && $0.title == "工具笔记" && $0.body == "工具正文" }, "s4 notes.write 经镜像进 SQLite")
+                let readOut = dispatcher.handle(OfficialToolEvent(callID: "s4-tool-2", name: "notes.read", arguments: .object(["id": .string(createdID)])))
+                if case .object(let obj)? = readOut.result {
+                    check(readOut.ok && obj["body"]?.stringValue == "工具正文", "s4 notes.read 返回 workspace 正文")
+                } else {
+                    check(false, "s4 notes.read 应返回对象")
+                }
+                let appendOut = dispatcher.handle(OfficialToolEvent(callID: "s4-tool-3", name: "notes.append", arguments: .object(["id": .string(createdID), "text": .string("追加工具")])))
+                if case .object(let obj)? = appendOut.result {
+                    check(appendOut.ok && obj["appended"]?.boolValue == true, "s4 notes.append 经 workspace 成功")
+                } else {
+                    check(false, "s4 notes.append 应返回对象")
+                }
+                check(toolWs.note(id: UUID(uuidString: createdID) ?? UUID())?.body.contains("追加工具") == true, "s4 notes.append 写入权威源")
+                let listOut = dispatcher.handle(OfficialToolEvent(callID: "s4-tool-4", name: "notes.list", arguments: nil))
+                if case .object(let obj)? = listOut.result {
+                    checkEqual(obj["count"]?.doubleValue, 1, "s4 notes.list 从 workspace 计数")
+                    check((obj["source"]?.stringValue ?? "").contains("工作区"), "s4 notes.list source 标工作区权威源")
+                } else {
+                    check(false, "s4 notes.list 应返回对象")
+                }
+                let toolTask = toolWs.addTask(TaskRecord(task: "工具任务", status: "running", maxSteps: 5))
+                try toolStore.upsertTask(TaskRecord(task: "SQLite 脏任务（不应被读取）"))
+                let tasksOut = dispatcher.handle(OfficialToolEvent(callID: "s4-tool-5", name: "tasks.list", arguments: nil))
+                if case .object(let obj)? = tasksOut.result, case .array(let items)? = obj["tasks"] {
+                    checkEqual(items.count, toolWs.tasks().count, "s4 tasks.list 条数与 workspace.tasks() 一致")
+                    if case .object(let first)? = items.first {
+                        checkEqual(first["id"]?.stringValue, toolTask.id.uuidString, "s4 tasks.list 首条 id 来自 workspace")
+                        checkEqual(first["title"]?.stringValue, "工具任务", "s4 tasks.list 首条 title 来自 workspace")
+                    } else {
+                        check(false, "s4 tasks.list 条目应为对象")
+                    }
+                    check(!items.contains { item in
+                        if case .object(let o) = item { return o["title"]?.stringValue?.contains("SQLite 脏任务") == true }
+                        return false
+                    }, "s4 tasks.list 不读 SQLite 脏行")
+                } else {
+                    check(false, "s4 tasks.list 应返回 tasks 数组")
+                }
+                let responder = LocalEventResponder(store: toolStore, notesDirectory: legacyNotesDir, workspace: toolWs)
+                let outbound = responder.handle(.tool(OfficialToolEvent(callID: "s4-resp-1", name: "notes.write", arguments: .object(["title": .string("事件笔记"), "body": .string("事件正文")]))))
+                checkEqual(outbound.first?.wireType, "tool.result.submit", "s4 LocalEventResponder 注入 workspace 产 tool.result.submit")
+                check(outbound.first?.payloadJSON.contains("\"ok\":true") == true, "s4 LocalEventResponder workspace 工具调用 ok")
+                check(toolWs.findNote(reference: "事件笔记") != nil, "s4 LocalEventResponder notes.write 写入 workspace")
+                let fallbackDispatcher = LocalToolDispatcher(store: toolStore, notesDirectory: s4Dir + "/fallback-notes")
+                check(fallbackDispatcher.workspace == nil, "s4 旧构造无 workspace（离线回退）")
+                let fallbackWrite = fallbackDispatcher.handle(OfficialToolEvent(callID: "s4-fallback-1", name: "notes.write", arguments: .object(["title": .string("回退笔记"), "body": .string("回退正文")])))
+                check(fallbackWrite.ok, "s4 无 workspace 旧构造 notes.write 仍可用（离线回退）")
+                toolMirror.flush()
+            } catch {
+                check(false, "s4 工具注入自测异常：\(error)")
+            }
+
+            // 诊断窗：真实源与 SQLite 镜像分开计数
+            do {
+                let diagWs = WorkspaceStore(path: s4Dir + "/diag-state.json", notesDirectory: s4Dir + "/diag-notes", checkpointPath: s4Dir + "/diag-cp.json", markRunningInterruptedOnLoad: false)
+                _ = diagWs.addTask(TaskRecord(task: "诊断任务1"))
+                _ = diagWs.addTask(TaskRecord(task: "诊断任务2"))
+                _ = diagWs.createNote(title: "诊断笔记1", body: "x")
+                let diagStore = try SQLiteLocalStore(path: s4Dir + "/diag.sqlite3")
+                for i in 0..<3 { try diagStore.upsertTask(TaskRecord(task: "镜像任务\(i)")) }
+                for i in 0..<5 { _ = try diagStore.appendHistoryEntry(sessionID: "diag-s", role: "user", kind: "round_summary", text: "历史\(i)") }
+                let lines = DiagnosticsWindowController.sourceSummaryLines(workspace: diagWs, store: diagStore)
+                checkEqual(lines.count, 2, "s4 诊断来源输出两行")
+                checkEqual(lines.first ?? "", "真实源：tasks=2 notes=1", "s4 诊断真实源计数来自 workspace")
+                check(lines.last?.hasPrefix("SQLite 镜像：") == true, "s4 诊断含 SQLite 镜像标签")
+                check((lines.last ?? "").contains("tasks=3") && (lines.last ?? "").contains("notes=0") && (lines.last ?? "").contains("history=5"), "s4 诊断 SQLite 镜像计数来自 SQLite")
+                check((lines.first ?? "").contains("SQLite 镜像") == false, "s4 诊断真实源行不混入镜像标签")
+                let noStoreLines = DiagnosticsWindowController.sourceSummaryLines(workspace: diagWs, store: nil)
+                checkEqual(noStoreLines, ["真实源：tasks=2 notes=1", "SQLite 镜像：未启用"], "s4 诊断无 SQLite 时标注未启用")
+            } catch {
+                check(false, "s4 诊断自测异常：\(error)")
+            }
+
+            // 轮状态记录 command_result（供 OverlayUI 在轮末写入下一轮 conversation）
+            let roundState = RoundExecutionState()
+            check(roundState.snapshot().commandResults.isEmpty, "s4 轮状态初始 commandResults 为空")
+            let roundRendered = ReadOnlyResultFormatter.observe(action: .inspect(query: nil), outcome: .executed("inspect -> axContext: Save token=\(fakeKey)")).render()
+            roundState.recordCommandResult(roundRendered)
+            roundState.recordCommandResult(blockedObs.render())
+            checkEqual(roundState.snapshot().commandResults, [roundRendered, blockedObs.render()], "s4 轮状态记录只读 command_result 供下一轮 conversation")
+            check(!roundRendered.contains(fakeKey), "s4 轮状态 command_result 不含假密钥原文")
+
+            // MARK: 7) P1 修复：e2e 钩子完成/暂停会话读取 + 只读持久化审计/历史脱敏
+            let p1CommandEntry = ConversationEntry(role: .user, kind: "command_result", text: roundRendered)
+            let completedHookEntries = E2EConversationHook.latestConversationEntries(
+                lastFinal: [p1CommandEntry],
+                checkpoints: []
+            )
+            check(
+                completedHookEntries.contains { $0.kind == "command_result" && $0.text == roundRendered },
+                "s4 P1-1 完成态钩子优先返回内存最终 conversation 且含 command_result"
+            )
+
+            let hookStore = TaskCheckpointStore(path: s4Dir + "/p1-hook-checkpoint.json")
+            let pausedCheckpoint = TaskCheckpoint(
+                id: "p1-paused-cp",
+                prompt: "暂停态钩子",
+                step: 1,
+                totalSteps: 2,
+                history: [],
+                status: TaskCheckpoint.statusPaused,
+                conversation: [p1CommandEntry]
+            )
+            hookStore.save(pausedCheckpoint)
+            let pausedHookEntries = E2EConversationHook.latestConversationEntries(
+                lastFinal: [],
+                checkpoints: hookStore.all()
+            )
+            check(
+                pausedHookEntries.contains { $0.kind == "command_result" && $0.text == roundRendered },
+                "s4 P1-1 暂停态钩子回退 checkpoint conversation 且含 command_result"
+            )
+            let staleCheckpoint = TaskCheckpoint(
+                id: "p1-stale-cp",
+                prompt: "旧断点",
+                updatedAt: Date(timeIntervalSince1970: 1),
+                conversation: [ConversationEntry(role: .assistant, kind: "round_summary", text: "旧摘要")]
+            )
+            let prioritizedHookEntries = E2EConversationHook.latestConversationEntries(
+                lastFinal: [p1CommandEntry],
+                checkpoints: [staleCheckpoint]
+            )
+            checkEqual(
+                prioritizedHookEntries.map(\.text),
+                [roundRendered],
+                "s4 P1-1 内存最终 conversation 优先于旧 checkpoint"
+            )
+
+            let clipAuditLine = ReadOnlyPersistenceFormatter.auditLine(
+                step: 1,
+                action: .clipboardRead,
+                outcome: .executed("clipboard_read -> token=\(fakeKey) password=\(fakePassword)")
+            )
+            check(
+                clipAuditLine.contains("[REDACTED]")
+                    && !clipAuditLine.contains(fakeKey)
+                    && !clipAuditLine.contains(fakePassword),
+                "s4 P1-2 只读审计行脱敏"
+            )
+            check(!clipAuditLine.contains("\n") && !clipAuditLine.contains("\r"), "s4 P1-2 只读审计行保持单行")
+            let inspectAuditLine = ReadOnlyPersistenceFormatter.auditLine(
+                step: 2,
+                action: .inspect(query: nil),
+                outcome: .executed("inspect -> axContext:\nSave token=\(fakeKey) password=\(fakePassword)")
+            )
+            check(
+                inspectAuditLine.contains("axContext")
+                    && inspectAuditLine.contains("[REDACTED]")
+                    && !inspectAuditLine.contains(fakeKey)
+                    && !inspectAuditLine.contains(fakePassword),
+                "s4 P1-2 inspect 审计行不含假密钥/假密码"
+            )
+            check(!inspectAuditLine.contains("\n") && !inspectAuditLine.contains("\r"), "s4 P1-2 inspect 审计行保持单行")
+            let blockedFeedbackLine = ReadOnlyPersistenceFormatter.failureFeedback(
+                step: 2,
+                action: .axQuery(spec: AXQuerySpec(role: "AXButton", title: "Save")),
+                outcome: .blocked("AX 权限不足 token=\(fakeKey) password=\(fakePassword)")
+            )
+            let failedFeedbackLine = ReadOnlyPersistenceFormatter.failureFeedback(
+                step: 3,
+                action: .clipboardRead,
+                outcome: .failed("读取失败 token=\(fakeKey) password=\(fakePassword)")
+            )
+            for feedback in [blockedFeedbackLine, failedFeedbackLine] {
+                check(
+                    feedback.contains("[REDACTED]")
+                        && !feedback.contains(fakeKey)
+                        && !feedback.contains(fakePassword),
+                    "s4 P1-2 只读失败/阻止 feedback 脱敏"
+                )
+                check(!feedback.contains("\n") && !feedback.contains("\r"), "s4 P1-2 只读失败/阻止 feedback 保持单行")
+            }
+
+            let safePersistPath = s4Dir + "/p1-persist-state.json"
+            let safePersistNotes = s4Dir + "/p1-persist-notes"
+            let safePersistCheckpoint = s4Dir + "/p1-persist-cp.json"
+            let safePersistWs = WorkspaceStore(
+                path: safePersistPath,
+                notesDirectory: safePersistNotes,
+                checkpointPath: safePersistCheckpoint,
+                markRunningInterruptedOnLoad: false
+            )
+            safePersistWs.appendAudit(kind: "action", message: clipAuditLine)
+            safePersistWs.appendAudit(kind: "action", message: inspectAuditLine)
+            safePersistWs.appendAudit(kind: "execution", message: blockedFeedbackLine)
+            safePersistWs.appendAudit(kind: "execution", message: failedFeedbackLine)
+            let auditText = safePersistWs.audit().map(\.message).joined(separator: "\n")
+            check(
+                !auditText.contains(fakeKey) && !auditText.contains(fakePassword),
+                "s4 P1-2 workspace.audit 不含假密钥/假密码"
+            )
+            let persistedAuditWs = WorkspaceStore(
+                path: safePersistPath,
+                notesDirectory: safePersistNotes,
+                checkpointPath: safePersistCheckpoint,
+                markRunningInterruptedOnLoad: false
+            )
+            let persistedAuditText = persistedAuditWs.audit().map(\.message).joined(separator: "\n")
+            check(
+                !persistedAuditText.contains(fakeKey) && !persistedAuditText.contains(fakePassword),
+                "s4 P1-2 state.json 审计持久化不含假密钥/假密码"
+            )
+            let p1Checkpoint = TaskCheckpoint(
+                id: "p1-persist-cp",
+                prompt: "P1-2",
+                step: 1,
+                totalSteps: 2,
+                history: [clipAuditLine, inspectAuditLine, blockedFeedbackLine, failedFeedbackLine],
+                status: TaskCheckpoint.statusPaused
+            )
+            safePersistWs.checkpointStore.save(p1Checkpoint)
+            let loadedP1Checkpoint = safePersistWs.checkpointStore.load(id: "p1-persist-cp")
+            let checkpointHistoryText = (loadedP1Checkpoint?.history ?? []).joined(separator: "\n")
+            check(
+                !checkpointHistoryText.contains(fakeKey) && !checkpointHistoryText.contains(fakePassword),
+                "s4 P1-2 cp.history 不含假密钥/假密码"
+            )
+            let checkpointFileText = (try? String(contentsOfFile: safePersistWs.checkpointStore.path, encoding: .utf8)) ?? ""
+            check(
+                !checkpointFileText.contains(fakeKey) && !checkpointFileText.contains(fakePassword),
+                "s4 P1-2 checkpoint.json 不含假密钥/假密码"
+            )
+            var restoredConversation = LocalConversation()
+            restoredConversation.importLegacyHistory(loadedP1Checkpoint?.history ?? [])
+            let restoredConversationText = restoredConversation.prompts.joined(separator: "\n")
+            check(
+                !restoredConversationText.contains(fakeKey) && !restoredConversationText.contains(fakePassword),
+                "s4 P1-2 恢复会话不回灌假密钥/假密码"
+            )
+        }
+    }
+
+    /// 仅自测夹具：保存/恢复系统剪贴板（含所有类型），避免 clipboard_read 自测污染用户剪贴板。
+    private static func withPreservedPasteboard<T>(_ body: () -> T) -> T {
+        let pasteboard = NSPasteboard.general
+        let savedItems: [[(NSPasteboard.PasteboardType, Data)]] = (pasteboard.pasteboardItems ?? []).map { item in
+            item.types.compactMap { type in
+                guard let data = item.data(forType: type) else { return nil }
+                return (type, data)
+            }
+        }
+        defer {
+            pasteboard.clearContents()
+            let restored: [NSPasteboardItem] = savedItems.map { pairs in
+                let item = NSPasteboardItem()
+                for (type, data) in pairs { item.setData(data, forType: type) }
+                return item
+            }
+            if !restored.isEmpty { pasteboard.writeObjects(restored) }
+        }
+        return body()
+    }
+
+    /// 仅自测夹具：用独立连接向 SQLite 预留历史表写行（生产代码不直接拼 SQL）。
+    private static func rawSQLiteExec(path: String, statements: [String]) -> Bool {
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let db = handle else {
+            if let handle { sqlite3_close(handle) }
+            return false
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 3000)
+        for sql in statements {
+            var errorPointer: UnsafeMutablePointer<CChar>?
+            let rc = sqlite3_exec(db, sql, nil, nil, &errorPointer)
+            if let errorPointer { sqlite3_free(errorPointer) }
+            if rc != SQLITE_OK { return false }
+        }
+        return true
+    }
+
+    /// 仅自测夹具：对 SQLite 文件执行只读标量 COUNT 查询。
+    private static func rawSQLiteScalarInt(path: String, sql: String) -> Int? {
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db = handle else {
+            if let handle { sqlite3_close(handle) }
+            return nil
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 3000)
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            if let statement { sqlite3_finalize(statement) }
+            return nil
+        }
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+        return Int(sqlite3_column_int64(statement, 0))
     }
 
     private static var PermissionStepTitlesConsistent: Bool {

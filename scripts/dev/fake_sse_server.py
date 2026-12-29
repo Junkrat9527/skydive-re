@@ -87,6 +87,10 @@ def make_handler(state, recorder):
                 self._serve_s2_physical(seq)
             elif state.scenario == "s3_canvas":
                 self._serve_s3_canvas(seq)
+            elif state.scenario == "s4_readonly":
+                self._serve_s4_readonly(seq)
+            elif state.scenario == "s4_history":
+                self._serve_s4_history(seq)
             elif state.scenario in SCENARIOS:
                 self._send_json(
                     501,
@@ -249,6 +253,20 @@ def make_handler(state, recorder):
                 )
                 return
             self._serve_unexpected("s3_canvas", seq)
+
+        def _serve_s4_readonly(self, seq):
+            if seq == 1:
+                self._serve_scenario_content(
+                    "clipboard_read\nax_query role=button\ninspect\nwait 50ms\n",
+                )
+                return
+            if seq == 2:
+                self._serve_scenario_content("done s4_readonly 通过\n")
+                return
+            self._serve_unexpected("s4_readonly", seq)
+
+        def _serve_s4_history(self, seq):
+            self._serve_unexpected("s4_history", seq)
 
     return Handler
 

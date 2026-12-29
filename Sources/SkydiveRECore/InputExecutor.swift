@@ -1592,7 +1592,11 @@ public struct PhysicalInputQuietGate: Equatable, Sendable {
 }
 
 public enum SystemInspector {
-    public static func inspect(query: String?, context: SafetyContext = .live()) -> String {
+    public static func inspect(
+        query: String?,
+        context: SafetyContext = .live(),
+        accessibilityService: AccessibilityService = .shared
+    ) -> String {
         var parts: [String] = []
         parts.append("frontmost=\(context.frontmostName ?? "unknown") [\(context.frontmostBundleID ?? "unknown")]")
         parts.append("screenBounds=\(Int(context.screenBounds.width))x\(Int(context.screenBounds.height))@(\(Int(context.screenBounds.minX)),\(Int(context.screenBounds.minY)))")
@@ -1613,6 +1617,19 @@ public enum SystemInspector {
             parts.append("selectedDisplay=\(ScreenshotContext.summary(selected))")
         }
         parts.append("confirmTimeout=\(ConfirmationRequest.defaultTimeoutNumberText)s")
+        // 复用 AX 上下文摘要（最多 600 字符）；权限不足/失败给出可读失败文本，不阻塞 inspect。
+        let ax = accessibilityService.contextPayload(maxChars: 600)
+        if let error = ax.error, !error.isEmpty {
+            let singleLine = error
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            parts.append("axError=\(singleLine)")
+        } else if let payload = ax.payload, !payload.text.isEmpty {
+            parts.append("axContext:\n\(payload.text)")
+        } else {
+            parts.append("axError=无法读取辅助功能界面摘要")
+        }
         if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             parts.append("query=\(query)")
         }
@@ -2042,7 +2059,7 @@ public final class InputExecutor {
             return ExecutionRecord(action: action, outcome: .done(message ?? ""))
         }
         if case .inspect(let query) = action {
-            let info = SystemInspector.inspect(query: query, context: context)
+            let info = SystemInspector.inspect(query: query, context: context, accessibilityService: accessibilityService)
             if dryRun {
                 return ExecutionRecord(action: action, outcome: .dryRun("inspect -> \(info)"))
             }
@@ -2483,7 +2500,7 @@ public final class InputExecutor {
             return ExecutionRecord(action: action, outcome: .executed("mouse_button_release \(button ?? "all")"))
         case .clipboardRead:
             let text = ClipboardService.read()
-            return ExecutionRecord(action: action, outcome: .executed("clipboard_read -> \(text.prefix(500))"))
+            return ExecutionRecord(action: action, outcome: .executed("clipboard_read -> \(text)"))
         case .clipboardWrite(let text):
             let ok = ClipboardService.write(text)
             return ExecutionRecord(action: action, outcome: ok ? .executed("clipboard_write \(text.count) 字符") : .failed("写入剪贴板失败"))

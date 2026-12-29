@@ -294,6 +294,7 @@ final class RoundExecutionState: @unchecked Sendable {
         let actionResults: [String]
         let safeActionSummaries: [String]
         let safeOutcomeSummaries: [String]
+        let commandResults: [String]
         let historyLines: [String]
         let visibleAnswer: String
         let deferredProgressMessage: String?
@@ -312,6 +313,7 @@ final class RoundExecutionState: @unchecked Sendable {
     private var actionResultsValue: [String] = []
     private var safeActionSummariesValue: [String] = []
     private var safeOutcomeSummariesValue: [String] = []
+    private var commandResultsValue: [String] = []
     private var historyLinesValue: [String] = []
     private var visibleAnswerValue = ""
     private var deferredProgressValue: String?
@@ -448,6 +450,13 @@ final class RoundExecutionState: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// 只读动作的 command_result 观测（已脱敏/转义/限长），轮末 barrier 后由任务循环并入 conversation。
+    func recordCommandResult(_ rendered: String) {
+        lock.lock()
+        commandResultsValue.append(rendered)
+        lock.unlock()
+    }
+
     /// SSE 侧事件（取消确认/仅模型命令/解析错误反馈）追加记录。
     func appendEventLine(_ line: String, safeAction: String? = nil, safeOutcome: String? = nil, appendHistory: Bool = true) {
         lock.lock()
@@ -501,12 +510,35 @@ final class RoundExecutionState: @unchecked Sendable {
             actionResults: actionResultsValue,
             safeActionSummaries: safeActionSummariesValue,
             safeOutcomeSummaries: safeOutcomeSummariesValue,
+            commandResults: commandResultsValue,
             historyLines: historyLinesValue,
             visibleAnswer: visibleAnswerValue,
             deferredProgressMessage: deferredProgressValue,
             continuationNotes: continuationNotesValue,
             actionDurationMs: actionDurationMsValue
         )
+    }
+}
+
+/// 只读动作写入审计/历史/反馈前的安全格式：复用已有脱敏与限长，避免原文密钥落盘。
+enum ReadOnlyPersistenceFormatter {
+    static func auditLine(step: Int, action: Action, outcome: ExecutionOutcome) -> String {
+        let safeOutcome = ConversationRoundSummary.safeOutcomeSummary(for: action, outcome: outcome)
+        return "第\(step)轮 \(action.name) -> \(safeOutcome)"
+    }
+
+    static func failureFeedback(step: Int, action: Action, outcome: ExecutionOutcome) -> String {
+        let safeOutcome = ConversationRoundSummary.safeOutcomeSummary(for: action, outcome: outcome)
+        return "第\(step)轮只读动作「\(action.name)」\(safeOutcome)（已生成 command_result，继续任务）"
+    }
+}
+
+/// e2e 会话读取规则：优先控制器内存保留的最终会话，再回退断点文件。
+enum E2EConversationHook {
+    static func latestConversationEntries(lastFinal: [ConversationEntry], checkpoints: [TaskCheckpoint]) -> [ConversationEntry] {
+        if !lastFinal.isEmpty { return lastFinal }
+        let all = checkpoints.sorted { $0.updatedAt < $1.updatedAt }
+        return all.reversed().first { !$0.conversation.isEmpty }?.conversation ?? []
     }
 }
 
@@ -533,6 +565,7 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     /// 本地 SQLite 存储与事件桥（公开表名照做，其余为本地扩展/本地等价）。
     let localStore: SQLiteLocalStore?
     let localEventResponder: LocalEventResponder?
+    let storeMirror: LocalStoreMirror?
     var localMigrationReport: LocalMigrationReport?
     /// 本地遥测（本地模型往返/帧采集/动作耗时，非官方 RTT）。
     let telemetryRecorder = LocalTelemetryRecorder()
@@ -595,6 +628,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     /// s3_canvas 端到端验收钩子：本轮截图真实像素尺寸与显示器全局 bounds。
     let e2eRoundFramePixel = LockedBox<CGSize?>(nil)
     let e2eRoundDisplayBounds = LockedBox<CGRect?>(nil)
+    /// P1-1：完成任务会删除断点，内存保留最近一次最终 conversation 供 e2e 钩子读取。
+    let e2eLastFinalConversation = LockedBox<[ConversationEntry]>([])
     /// 当前/最近任务级执行作用域（队列、确认门、打断控制、账本）。
     var activeTaskScope: TaskExecutionScope?
     var hotKey: GlobalHotKey?
@@ -718,7 +753,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         self.taskQueue = queueStore.load()
         let sqlite = try? SQLiteLocalStore(path: SQLiteLocalStore.defaultPath)
         self.localStore = sqlite
-        self.localEventResponder = sqlite.map { LocalEventResponder(store: $0, notesStore: workspace.notesStore) }
+        self.localEventResponder = sqlite.map { LocalEventResponder(store: $0, notesStore: workspace.notesStore, workspace: workspace) }
+        self.storeMirror = sqlite.map { LocalStoreMirror(workspace: workspace, store: $0) }
         self.settings = loadedSettings
         self.dryRun = loadedSettings.dryRunByDefault
         super.init()
@@ -1925,6 +1961,14 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         physicalInputMonitor.injectForE2E(kind)
     }
 
+    /// 端到端验收钩子：优先读取控制器内存中的最终会话，再回退最近一次断点会话。
+    func latestConversationEntriesForE2E() -> [ConversationEntry] {
+        E2EConversationHook.latestConversationEntries(
+            lastFinal: e2eLastFinalConversation.get(),
+            checkpoints: checkpointStore.all()
+        )
+    }
+
     @objc private func capsuleBackgroundClicked() {
         focusComposerInput()
     }
@@ -2378,6 +2422,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             responder.toolDispatcher.queueProvider = { [weak self] in self?.queueSnapshot().tasks ?? [] }
             responder.toolDispatcher.telemetryProvider = { [weak self] in self?.telemetryRecorder.latest() }
         }
+        // 启动后用 workspace 快照覆盖 SQLite tasks/note_files 镜像（迁移完成后执行一次）。
+        storeMirror?.syncAll()
         // 上次进程异常退出遗留的 running 队列项没有实际执行者，转为可恢复的 stopped，避免卡住单执行。
         queueLock.lock()
         let staleRunning = taskQueue.tasks.filter { $0.status == .running }
@@ -4181,7 +4227,20 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                         taskScope.ledger.append(entry)
                         let safeAction = ConversationRoundSummary.safeActionSummary(action)
                         let safeOutcome = ConversationRoundSummary.safeOutcomeSummary(for: action, outcome: record.outcome)
-                        let line = "第\(step)轮 \(action.summary) -> \(outcomeText(record.outcome))"
+                        let isReadOnlyResult = ReadOnlyResultFormatter.isReadOnlyAction(action)
+                        let readOnlyObservation = isReadOnlyResult
+                            ? ReadOnlyResultFormatter.observe(action: action, outcome: record.outcome)
+                            : nil
+                        if let readOnlyObservation {
+                            roundState.recordCommandResult(readOnlyObservation.render())
+                        }
+                        let line: String
+                        if isReadOnlyResult {
+                            // 只读原文可能含完整剪贴板/AX 文本，审计与历史仅落脱敏单行摘要。
+                            line = ReadOnlyPersistenceFormatter.auditLine(step: step, action: action, outcome: record.outcome)
+                        } else {
+                            line = "第\(step)轮 \(action.summary) -> \(outcomeText(record.outcome))"
+                        }
                         roundState.recordExecuted(entry: entry, line: line, safeAction: safeAction, safeOutcome: safeOutcome)
                         roundLastActionCompletedAt.set(finishedAt)
                         self.workspace.appendAudit(kind: "action", message: line)
@@ -4199,6 +4258,17 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                             taskScope.actionQueue.discardPending()
                             _ = taskScope.releaseAllHeldInputs()
                         case .blocked(let reason):
+                            if isReadOnlyResult {
+                                // 只读动作被阻止（如 AX 权限不足）只记录结果，不阻塞任务继续下一轮。
+                                let feedback = ReadOnlyPersistenceFormatter.failureFeedback(
+                                    step: step,
+                                    action: action,
+                                    outcome: record.outcome
+                                )
+                                roundState.recordRecoverableFeedback(feedback, safeOutcome: "只读动作被阻止，已记录结果并继续")
+                                self.workspace.appendAudit(kind: "execution", message: feedback)
+                                break
+                            }
                             if taskScope.runControl.isInterrupted {
                                 taskScope.actionQueue.discardPending()
                                 _ = taskScope.releaseAllHeldInputs()
@@ -4208,6 +4278,17 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                             taskScope.actionQueue.discardPending()
                             _ = taskScope.releaseAllHeldInputs()
                         case .failed(let reason):
+                            if isReadOnlyResult {
+                                // 只读动作失败/权限不足同样不阻塞任务，交由下一轮模型根据 ok=false 结果自行调整。
+                                let feedback = ReadOnlyPersistenceFormatter.failureFeedback(
+                                    step: step,
+                                    action: action,
+                                    outcome: record.outcome
+                                )
+                                roundState.recordRecoverableFeedback(feedback, safeOutcome: "只读动作失败，已记录结果并继续")
+                                self.workspace.appendAudit(kind: "execution", message: feedback)
+                                break
+                            }
                             switch roundState.recordFailure(record.outcome, action: action, step: step) {
                             case .recoverable(let feedback, _):
                                 roundState.recordRecoverableFeedback(feedback, safeOutcome: "动作 \(action.name) 失败，已反馈纠错")
@@ -4590,6 +4671,9 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     )
                     self.recordLocalTelemetry(localSample)
                     // 可恢复解析错误已在 handleStreamEvents 转为反馈；这里不再把单次解析错误升级为整个任务失败。
+                    for rendered in snap.commandResults {
+                        conversation.appendCommandResult(rendered)
+                    }
                     conversation.appendUserObservation(roundObservationText, kind: "round_observation")
                     let roundSummary = ConversationRoundSummary(
                         actions: roundSafeActionSummaries,
@@ -4832,6 +4916,8 @@ final class OverlayController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 if injection.hasVoiceOrigin { followUpOrigin = .voice }
                 self.workspace.appendAudit(kind: "steering", message: "任务结束前收到补充指令，追加为后续任务（\(leftoverItems.count) 条）")
             }
+            // P1-1：完成任务会在下方删除断点，先复制最终 conversation 到内存供 e2e 钩子读取。
+            self.e2eLastFinalConversation.set(conversation.entries)
             // 完成：删除断点；停止/出错/安全阻断/达到上限/画面暂停：保留可恢复断点。
             var finalCheckpoint: TaskCheckpoint?
             if followUpPrompt != nil {

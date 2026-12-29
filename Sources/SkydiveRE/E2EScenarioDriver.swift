@@ -4,7 +4,7 @@ import CoreGraphics
 import SkydiveRECore
 
 /// 实机验收驱动：仅在 `SKYDIVE_E2E_SCENARIO` 非空时由主线程创建。
-/// s1/s2 场景已实现；s3/s4 场景保留注册占位，由后续 slice 补全。
+/// s1/s2/s3/s4 场景均已实现。
 final class E2EScenarioDriver {
     private enum Stage {
         case boot
@@ -24,6 +24,8 @@ final class E2EScenarioDriver {
         case s2PhysicalHold
         case s2PhysicalDone
         case s3CanvasWaiting
+        case s4ReadonlyWaiting
+        case s4HistoryWaiting
         case finished
     }
 
@@ -33,6 +35,9 @@ final class E2EScenarioDriver {
     ]
     private static let expectedProse = "这是 s1 固定任务的无标记纯文字，不应被执行或当作回答。"
     private static let finalAnswer = "s1_sse 通过"
+    private static let s4FakeKey = "sk-s4FakeKey1234567890ABCD"
+    private static let s4FakePassword = "s4FakePass987654321"
+    private static let s4HistorySessionID = "s4-history"
 
     private weak var controller: OverlayController?
     private let scenario: String
@@ -47,6 +52,8 @@ final class E2EScenarioDriver {
     private var physicalTaskStartedAt: Date?
     private var physicalInjectedAt: Date?
     private var exitReleaseDeadline: Date?
+    private var s4HistoryLatestEntryID = ""
+    private var s4HistoryLatestText = ""
 
     init(controller: OverlayController, scenario: String) {
         self.controller = controller
@@ -80,7 +87,10 @@ final class E2EScenarioDriver {
             finish(exitCode: 2)
             return
         }
-        let implementedScenarios: Set<String> = ["s1_sse", "s2_confirm", "s2_hold", "s2_physical", "s3_canvas"]
+        let implementedScenarios: Set<String> = [
+            "s1_sse", "s2_confirm", "s2_hold", "s2_physical",
+            "s3_canvas", "s4_readonly", "s4_history"
+        ]
         guard implementedScenarios.contains(scenario) else {
             emitStateSnapshot(extra: [
                 "implementation": "pending",
@@ -142,6 +152,55 @@ final class E2EScenarioDriver {
                 ])
                 stage = .s3CanvasWaiting
                 controller.runE2ETask(prompt: "s3_canvas：验证 canvas 几何映射")
+            case "s4_readonly":
+                _ = ClipboardService.write("token=\(Self.s4FakeKey) password=\(Self.s4FakePassword)")
+                emitStateSnapshot(extra: [
+                    "phase": "submitting_readonly_task",
+                    "clipboard_seeded": true
+                ])
+                stage = .s4ReadonlyWaiting
+                controller.runE2ETask(prompt: "s4_readonly：验证只读结果脱敏回传")
+            case "s4_history":
+                guard let store = controller.localStore else {
+                    recordAssertion(id: "s4_history_store_ready", pass: false, detail: "SQLiteLocalStore 不可用")
+                    emitStateSnapshot(extra: ["phase": "s4_history_store_missing"])
+                    finish(exitCode: 1)
+                    return
+                }
+                let base = Date().timeIntervalSince1970 - 600.0
+                var seedFailure: String?
+                for index in 0..<450 {
+                    let text = "历史条目 \(index)"
+                    do {
+                        let entry = try store.appendHistoryEntry(
+                            sessionID: Self.s4HistorySessionID,
+                            role: index % 2 == 0 ? "user" : "assistant",
+                            kind: "round_summary",
+                            text: text,
+                            createdAt: Date(timeIntervalSince1970: base + Double(index))
+                        )
+                        if index == 449 {
+                            s4HistoryLatestEntryID = entry.id
+                            s4HistoryLatestText = text
+                        }
+                    } catch {
+                        seedFailure = error.localizedDescription
+                        break
+                    }
+                }
+                if let seedFailure {
+                    recordAssertion(id: "s4_history_seed_450", pass: false, detail: "写入 450 条历史失败：\(seedFailure)")
+                    emitStateSnapshot(extra: ["phase": "s4_history_seed_failed"])
+                    finish(exitCode: 1)
+                    return
+                }
+                recordAssertion(id: "s4_history_seed_450", pass: true, detail: "经 SQLiteLocalStore.appendHistoryEntry 写入 450 条历史（createdAt 单调递增）")
+                emitStateSnapshot(extra: [
+                    "phase": "s4_history_seeded",
+                    "seeded": 450,
+                    "latest_id": s4HistoryLatestEntryID
+                ])
+                stage = .s4HistoryWaiting
             default:
                 break
             }
@@ -817,6 +876,193 @@ final class E2EScenarioDriver {
                 "last_task_final_message": controller.lastTaskFinalMessage
             ])
             finish(exitCode: geometryMatches && completed ? 0 : 1)
+        case .s4ReadonlyWaiting:
+            guard !controller.running else { return }
+            let entries = controller.latestConversationEntriesForE2E()
+            let commandEntries = entries.filter { $0.kind == "command_result" }
+            let allText = entries.map(\.text).joined(separator: "\n")
+            let containsCommandResult = allText.contains("command_result action=")
+            let containsRedacted = allText.contains("[REDACTED]")
+            let containsRawSecret = allText.contains(Self.s4FakeKey) || allText.contains(Self.s4FakePassword)
+            let inspectHasAX = commandEntries.contains { entry in
+                entry.text.contains("action=inspect")
+                    && (entry.text.contains("axContext") || entry.text.contains("axError"))
+            }
+            let completed = controller.lastTaskStatus == TaskCheckpoint.statusCompleted
+                && controller.lastTaskFinalMessage == "s4_readonly 通过"
+            let commandPass = commandEntries.count >= 3 && containsCommandResult
+            let redactPass = containsRedacted && !containsRawSecret
+            recordAssertion(
+                id: "s4_readonly_completed",
+                pass: completed,
+                detail: completed
+                    ? "只读动作任务完成，最终消息为 s4_readonly 通过"
+                    : "只读任务未按预期完成：status=\(controller.lastTaskStatus) final=\(controller.lastTaskFinalMessage)"
+            )
+            recordAssertion(
+                id: "s4_readonly_command_result",
+                pass: commandPass,
+                detail: commandPass
+                    ? "下一轮 conversation 含 \(commandEntries.count) 条 command_result（clipboard_read/ax_query/inspect）"
+                    : "conversation 缺少 command_result：count=\(commandEntries.count) contains=\(containsCommandResult)"
+            )
+            recordAssertion(
+                id: "s4_readonly_secret_redacted",
+                pass: redactPass,
+                detail: redactPass
+                    ? "只读结果含 [REDACTED]，不含假密钥/假密码原文"
+                    : "脱敏断言失败：redacted=\(containsRedacted) rawSecret=\(containsRawSecret)"
+            )
+            recordAssertion(
+                id: "s4_readonly_inspect_ax",
+                pass: inspectHasAX,
+                detail: inspectHasAX
+                    ? "inspect 命令结果包含 AX 摘要或权限失败说明"
+                    : "inspect 命令结果未包含 axContext/axError"
+            )
+            emitStateSnapshot(extra: [
+                "phase": "s4_readonly_finished",
+                "command_results": commandEntries.map(\.text),
+                "contains_redacted": containsRedacted,
+                "contains_raw_secret": containsRawSecret,
+                "inspect_has_ax": inspectHasAX,
+                "conversation_entry_count": entries.count,
+                "last_task_status": controller.lastTaskStatus,
+                "last_task_end_reason": controller.lastTaskEndReason,
+                "last_task_final_message": controller.lastTaskFinalMessage
+            ])
+            let allPass = completed && commandPass && redactPass && inspectHasAX
+            finish(exitCode: allPass ? 0 : 1)
+        case .s4HistoryWaiting:
+            guard let store = controller.localStore, let history = controller.auxiliaries.historyControllerForE2E else {
+                recordAssertion(id: "s4_history_window", pass: false, detail: "历史窗或 SQLite 不可用")
+                emitStateSnapshot(extra: ["phase": "s4_history_window_missing"])
+                finish(exitCode: 1)
+                return
+            }
+            history.reloadForE2E()
+            let firstPage = history.pageInfoForE2E
+            let firstRow = history.firstRowEntryForE2E
+            let firstPass = history.usingSQLiteHistoryForE2E
+                && history.rowCountForE2E == 200
+                && (firstPage["total"] as? Int) == 450
+                && (firstPage["offset"] as? Int) == 0
+                && (firstPage["hasMore"] as? Bool) == true
+                && (firstPage["nextPage"] as? Int) == 1
+                && (firstRow?["id"] as? String) == s4HistoryLatestEntryID
+                && ((firstRow?["title"] as? String)?.contains(s4HistoryLatestText) == true)
+            recordAssertion(
+                id: "s4_history_first_page",
+                pass: firstPass,
+                detail: firstPass
+                    ? "历史窗首页 200 条倒序（首条为最新 历史条目 449），total=450 nextPage=1"
+                    : "首页不符：page=\(firstPage) row=\(String(describing: firstRow)) count=\(history.rowCountForE2E)"
+            )
+            emitStateSnapshot(extra: [
+                "phase": "s4_history_first_page",
+                "history_page": firstPage,
+                "first_row": firstRow ?? [:]
+            ])
+
+            history.loadMoreForE2E()
+            let morePage = history.pageInfoForE2E
+            let morePass = history.rowCountForE2E == 400
+                && (morePage["total"] as? Int) == 450
+                && (morePage["offset"] as? Int) == 200
+                && (morePage["hasMore"] as? Bool) == true
+                && (morePage["nextPage"] as? Int) == 2
+            recordAssertion(
+                id: "s4_history_load_more",
+                pass: morePass,
+                detail: morePass
+                    ? "加载更多追加到 400 条，offset=200 nextPage=2 hasMore=true"
+                    : "加载更多不符：page=\(morePage) rows=\(history.rowCountForE2E)"
+            )
+            emitStateSnapshot(extra: [
+                "phase": "s4_history_load_more",
+                "history_page": morePage
+            ])
+
+            let detail = history.showFirstRowDetailForE2E()
+            let detailMatched = detail?.id == s4HistoryLatestEntryID
+                && detail?.text == s4HistoryLatestText
+                && (detail?.metadata.isEmpty == false)
+            recordAssertion(
+                id: "s4_history_detail",
+                pass: detailMatched,
+                detail: detailMatched
+                    ? "查看首条详情走 historyEntry(id:)，id 与最新条目一致"
+                    : "详情不符：expectedID=\(s4HistoryLatestEntryID) got=\(detail?.id ?? "nil") text=\(detail?.text ?? "nil")"
+            )
+            emitStateSnapshot(extra: [
+                "phase": "s4_history_detail",
+                "detail": [
+                    "id": detail?.id ?? "",
+                    "sessionID": detail?.sessionID ?? "",
+                    "role": detail?.role ?? "",
+                    "kind": detail?.kind ?? "",
+                    "text": detail?.text ?? "",
+                    "metadata": detail?.metadata ?? "",
+                    "matched": detailMatched
+                ]
+            ])
+
+            history.deleteFirstRowForE2E()
+            let countAfterDelete = store.historyEntryCount()
+            let deletedGone = store.historyEntry(id: s4HistoryLatestEntryID) == nil
+            let deletePass = countAfterDelete == 449 && deletedGone
+            recordAssertion(
+                id: "s4_history_delete_entry",
+                pass: deletePass,
+                detail: deletePass
+                    ? "删除首条后历史总数 449 且该 id 已不可查"
+                    : "删除断言失败：count=\(countAfterDelete) deletedGone=\(deletedGone)"
+            )
+            emitStateSnapshot(extra: [
+                "phase": "s4_history_deleted",
+                "counts": ["history_entries": countAfterDelete],
+                "deleted_id": s4HistoryLatestEntryID,
+                "deleted_gone": deletedGone
+            ])
+
+            history.clearForE2E()
+            // 清空后再驱动一次真实历史窗 reload()（触发 historyPage），确认不会写回 history_revisions。
+            history.reloadForE2E()
+            let historyTables = [
+                "history_entries", "history_items", "history_sessions", "history_session",
+                "history_reply_state", "history_assistant_chunks", "history_message_chunks",
+                "history_revisions", "history_blobs", "file_item_refs"
+            ]
+            var tableCounts: [String: Int] = [:]
+            for table in historyTables {
+                tableCounts[table] = (try? store.rowCount(table: table)) ?? -1
+            }
+            let revisionAfterReload = store.historyRevision(sessionID: Self.s4HistorySessionID)
+            let revisionRowsAfter = (try? store.rowCount(table: "history_revisions")) ?? -1
+            let allZero = tableCounts.values.allSatisfy { $0 == 0 }
+            let clearPass = allZero && revisionAfterReload == 0 && revisionRowsAfter == 0
+            recordAssertion(
+                id: "s4_history_clear_all",
+                pass: clearPass,
+                detail: clearPass
+                    ? "清空并 reload() 后 10 张历史表全为 0，historyRevision 返回 0 且未写回"
+                    : "清空断言失败：counts=\(tableCounts) revision=\(revisionAfterReload) revisionRows=\(revisionRowsAfter)"
+            )
+            let tasksCount = (try? store.rowCount(table: "tasks")) ?? -1
+            let notesCount = (try? store.rowCount(table: "note_files")) ?? -1
+            emitStateSnapshot(extra: [
+                "phase": "s4_history_finished",
+                "history_page": history.pageInfoForE2E,
+                "counts": tableCounts,
+                "history_revision_after_reload": Int(revisionAfterReload),
+                "history_revision_rows_after_reload": revisionRowsAfter,
+                "tasks_count": tasksCount,
+                "notes_count": notesCount,
+                "using_sqlite_history": history.usingSQLiteHistoryForE2E,
+                "row_count": history.rowCountForE2E
+            ])
+            let allPass = firstPass && morePass && detailMatched && deletePass && clearPass
+            finish(exitCode: allPass ? 0 : 1)
         case .finished:
             break
         }

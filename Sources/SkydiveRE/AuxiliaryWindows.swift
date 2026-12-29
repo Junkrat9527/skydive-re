@@ -1862,6 +1862,8 @@ final class SettingsWindowController: AuxPanelController {
 final class HistoryWindowController: AuxPanelController, NSTableViewDataSource, NSTableViewDelegate {
     private struct DisplayRow {
         let taskID: UUID?
+        let sqliteEntryID: String?
+        let sessionID: String?
         let title: String
         let statusText: String
         let statusColor: NSColor
@@ -1870,6 +1872,14 @@ final class HistoryWindowController: AuxPanelController, NSTableViewDataSource, 
         let time: Date
         let isSQLite: Bool
     }
+    private struct PageInfo {
+        var count: Int
+        var total: Int
+        var offset: Int
+        var hasMore: Bool
+        var nextPage: Int?
+        var revision: Int64
+    }
     private let workspace: WorkspaceStore
     private let sqliteProvider: () -> SQLiteLocalStore?
     private let onRerun: (String) -> Void
@@ -1877,6 +1887,10 @@ final class HistoryWindowController: AuxPanelController, NSTableViewDataSource, 
     private let tableView = NSTableView()
     private var rows: [DisplayRow] = []
     private var usingSQLiteHistory = false
+    private var pageInfo = PageInfo(count: 0, total: 0, offset: 0, hasMore: false, nextPage: nil, revision: 0)
+    private var loadMoreButton: NSButton?
+    private var detailPanel: GlassPanel?
+    private var detailTextView: NSTextView?
     private let formatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "MM-dd HH:mm:ss"
@@ -1935,6 +1949,12 @@ final class HistoryWindowController: AuxPanelController, NSTableViewDataSource, 
         buttons.alignment = .centerY
         buttons.addArrangedSubview(UIHelpers.pillButton(title: "恢复所选", symbol: "play.circle", target: self, action: #selector(resumeClicked), accent: true))
         buttons.addArrangedSubview(UIHelpers.pillButton(title: "重跑所选", symbol: "arrow.clockwise", target: self, action: #selector(rerunClicked)))
+        buttons.addArrangedSubview(UIHelpers.pillButton(title: "查看详情", target: self, action: #selector(detailClicked)))
+        let loadMore = UIHelpers.pillButton(title: "加载更多", target: self, action: #selector(loadMoreClicked))
+        loadMore.isEnabled = false
+        loadMore.isHidden = true
+        loadMoreButton = loadMore
+        buttons.addArrangedSubview(loadMore)
         buttons.addArrangedSubview(UIHelpers.pillButton(title: "删除所选", target: self, action: #selector(deleteClicked)))
         buttons.addArrangedSubview(UIHelpers.pillButton(title: "清空历史", target: self, action: #selector(clearClicked)))
         buttons.addArrangedSubview(UIHelpers.spacer())
@@ -1943,40 +1963,58 @@ final class HistoryWindowController: AuxPanelController, NSTableViewDataSource, 
         buttons.widthAnchor.constraint(equalToConstant: 712).isActive = true
     }
 
+    private func makeSQLiteDisplayRow(from entry: SQLiteHistoryEntry) -> DisplayRow {
+        let single = entry.text
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+        let roleLabel: String
+        switch entry.role {
+        case "user": roleLabel = "用户"
+        case "assistant": roleLabel = "助手"
+        case "system": roleLabel = "系统"
+        default: roleLabel = entry.role
+        }
+        let kindSuffix = entry.kind.isEmpty ? "" : " · \(entry.kind)"
+        return DisplayRow(
+            taskID: nil,
+            sqliteEntryID: entry.id,
+            sessionID: entry.sessionID,
+            title: "[\(roleLabel)] \(single)",
+            statusText: "\(roleLabel)\(kindSuffix)",
+            statusColor: entry.role == "assistant" ? UITheme.accentBlue : .systemOrange,
+            checkpointText: entry.sessionID,
+            checkpointColor: .secondaryLabelColor,
+            time: Date(timeIntervalSince1970: entry.createdAt),
+            isSQLite: true
+        )
+    }
+
     func reload() {
-        // 优先展示本地 SQLite 的运行时/迁移历史条目；SQLite 为空时回退到 workspace 任务与 checkpoint 视图。
+        // 优先展示本地 SQLite 的运行时/迁移历史条目（created_at DESC, id DESC，首页 200 条）；
+        // SQLite 为空时回退到 workspace 任务与 checkpoint 视图。
         if let store = sqliteProvider() {
             let page = store.historyPage(sessionID: nil, limit: 200, offset: 0)
             if !page.entries.isEmpty {
                 usingSQLiteHistory = true
-                rows = page.entries.map { entry in
-                    let single = entry.text
-                        .replacingOccurrences(of: "\r\n", with: " ")
-                        .replacingOccurrences(of: "\n", with: " ")
-                    let roleLabel: String
-                    switch entry.role {
-                    case "user": roleLabel = "用户"
-                    case "assistant": roleLabel = "助手"
-                    case "system": roleLabel = "系统"
-                    default: roleLabel = entry.role
-                    }
-                    let kindSuffix = entry.kind.isEmpty ? "" : " · \(entry.kind)"
-                    return DisplayRow(
-                        taskID: nil,
-                        title: "[\(roleLabel)] \(single)",
-                        statusText: "\(roleLabel)\(kindSuffix)",
-                        statusColor: entry.role == "assistant" ? UITheme.accentBlue : .systemOrange,
-                        checkpointText: entry.sessionID,
-                        checkpointColor: .secondaryLabelColor,
-                        time: Date(timeIntervalSince1970: entry.createdAt),
-                        isSQLite: true
-                    )
-                }
+                rows = page.entries.map { makeSQLiteDisplayRow(from: $0) }
+                pageInfo = PageInfo(
+                    count: rows.count,
+                    total: page.total,
+                    offset: page.offset,
+                    hasMore: page.hasMore,
+                    nextPage: page.nextPage,
+                    revision: page.revision
+                )
+                loadMoreButton?.isHidden = false
+                loadMoreButton?.isEnabled = page.hasMore
                 tableView.reloadData()
                 return
             }
         }
         usingSQLiteHistory = false
+        pageInfo = PageInfo(count: 0, total: 0, offset: 0, hasMore: false, nextPage: nil, revision: 0)
+        loadMoreButton?.isHidden = true
+        loadMoreButton?.isEnabled = false
         var checkpointsByTask: [UUID: TaskCheckpoint] = [:]
         for cp in workspace.checkpointStore.all() {
             if let taskID = cp.taskID, cp.isRecoverable {
@@ -1999,6 +2037,8 @@ final class HistoryWindowController: AuxPanelController, NSTableViewDataSource, 
             let statusColor: NSColor = green ? .systemGreen : (blue ? UITheme.accentBlue : .systemOrange)
             return DisplayRow(
                 taskID: record.id,
+                sqliteEntryID: nil,
+                sessionID: nil,
                 title: (record.dryRun ? "[演练] " : "[实时] ") + record.task,
                 statusText: statusDisplay(for: record),
                 statusColor: statusColor,
@@ -2082,20 +2122,167 @@ final class HistoryWindowController: AuxPanelController, NSTableViewDataSource, 
         onRerun(task.task)
     }
 
-    @objc private func deleteClicked() {
-        let row = tableView.selectedRow
-        guard row >= 0, row < rows.count, let taskID = rows[row].taskID else {
+    @objc private func loadMoreClicked() {
+        guard usingSQLiteHistory, pageInfo.hasMore, let nextPage = pageInfo.nextPage, let store = sqliteProvider() else {
             NSSound.beep()
             return
         }
-        workspace.deleteTask(id: taskID)
-        reload()
+        let offset = nextPage * 200
+        let page = store.historyPage(sessionID: nil, limit: 200, offset: offset)
+        guard !page.entries.isEmpty else {
+            pageInfo.hasMore = false
+            pageInfo.nextPage = nil
+            loadMoreButton?.isEnabled = false
+            return
+        }
+        rows.append(contentsOf: page.entries.map { makeSQLiteDisplayRow(from: $0) })
+        pageInfo = PageInfo(
+            count: rows.count,
+            total: page.total,
+            offset: page.offset,
+            hasMore: page.hasMore,
+            nextPage: page.nextPage,
+            revision: page.revision
+        )
+        loadMoreButton?.isEnabled = page.hasMore
+        tableView.reloadData()
+    }
+
+    private func presentDetail(text: String) {
+        if detailPanel == nil {
+            let panel = GlassPanel(size: NSSize(width: 620, height: 420), level: .floating)
+            let backdrop = panel.installBackdrop(cornerRadius: 20)
+            let scroll = NSScrollView()
+            scroll.hasVerticalScroller = true
+            scroll.borderType = .noBorder
+            scroll.drawsBackground = false
+            scroll.translatesAutoresizingMaskIntoConstraints = false
+            let textView = NSTextView()
+            textView.isEditable = false
+            textView.isRichText = false
+            textView.drawsBackground = false
+            textView.textColor = .labelColor
+            textView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+            textView.textContainerInset = NSSize(width: 10, height: 8)
+            scroll.documentView = textView
+            backdrop.addSubview(scroll)
+            NSLayoutConstraint.activate([
+                scroll.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor, constant: 18),
+                scroll.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor, constant: -18),
+                scroll.topAnchor.constraint(equalTo: backdrop.topAnchor, constant: 18),
+                scroll.bottomAnchor.constraint(equalTo: backdrop.bottomAnchor, constant: -18)
+            ])
+            panel.onEscape = { [weak panel] in panel?.orderOut(nil) }
+            detailPanel = panel
+            detailTextView = textView
+        }
+        detailTextView?.string = text
+        detailPanel?.center()
+        detailPanel?.makeKeyAndOrderFront(nil)
+    }
+
+    @discardableResult
+    private func showDetail(for row: DisplayRow) -> SQLiteHistoryEntry? {
+        if row.isSQLite, let entryID = row.sqliteEntryID, let store = sqliteProvider(), let entry = store.historyEntry(id: entryID) {
+            let text = "id: \(entry.id)\nsession_id: \(entry.sessionID)\nrole: \(entry.role)\nkind: \(entry.kind)\ncreated_at: \(entry.createdAt)\nmetadata: \(entry.metadata)\n\n\(entry.text)"
+            presentDetail(text: text)
+            return entry
+        }
+        if let taskID = row.taskID, let task = workspace.task(id: taskID) {
+            let text = "task_id: \(task.id.uuidString)\nstatus: \(task.status)\ncreated_at: \(task.createdAt)\nupdated_at: \(task.updatedAt)\n\n\(task.task)"
+            presentDetail(text: text)
+            return nil
+        }
+        NSSound.beep()
+        return nil
+    }
+
+    @objc private func detailClicked() {
+        let row = tableView.selectedRow
+        guard row >= 0, row < rows.count else {
+            NSSound.beep()
+            return
+        }
+        _ = showDetail(for: rows[row])
+    }
+
+    private func deleteRow(_ row: DisplayRow) {
+        if row.isSQLite, let entryID = row.sqliteEntryID, let store = sqliteProvider() {
+            do {
+                _ = try store.deleteHistoryEntry(id: entryID)
+            } catch {
+                workspace.appendAudit(kind: "history", message: "删除历史条目失败：\(error.localizedDescription)")
+                NSSound.beep()
+            }
+            reload()
+            return
+        }
+        if let taskID = row.taskID {
+            workspace.deleteTask(id: taskID)
+            reload()
+            return
+        }
+        NSSound.beep()
+    }
+
+    @objc private func deleteClicked() {
+        let row = tableView.selectedRow
+        guard row >= 0, row < rows.count else {
+            NSSound.beep()
+            return
+        }
+        deleteRow(rows[row])
     }
 
     @objc private func clearClicked() {
+        if let store = sqliteProvider() {
+            do {
+                _ = try store.clearHistory()
+            } catch {
+                workspace.appendAudit(kind: "history", message: "清空历史失败：\(error.localizedDescription)")
+                NSSound.beep()
+            }
+        }
         workspace.clearTasks()
         reload()
     }
+
+    // MARK: - E2E 钩子（走与真实按钮相同的加载更多/详情/删除/清空/重载路径）
+
+    var usingSQLiteHistoryForE2E: Bool { usingSQLiteHistory }
+    var rowCountForE2E: Int { rows.count }
+    var pageInfoForE2E: [String: Any] {
+        [
+            "count": rows.count,
+            "total": pageInfo.total,
+            "offset": pageInfo.offset,
+            "hasMore": pageInfo.hasMore,
+            "nextPage": pageInfo.nextPage.map { $0 as Any } ?? NSNull(),
+            "revision": Int(pageInfo.revision)
+        ]
+    }
+    var firstRowEntryForE2E: [String: Any]? {
+        guard let row = rows.first else { return nil }
+        return [
+            "id": row.sqliteEntryID ?? "",
+            "sessionID": row.sessionID ?? "",
+            "title": row.title,
+            "createdAt": row.time.timeIntervalSince1970,
+            "isSQLite": row.isSQLite
+        ]
+    }
+    func loadMoreForE2E() { loadMoreClicked() }
+    @discardableResult
+    func showFirstRowDetailForE2E() -> SQLiteHistoryEntry? {
+        guard let row = rows.first else { return nil }
+        return showDetail(for: row)
+    }
+    func deleteFirstRowForE2E() {
+        guard let row = rows.first else { return }
+        deleteRow(row)
+    }
+    func clearForE2E() { clearClicked() }
+    func reloadForE2E() { reload() }
 }
 
 // MARK: - 笔记
@@ -2451,6 +2638,18 @@ final class DiagnosticsWindowController: AuxPanelController {
     private let migrationProvider: () -> LocalMigrationReport?
     private var textView: NSTextView?
 
+    /// 真实源（workspace）与 SQLite 镜像计数分开输出，不把镜像冒充真实源。
+    static func sourceSummaryLines(workspace: WorkspaceStore, store: SQLiteLocalStore?) -> [String] {
+        let realSource = "真实源：tasks=\(workspace.tasks().count) notes=\(workspace.notes().count)"
+        guard let store else {
+            return [realSource, "SQLite 镜像：未启用"]
+        }
+        let tasks = (try? store.rowCount(table: "tasks")) ?? -1
+        let notes = (try? store.rowCount(table: "note_files")) ?? -1
+        let history = (try? store.rowCount(table: "history_entries")) ?? -1
+        return [realSource, "SQLite 镜像：tasks=\(tasks) notes=\(notes) history=\(history)"]
+    }
+
     init(
         workspace: WorkspaceStore,
         queueProvider: @escaping () -> TaskQueueStateMachine = { TaskQueueStateMachine() },
@@ -2535,6 +2734,12 @@ final class DiagnosticsWindowController: AuxPanelController {
             }
         }
         sections.append(telemetryLines.joined(separator: "\n"))
+
+        sections.append(
+            (["=== 数据来源（真实源 vs SQLite 镜像） ==="]
+                + DiagnosticsWindowController.sourceSummaryLines(workspace: workspace, store: sqliteProvider()))
+                .joined(separator: "\n")
+        )
 
         if let store = sqliteProvider() {
             var storageLines = ["=== 本地 SQLite 存储（本地等价，公开表名 + 本地扩展表） ==="]
@@ -3093,6 +3298,12 @@ final class AuxiliaryWindowManager {
             history?.reload()
         }
         history?.show()
+    }
+
+    /// E2E 钩子：打开真实历史窗并返回控制器（驱动真实分页/详情/删除/清空路径）。
+    var historyControllerForE2E: HistoryWindowController? {
+        showHistory()
+        return history
     }
 
     func showNotes() {

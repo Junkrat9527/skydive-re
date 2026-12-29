@@ -509,6 +509,173 @@ elif scenario == "s3_canvas":
     elif "s3_canvas" not in json.dumps(records[0].get("body") or {}, ensure_ascii=False):
         print("s3_canvas: request body missing s3_canvas prompt", file=sys.stderr)
         ok = False
+elif scenario == "s4_readonly":
+    ok = ok and require_assertions(
+        [
+            "s4_readonly_completed",
+            "s4_readonly_command_result",
+            "s4_readonly_secret_redacted",
+            "s4_readonly_inspect_ax",
+        ]
+    )
+    data = snapshot_data("s4_readonly_finished")
+    if data is not None:
+        snapshot_ok = (
+            data.get("contains_redacted") is True
+            and data.get("contains_raw_secret") is False
+            and data.get("inspect_has_ax") is True
+            and data.get("last_task_status") == "completed"
+            and data.get("last_task_final_message") == "s4_readonly 通过"
+            and four_arrays_empty(data)
+            and system_state_clean(data)
+        )
+        if not snapshot_ok:
+            print(f"s4_readonly: invalid snapshot {data}", file=sys.stderr)
+        ok = ok and snapshot_ok
+    else:
+        ok = False
+    ok = check_release_snapshot("before_done") and ok
+    seqs = sorted(record.get("seq") for record in records)
+    if seqs != [1, 2]:
+        print(f"s4_readonly: expected request seqs [1, 2], got {seqs}", file=sys.stderr)
+        ok = False
+    seq2 = next((record for record in records if record.get("seq") == 2), None)
+    if seq2 is None:
+        print("s4_readonly: missing request seq=2", file=sys.stderr)
+        ok = False
+    else:
+        body_text = json.dumps(seq2.get("body") or {}, ensure_ascii=False)
+        if "command_result" not in body_text:
+            print("s4_readonly: seq=2 request body missing command_result", file=sys.stderr)
+            ok = False
+        if "[REDACTED]" not in body_text:
+            print("s4_readonly: seq=2 request body missing [REDACTED]", file=sys.stderr)
+            ok = False
+        for raw_secret in ("sk-s4FakeKey1234567890ABCD", "s4FakePass987654321"):
+            if raw_secret in body_text:
+                print(f"s4_readonly: seq=2 request body leaked secret {raw_secret}", file=sys.stderr)
+                ok = False
+    audit_tail_values = [
+        str(item)
+        for snapshot_values in snapshots.values()
+        for snapshot in snapshot_values
+        for item in (snapshot.get("auditTail") or [])
+    ]
+    if not audit_tail_values:
+        print("s4_readonly: missing auditTail in state snapshots", file=sys.stderr)
+        ok = False
+    audit_tail_text = "\n".join(audit_tail_values)
+    for raw_secret in ("sk-s4FakeKey1234567890ABCD", "s4FakePass987654321"):
+        if raw_secret in audit_tail_text:
+            print(f"s4_readonly: auditTail leaked secret {raw_secret}", file=sys.stderr)
+            ok = False
+elif scenario == "s4_history":
+    ok = ok and require_assertions(
+        [
+            "s4_history_seed_450",
+            "s4_history_first_page",
+            "s4_history_load_more",
+            "s4_history_detail",
+            "s4_history_delete_entry",
+            "s4_history_clear_all",
+        ]
+    )
+    first_page_data = snapshot_data("s4_history_first_page")
+    if first_page_data is not None:
+        page = first_page_data.get("history_page") or {}
+        first_row = first_page_data.get("first_row") or {}
+        page_ok = (
+            page.get("count") == 200
+            and page.get("total") == 450
+            and page.get("offset") == 0
+            and page.get("hasMore") is True
+            and page.get("nextPage") == 1
+            and bool(first_row.get("id"))
+            and "历史条目 449" in str(first_row.get("title", ""))
+        )
+        if not page_ok:
+            print(f"s4_history: invalid first page snapshot {first_page_data}", file=sys.stderr)
+        ok = ok and page_ok
+    else:
+        ok = False
+
+    more_data = snapshot_data("s4_history_load_more")
+    if more_data is not None:
+        page = more_data.get("history_page") or {}
+        more_ok = (
+            page.get("count") == 400
+            and page.get("total") == 450
+            and page.get("offset") == 200
+            and page.get("hasMore") is True
+            and page.get("nextPage") == 2
+        )
+        if not more_ok:
+            print(f"s4_history: invalid load-more snapshot {more_data}", file=sys.stderr)
+        ok = ok and more_ok
+    else:
+        ok = False
+
+    detail_data = snapshot_data("s4_history_detail")
+    if detail_data is not None:
+        detail = detail_data.get("detail") or {}
+        detail_ok = (
+            detail.get("matched") is True
+            and bool(detail.get("id"))
+            and detail.get("text") == "历史条目 449"
+            and bool(detail.get("metadata"))
+        )
+        if not detail_ok:
+            print(f"s4_history: invalid detail snapshot {detail_data}", file=sys.stderr)
+        ok = ok and detail_ok
+    else:
+        ok = False
+
+    deleted_data = snapshot_data("s4_history_deleted")
+    if deleted_data is not None:
+        deleted_ok = (
+            (deleted_data.get("counts") or {}).get("history_entries") == 449
+            and deleted_data.get("deleted_gone") is True
+        )
+        if not deleted_ok:
+            print(f"s4_history: invalid deleted snapshot {deleted_data}", file=sys.stderr)
+        ok = ok and deleted_ok
+    else:
+        ok = False
+
+    finished_data = snapshot_data("s4_history_finished")
+    if finished_data is not None:
+        counts = finished_data.get("counts") or {}
+        required_tables = (
+            "history_entries",
+            "history_items",
+            "history_sessions",
+            "history_session",
+            "history_reply_state",
+            "history_assistant_chunks",
+            "history_message_chunks",
+            "history_revisions",
+            "history_blobs",
+            "file_item_refs",
+        )
+        tables_zero = all(counts.get(table) == 0 for table in required_tables)
+        clear_ok = (
+            tables_zero
+            and finished_data.get("history_revision_after_reload") == 0
+            and finished_data.get("history_revision_rows_after_reload") == 0
+            and finished_data.get("row_count") == 0
+            and finished_data.get("using_sqlite_history") is False
+            and four_arrays_empty(finished_data)
+            and system_state_clean(finished_data)
+        )
+        if not clear_ok:
+            print(f"s4_history: invalid finished snapshot {finished_data}", file=sys.stderr)
+        ok = ok and clear_ok
+    else:
+        ok = False
+    ok = check_release_snapshot("before_done") and ok
+    if len(records) != 0:
+        print(f"s4_history: expected 0 model requests, got {len(records)}", file=sys.stderr)
+        ok = False
 
 sys.exit(0 if ok else 1)
 PY

@@ -789,6 +789,8 @@ public final class SQLiteLocalStore {
         }
         if found { return stored }
         let count = Int64(historyEntryCount(sessionID: sessionID))
+        // 无条目时不写回修订号：避免清空历史后历史窗 reload()/historyPage 又插回一行。
+        guard count > 0 else { return 0 }
         let initial = max(1, count)
         _ = try? run("INSERT OR IGNORE INTO history_revisions (session_id, revision, updated_at) VALUES (?, ?, ?)", [key, initial, Date().timeIntervalSince1970])
         return initial
@@ -951,12 +953,13 @@ public final class SQLiteLocalStore {
         return rows
     }
 
-    /// 按 session 分页读取本地历史（升序）；返回 hasMore/nextPage/revision，兼容旧字段调用方。
+    /// 按 session 分页读取本地历史（created_at DESC, id DESC）；返回对齐后的 offset、hasMore/nextPage/revision。
     public func historyPage(sessionID: String? = nil, limit: Int = 50, offset: Int = 0) -> SQLiteHistoryPage {
         let normalizedSession = sessionID?.trimmingCharacters(in: .whitespacesAndNewlines)
         let filterSession = (normalizedSession?.isEmpty == false) ? normalizedSession : nil
         let pageLimit = max(1, min(500, limit))
-        let pageOffset = max(0, offset)
+        let rawOffset = max(0, offset)
+        let pageOffset = (rawOffset / pageLimit) * pageLimit
         var total = 0
         if let filterSession {
             try? query("SELECT COUNT(*) FROM history_entries WHERE session_id = ?", [filterSession]) { stmt in total = Int(sqlite3_column_int64(stmt, 0)) }
@@ -965,8 +968,8 @@ public final class SQLiteLocalStore {
         }
         var entries: [SQLiteHistoryEntry] = []
         let sql = filterSession == nil
-            ? "SELECT id, session_id, role, text, created_at, metadata FROM history_entries ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?"
-            : "SELECT id, session_id, role, text, created_at, metadata FROM history_entries WHERE session_id = ? ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?"
+            ? "SELECT id, session_id, role, text, created_at, metadata FROM history_entries ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+            : "SELECT id, session_id, role, text, created_at, metadata FROM history_entries WHERE session_id = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
         let values: [Any?] = filterSession == nil ? [pageLimit, pageOffset] : [filterSession, pageLimit, pageOffset]
         try? query(sql, values) { stmt in
             let metadata = text(stmt, 5) ?? "{}"
@@ -981,7 +984,7 @@ public final class SQLiteLocalStore {
             ))
         }
         let hasMore = pageOffset + entries.count < total
-        let nextPage: Int? = hasMore ? ((pageOffset + pageLimit) / pageLimit) : nil
+        let nextPage: Int? = hasMore ? (pageOffset / pageLimit + 1) : nil
         let revision = historyRevision(sessionID: filterSession)
         return SQLiteHistoryPage(
             sessionID: filterSession,
@@ -995,7 +998,109 @@ public final class SQLiteLocalStore {
         )
     }
 
-    /// 兼容旧调用：返回 ASC 前 N 条字典行，字段与旧版一致。
+    /// 按 id 读取单条历史（含 role/kind/text/createdAt/metadata）；无匹配返回 nil。
+    public func historyEntry(id: String) -> SQLiteHistoryEntry? {
+        var entry: SQLiteHistoryEntry?
+        try? query("SELECT id, session_id, role, text, created_at, metadata FROM history_entries WHERE id = ? LIMIT 1", [id]) { stmt in
+            let metadata = text(stmt, 5) ?? "{}"
+            entry = SQLiteHistoryEntry(
+                id: text(stmt, 0) ?? "",
+                sessionID: text(stmt, 1) ?? "",
+                role: text(stmt, 2) ?? "",
+                kind: metadataKind(metadata),
+                text: text(stmt, 3) ?? "",
+                createdAt: sqlite3_column_double(stmt, 4),
+                metadata: metadata
+            )
+        }
+        return entry
+    }
+
+    /// 删除单条历史（同事务清理 entries/items/chunks/file_item_refs）；不存在返回 0。
+    public func deleteHistoryEntry(id: String) throws -> Int {
+        try exec("BEGIN IMMEDIATE")
+        do {
+            let deleted = try run("DELETE FROM history_entries WHERE id = ?", [id])
+            _ = try run("DELETE FROM history_items WHERE id = ?", [id])
+            _ = try run("DELETE FROM history_assistant_chunks WHERE entry_id = ?", [id])
+            _ = try run("DELETE FROM file_item_refs WHERE item_id = ?", [id])
+            try exec("COMMIT")
+            return deleted
+        } catch {
+            _ = try? exec("ROLLBACK")
+            throw error
+        }
+    }
+
+    /// 删除整个 session 的历史（不删 history_blobs）；返回删除的 history_entries 行数，不存在返回 0。
+    public func deleteHistorySession(sessionID: String) throws -> Int {
+        let normalized = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return 0 }
+        var entryIDs: [String] = []
+        try query("SELECT id FROM history_entries WHERE session_id = ?", [normalized]) { stmt in
+            if let value = text(stmt, 0) { entryIDs.append(value) }
+        }
+        var itemIDs: [String] = []
+        try query("SELECT id FROM history_items WHERE session_id = ?", [normalized]) { stmt in
+            if let value = text(stmt, 0) { itemIDs.append(value) }
+        }
+        var sessionExists = false
+        try query("SELECT 1 FROM history_sessions WHERE id = ? UNION SELECT 1 FROM history_session WHERE id = ? LIMIT 1", [normalized, normalized]) { _ in
+            sessionExists = true
+        }
+        guard !entryIDs.isEmpty || !itemIDs.isEmpty || sessionExists else { return 0 }
+        let relatedItemIDs = Array(Set(itemIDs).union(entryIDs))
+        try exec("BEGIN IMMEDIATE")
+        do {
+            for itemID in relatedItemIDs {
+                _ = try run("DELETE FROM file_item_refs WHERE item_id = ?", [itemID])
+            }
+            for entryID in entryIDs {
+                _ = try run("DELETE FROM history_assistant_chunks WHERE entry_id = ?", [entryID])
+            }
+            _ = try run("DELETE FROM history_assistant_chunks WHERE session_id = ?", [normalized])
+            _ = try run("DELETE FROM history_message_chunks WHERE session_id = ?", [normalized])
+            let deleted = try run("DELETE FROM history_entries WHERE session_id = ?", [normalized])
+            _ = try run("DELETE FROM history_items WHERE session_id = ?", [normalized])
+            _ = try run("DELETE FROM history_reply_state WHERE session_id = ?", [normalized])
+            _ = try run("DELETE FROM history_revisions WHERE session_id = ?", [normalized])
+            _ = try run("DELETE FROM history_sessions WHERE id = ?", [normalized])
+            _ = try run("DELETE FROM history_session WHERE id = ?", [normalized])
+            try exec("COMMIT")
+            return deleted
+        } catch {
+            _ = try? exec("ROLLBACK")
+            throw error
+        }
+    }
+
+    /// 单事务清空 10 张历史相关表（不动 tasks/note_files/local_audit/tool_events/migration_log）；返回删除行数合计。
+    public func clearHistory(failAfterTables: Int? = nil) throws -> Int {
+        let tables = [
+            "history_entries", "history_items", "history_sessions", "history_session",
+            "history_reply_state", "history_assistant_chunks", "history_message_chunks",
+            "history_revisions", "history_blobs", "file_item_refs"
+        ]
+        try exec("BEGIN IMMEDIATE")
+        do {
+            var total = 0
+            var index = 0
+            for table in tables {
+                total += try run("DELETE FROM \(table)")
+                index += 1
+                if let failAfterTables, index > failAfterTables {
+                    throw SQLiteLocalStoreError.injectedFailure("clearHistory 达到测试注入上限 \(failAfterTables)")
+                }
+            }
+            try exec("COMMIT")
+            return total
+        } catch {
+            _ = try? exec("ROLLBACK")
+            throw error
+        }
+    }
+
+    /// 兼容旧调用：返回按时间倒序前 N 条字典行，字段与旧版一致。
     public func localHistoryEntries(limit: Int = 200) -> [[String: String]] {
         let page = historyPage(sessionID: nil, limit: limit, offset: 0)
         return page.entries.map { entry in
@@ -1785,14 +1890,93 @@ public final class SQLiteLocalStore {
 
     // MARK: - 运行时笔记/任务同步（不覆盖迁移已有数据；运行时显式更新才 upsert）
 
+    private static let upsertTaskSQL = """
+    INSERT INTO tasks (id, title, prompt, status, dry_run, steps, max_steps, summary, created_at, updated_at, payload)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET title=excluded.title, prompt=excluded.prompt, status=excluded.status,
+        dry_run=excluded.dry_run, steps=excluded.steps, max_steps=excluded.max_steps, summary=excluded.summary,
+        created_at=excluded.created_at, updated_at=excluded.updated_at, payload=excluded.payload
+    """
+
+    private static let upsertNoteSQL = """
+    INSERT INTO note_files (id, title, file_name, body, task_id, include_in_context, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET title=excluded.title, file_name=excluded.file_name, body=excluded.body,
+        task_id=excluded.task_id, include_in_context=excluded.include_in_context,
+        created_at=excluded.created_at, updated_at=excluded.updated_at
+    """
+
+    private func taskPayloadJSON(_ task: TaskRecord) -> String {
+        guard let data = try? JSONEncoder().encode(task) else { return "" }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    private func upsertTaskRow(_ task: TaskRecord) throws {
+        try run(Self.upsertTaskSQL, [
+            task.id.uuidString, task.task, task.task, task.status, task.dryRun,
+            task.steps, task.maxSteps, task.summary,
+            task.createdAt.timeIntervalSince1970, task.updatedAt.timeIntervalSince1970,
+            taskPayloadJSON(task)
+        ])
+    }
+
+    private func upsertNoteRow(_ note: NoteRecord) throws {
+        try run(Self.upsertNoteSQL, [
+            note.id.uuidString, note.title, note.fileName, note.body, note.taskID?.uuidString,
+            note.includeInContext, note.createdAt.timeIntervalSince1970, note.updatedAt.timeIntervalSince1970
+        ])
+    }
+
+    public func upsertTask(_ task: TaskRecord) throws {
+        try upsertTaskRow(task)
+    }
+
+    public func deleteTaskRow(id: UUID) throws {
+        _ = try run("DELETE FROM tasks WHERE id = ?", [id.uuidString])
+    }
+
+    public func clearTaskRows() throws {
+        _ = try run("DELETE FROM tasks")
+    }
+
     public func upsertNote(_ note: NoteRecord) throws {
-        let now = Date().timeIntervalSince1970
-        try run("""
-        INSERT INTO note_files (id, title, file_name, body, task_id, include_in_context, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET title=excluded.title, file_name=excluded.file_name, body=excluded.body,
-            task_id=excluded.task_id, include_in_context=excluded.include_in_context, updated_at=excluded.updated_at
-        """, [note.id.uuidString, note.title, note.fileName, note.body, note.taskID?.uuidString, note.includeInContext, now, now])
+        try upsertNoteRow(note)
+    }
+
+    public func deleteNoteRow(id: UUID) throws {
+        _ = try run("DELETE FROM note_files WHERE id = ?", [id.uuidString])
+    }
+
+    public func clearNoteRows() throws {
+        _ = try run("DELETE FROM note_files")
+    }
+
+    /// 事务覆盖 note_files 镜像（用于 reloadNotesFromDisk 镜像同步）。
+    public func replaceNoteRows(_ notes: [NoteRecord]) throws {
+        try exec("BEGIN IMMEDIATE")
+        do {
+            _ = try run("DELETE FROM note_files")
+            for note in notes { try upsertNoteRow(note) }
+            try exec("COMMIT")
+        } catch {
+            _ = try? exec("ROLLBACK")
+            throw error
+        }
+    }
+
+    /// 事务覆盖 tasks/note_files 两张镜像表（启动时 syncAll 用）。
+    public func syncMirror(tasks: [TaskRecord], notes: [NoteRecord]) throws {
+        try exec("BEGIN IMMEDIATE")
+        do {
+            _ = try run("DELETE FROM tasks")
+            _ = try run("DELETE FROM note_files")
+            for task in tasks { try upsertTaskRow(task) }
+            for note in notes { try upsertNoteRow(note) }
+            try exec("COMMIT")
+        } catch {
+            _ = try? exec("ROLLBACK")
+            throw error
+        }
     }
 
     // MARK: - 附件分块存储（本地等价）
@@ -2076,11 +2260,19 @@ public struct LocalToolResult: Equatable, Sendable {
 public final class LocalToolDispatcher {
     public let store: SQLiteLocalStore
     public let notesStore: NotesFileStore
+    /// 生产 UI/工具路径注入权威源 workspace；为 nil 仅用于离线旧构造回退。
+    public let workspace: WorkspaceStore?
     public var queueProvider: (() -> [QueuedTask])?
     public var telemetryProvider: (() -> LocalTelemetrySample?)?
 
-    public init(store: SQLiteLocalStore, notesStore: NotesFileStore? = nil, notesDirectory: String? = nil) {
+    public init(
+        store: SQLiteLocalStore,
+        notesStore: NotesFileStore? = nil,
+        notesDirectory: String? = nil,
+        workspace: WorkspaceStore? = nil
+    ) {
         self.store = store
+        self.workspace = workspace
         if let notesStore {
             self.notesStore = notesStore
         } else if let notesDirectory {
@@ -2158,7 +2350,8 @@ public final class LocalToolDispatcher {
         switch normalized {
         case "noteslist", "notelist", "listnotes":
             let query = stringArgument("query", in: args)?.lowercased() ?? ""
-            let notes = notesStore.list().filter { query.isEmpty || $0.title.lowercased().contains(query) || $0.body.lowercased().contains(query) }
+            let sourceNotes = workspace?.notes() ?? notesStore.list()
+            let notes = sourceNotes.filter { query.isEmpty || $0.title.lowercased().contains(query) || $0.body.lowercased().contains(query) }
             let items: [OfficialJSONValue] = notes.prefix(100).map { note in
                 .object([
                     "id": .string(note.id.uuidString),
@@ -2167,7 +2360,8 @@ public final class LocalToolDispatcher {
                     "updated_at": .number(note.updatedAt.timeIntervalSince1970)
                 ])
             }
-            result = LocalToolResult(callID: event.callID, name: name, ok: true, result: .object(["notes": .array(items), "count": .number(Double(items.count)), "source": .string("本地 notes 目录（本地等价）")]), timestamp: now)
+            let sourceText = workspace != nil ? "工作区笔记（权威源，本地等价）" : "本地 notes 目录（本地等价）"
+            result = LocalToolResult(callID: event.callID, name: name, ok: true, result: .object(["notes": .array(items), "count": .number(Double(items.count)), "source": .string(sourceText)]), timestamp: now)
 
         case "notesread", "noteread", "readnote":
             let target = stringArgument("id", in: args) ?? stringArgument("target", in: args) ?? stringArgument("file_name", in: args) ?? ""
@@ -2175,7 +2369,13 @@ public final class LocalToolDispatcher {
                 result = LocalToolResult(callID: event.callID, name: name, ok: false, error: "notes.read 需要 id/target/file_name", timestamp: now)
                 break
             }
-            if let note = notesStore.find(reference: target) {
+            let foundNote: NoteRecord?
+            if let workspace {
+                foundNote = workspace.findNote(reference: target)
+            } else {
+                foundNote = notesStore.find(reference: target)
+            }
+            if let note = foundNote {
                 result = LocalToolResult(callID: event.callID, name: name, ok: true, result: .object([
                     "id": .string(note.id.uuidString),
                     "title": .string(note.title),
@@ -2191,10 +2391,9 @@ public final class LocalToolDispatcher {
             let title = stringArgument("title", in: args) ?? "新笔记"
             let body = stringArgument("body", in: args) ?? stringArgument("text", in: args) ?? ""
             let idString = stringArgument("id", in: args)
-            do {
-                if let idString, let id = UUID(uuidString: idString), notesStore.read(id: id) != nil,
-                   let updated = try notesStore.update(id: id, title: title, body: body) {
-                    try? store.upsertNote(updated)
+            if let workspace {
+                if let idString, let id = UUID(uuidString: idString), workspace.note(id: id) != nil,
+                   let updated = workspace.updateNote(id: id, title: title, body: body) {
                     result = LocalToolResult(callID: event.callID, name: name, ok: true, result: .object([
                         "id": .string(updated.id.uuidString),
                         "title": .string(updated.title),
@@ -2202,9 +2401,7 @@ public final class LocalToolDispatcher {
                         "updated": .bool(true),
                         "local_equivalent": .bool(true)
                     ]), timestamp: now)
-                } else {
-                    let created = try notesStore.create(title: title, body: body)
-                    try? store.upsertNote(created)
+                } else if let created = workspace.createNote(title: title, body: body) {
                     result = LocalToolResult(callID: event.callID, name: name, ok: true, result: .object([
                         "id": .string(created.id.uuidString),
                         "title": .string(created.title),
@@ -2212,9 +2409,35 @@ public final class LocalToolDispatcher {
                         "created": .bool(true),
                         "local_equivalent": .bool(true)
                     ]), timestamp: now)
+                } else {
+                    result = LocalToolResult(callID: event.callID, name: name, ok: false, error: "写入工作区笔记失败", timestamp: now)
                 }
-            } catch {
-                result = LocalToolResult(callID: event.callID, name: name, ok: false, error: "写入本地笔记失败：\(error.localizedDescription)", timestamp: now)
+            } else {
+                do {
+                    if let idString, let id = UUID(uuidString: idString), notesStore.read(id: id) != nil,
+                       let updated = try notesStore.update(id: id, title: title, body: body) {
+                        try? store.upsertNote(updated)
+                        result = LocalToolResult(callID: event.callID, name: name, ok: true, result: .object([
+                            "id": .string(updated.id.uuidString),
+                            "title": .string(updated.title),
+                            "file_name": .string(updated.fileName ?? ""),
+                            "updated": .bool(true),
+                            "local_equivalent": .bool(true)
+                        ]), timestamp: now)
+                    } else {
+                        let created = try notesStore.create(title: title, body: body)
+                        try? store.upsertNote(created)
+                        result = LocalToolResult(callID: event.callID, name: name, ok: true, result: .object([
+                            "id": .string(created.id.uuidString),
+                            "title": .string(created.title),
+                            "file_name": .string(created.fileName ?? ""),
+                            "created": .bool(true),
+                            "local_equivalent": .bool(true)
+                        ]), timestamp: now)
+                    }
+                } catch {
+                    result = LocalToolResult(callID: event.callID, name: name, ok: false, error: "写入本地笔记失败：\(error.localizedDescription)", timestamp: now)
+                }
             }
 
         case "notesappend", "noteappend", "appendnote":
@@ -2224,30 +2447,57 @@ public final class LocalToolDispatcher {
                 result = LocalToolResult(callID: event.callID, name: name, ok: false, error: "notes.append 需要 target/id 与 text", timestamp: now)
                 break
             }
-            if let note = notesStore.find(reference: target), let updated = try? notesStore.append(id: note.id, text: text) {
-                try? store.upsertNote(updated)
-                result = LocalToolResult(callID: event.callID, name: name, ok: true, result: .object([
-                    "id": .string(updated.id.uuidString),
-                    "title": .string(updated.title),
-                    "file_name": .string(updated.fileName ?? ""),
-                    "appended": .bool(true),
-                    "local_equivalent": .bool(true)
-                ]), timestamp: now)
+            if let workspace {
+                if let note = workspace.findNote(reference: target), let updated = workspace.appendNote(id: note.id, text: text) {
+                    result = LocalToolResult(callID: event.callID, name: name, ok: true, result: .object([
+                        "id": .string(updated.id.uuidString),
+                        "title": .string(updated.title),
+                        "file_name": .string(updated.fileName ?? ""),
+                        "appended": .bool(true),
+                        "local_equivalent": .bool(true)
+                    ]), timestamp: now)
+                } else {
+                    result = LocalToolResult(callID: event.callID, name: name, ok: false, error: "未找到工作区笔记或追加失败：\(target)", timestamp: now)
+                }
             } else {
-                result = LocalToolResult(callID: event.callID, name: name, ok: false, error: "未找到本地笔记或追加失败：\(target)", timestamp: now)
+                if let note = notesStore.find(reference: target), let updated = try? notesStore.append(id: note.id, text: text) {
+                    try? store.upsertNote(updated)
+                    result = LocalToolResult(callID: event.callID, name: name, ok: true, result: .object([
+                        "id": .string(updated.id.uuidString),
+                        "title": .string(updated.title),
+                        "file_name": .string(updated.fileName ?? ""),
+                        "appended": .bool(true),
+                        "local_equivalent": .bool(true)
+                    ]), timestamp: now)
+                } else {
+                    result = LocalToolResult(callID: event.callID, name: name, ok: false, error: "未找到本地笔记或追加失败：\(target)", timestamp: now)
+                }
             }
 
         case "taskslist", "tasklist", "listtasks":
-            let tasks = store.taskRecords(limit: 100)
-            let items: [OfficialJSONValue] = tasks.map { task in
-                .object([
-                    "id": .string(task.id),
-                    "title": .string(task.title),
-                    "status": .string(task.status),
-                    "steps": .number(Double(task.steps))
-                ])
+            if let workspace {
+                let tasks = Array(workspace.tasks().prefix(100))
+                let items: [OfficialJSONValue] = tasks.map { task in
+                    .object([
+                        "id": .string(task.id.uuidString),
+                        "title": .string(task.task),
+                        "status": .string(task.status),
+                        "steps": .number(Double(task.steps))
+                    ])
+                }
+                result = LocalToolResult(callID: event.callID, name: name, ok: true, result: .object(["tasks": .array(items), "count": .number(Double(items.count)), "source": .string("工作区任务（权威源，本地等价）")]), timestamp: now)
+            } else {
+                let tasks = store.taskRecords(limit: 100)
+                let items: [OfficialJSONValue] = tasks.map { task in
+                    .object([
+                        "id": .string(task.id),
+                        "title": .string(task.title),
+                        "status": .string(task.status),
+                        "steps": .number(Double(task.steps))
+                    ])
+                }
+                result = LocalToolResult(callID: event.callID, name: name, ok: true, result: .object(["tasks": .array(items), "count": .number(Double(items.count)), "source": .string("本地 SQLite tasks 表（本地等价）")]), timestamp: now)
             }
-            result = LocalToolResult(callID: event.callID, name: name, ok: true, result: .object(["tasks": .array(items), "count": .number(Double(items.count)), "source": .string("本地 SQLite tasks 表（本地等价）")]), timestamp: now)
 
         case "historylist", "listhistory":
             let limit = min(200, max(1, Int(argument("limit", in: args)?.doubleValue ?? 50)))
@@ -2336,9 +2586,14 @@ public final class LocalEventResponder {
     public let store: SQLiteLocalStore
     public let toolDispatcher: LocalToolDispatcher
 
-    public init(store: SQLiteLocalStore, notesDirectory: String? = nil, notesStore: NotesFileStore? = nil) {
+    public init(
+        store: SQLiteLocalStore,
+        notesDirectory: String? = nil,
+        notesStore: NotesFileStore? = nil,
+        workspace: WorkspaceStore? = nil
+    ) {
         self.store = store
-        self.toolDispatcher = LocalToolDispatcher(store: store, notesStore: notesStore, notesDirectory: notesDirectory)
+        self.toolDispatcher = LocalToolDispatcher(store: store, notesStore: notesStore, notesDirectory: notesDirectory, workspace: workspace)
     }
 
     public func handle(_ event: OfficialAppEvent) -> [LocalOutboundEvent] {
